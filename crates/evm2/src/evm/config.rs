@@ -14,6 +14,8 @@ use derive_where::derive_where;
 
 #[cfg(dispatch_match)]
 use crate::interpreter::dispatch::{BaseMatchLoops, MatchLoop};
+#[cfg(feature = "sx")]
+use crate::interpreter::dispatch::SxTable;
 
 /// Runtime EVM type family.
 ///
@@ -151,6 +153,11 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     #[cfg(dispatch_match)]
     #[derive_where(skip)]
     pub(crate) match_loop: MatchLoop<T>,
+    #[cfg(feature = "sx")]
+    #[derive_where(skip)]
+    sx: Option<&'static SxTable<T>>,
+    #[cfg(feature = "sx")]
+    superinstructions: bool,
 }
 
 impl<T: EvmTypesHost> ExecutionConfig<T> {
@@ -204,6 +211,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
                 &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
             #[cfg(dispatch_match)]
             match_loop,
+            #[cfg(feature = "sx")]
+            sx: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::SX[i],
+            #[cfg(feature = "sx")]
+            superinstructions: false,
         }
     }
 
@@ -219,6 +230,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
             #[cfg(dispatch_match)]
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
+            #[cfg(feature = "sx")]
+            sx: ConfigInstrTables::<T, C>::SX,
+            #[cfg(feature = "sx")]
+            superinstructions: false,
         }
     }
 
@@ -245,6 +260,40 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
         }
         self.version = version;
         self
+    }
+
+    /// Enables or disables stack superinstructions (see `crate::interpreter::sx`) for code that
+    /// runs without an inspector. Configs no superinstruction applies to run as before.
+    #[cfg(feature = "sx")]
+    #[inline]
+    pub const fn set_superinstructions(&mut self, enabled: bool) {
+        self.superinstructions = enabled;
+    }
+
+    /// Runs the analysis that executing `bytecode` with this config runs on its first use:
+    /// translation to superinstructions when they are on, else jump destination analysis.
+    /// Execution reuses the result, so a code cache can analyze ahead of time.
+    #[cfg(feature = "sx")]
+    pub fn analyze(&self, bytecode: &crate::bytecode::Bytecode) {
+        if let Some(table) = self.sx_table()
+            && bytecode.sx_code(&table.matcher, true).is_some()
+        {
+            return;
+        }
+        let _ = bytecode.jump_table();
+    }
+
+    /// Returns whether superinstructions are enabled; see [`Self::set_superinstructions`].
+    #[cfg(feature = "sx")]
+    #[inline]
+    pub const fn superinstructions(&self) -> bool {
+        self.superinstructions
+    }
+
+    #[cfg(feature = "sx")]
+    #[inline]
+    pub(crate) const fn sx_table(&self) -> Option<&'static SxTable<T>> {
+        if self.superinstructions { self.sx } else { None }
     }
 
     /// Returns the active base specification ID.
