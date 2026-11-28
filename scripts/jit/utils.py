@@ -149,7 +149,7 @@ def perf_available() -> bool:
             capture_output=True,
             text=True,
         )
-    except FileNotFoundError:
+    except OSError:
         return False
     return r.returncode == 0 and "<not" not in r.stderr and "instructions" in r.stderr
 
