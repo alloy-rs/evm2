@@ -18,7 +18,10 @@ use boa_engine::{
     property::Attribute,
 };
 use boa_gc::{Finalize, Trace, empty_trace};
-use core::{borrow::Borrow, cell::RefCell};
+use core::{
+    borrow::Borrow,
+    cell::{OnceCell, RefCell},
+};
 use evm2::evm::PrewarmSet;
 
 /// Converts the given `JsValue` to a `serde_json::Value`.
@@ -311,7 +314,17 @@ pub(crate) fn bytes_to_fb<const N: usize>(bytes: &[u8]) -> FixedBytes<N> {
 pub(crate) fn to_bigint(value: U256) -> JsValue {
     // Keep the cheap machine-integer constructors for common small values.
     let big = if let Ok(value) = u64::try_from(value) {
-        JsBigInt::from(value)
+        if let Ok(byte) = u8::try_from(value) {
+            // BigInt primitives have no object identity and can be shared across Boa contexts.
+            std::thread_local! {
+                static BYTES: Box<[OnceCell<JsBigInt>; 256]> = Box::new([const { OnceCell::new() }; 256]);
+            }
+            BYTES.with(|values| {
+                values[usize::from(byte)].get_or_init(|| JsBigInt::from(byte)).clone()
+            })
+        } else {
+            JsBigInt::from(value)
+        }
     } else if let Ok(value) = u128::try_from(value) {
         JsBigInt::from(value)
     } else {
@@ -533,6 +546,8 @@ mod tests {
             (U256::ZERO, "0"),
             (U256::ONE, "1"),
             (U256::from(42u64), "42"),
+            (U256::from(255u64), "255"),
+            (U256::from(256u64), "256"),
             (U256::from(u64::MAX), "18446744073709551615"),
             (uint!(123456789012345678901234567890_U256), "123456789012345678901234567890"),
         ];
