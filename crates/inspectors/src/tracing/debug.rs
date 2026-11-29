@@ -1,7 +1,7 @@
 use crate::tracing::{
-    Erc7562Inspector, FourByteInspector, KECCAK256_PREIMAGE_TRACER, Keccak256PreimageInspector,
-    MuxInspector, RawDefaultFrame, RawStructLogInspector, TraceLimits, TracingInspector,
-    TracingInspectorConfig, TransactionContext, utils::transaction_info,
+    Erc7562Inspector, FourByteInspector, GethTraceBuilder, KECCAK256_PREIMAGE_TRACER,
+    Keccak256PreimageInspector, MuxInspector, RawDefaultFrame, RawStructLogInspector, TraceLimits,
+    TracingInspector, TracingInspectorConfig, TransactionContext, utils::transaction_info,
 };
 use alloc::vec::Vec;
 use alloy_consensus::{Transaction, transaction::Recovered};
@@ -30,7 +30,8 @@ use alloc::boxed::Box;
 ///
 /// This inspector can be re-used for tracing multiple transactions. This is supported by
 /// requiring caller to invoke [`DebugInspector::fuse`] after each transaction. See method
-/// documentation for more details. Inspectors created for `onlyTopCall` retain the root frame.
+/// documentation for more details. Inspectors created for `onlyTopCall` retain the root frame;
+/// those created for `prestateTracer` derive their output from the finalized state changes.
 #[derive(Debug)]
 pub enum DebugInspector {
     /// FourByte tracer
@@ -118,7 +119,7 @@ impl DebugInspector {
                         let config = tracer_config.into_pre_state_config()?;
 
                         Self::PreStateTracer(
-                            TracingInspector::new(
+                            TracingInspector::for_rpc_root(
                                 TracingInspectorConfig::from_geth_prestate_config(&config),
                             ),
                             config,
@@ -335,11 +336,8 @@ impl DebugInspector {
                     .geth_call_traces_with_result_gas(*config, &res.result)
                     .into()
             }
-            Self::PreStateTracer(inspector, config) => {
-                inspector.set_transaction_gas_limit(tx.gas_limit());
-                inspector
-                    .geth_builder()
-                    .geth_prestate_traces(res, config, db)
+            Self::PreStateTracer(_, config) => {
+                GethTraceBuilder::prestate_from_state(res, config, db)
                     .map_err(DebugInspectorError::Database)?
                     .into()
             }
@@ -431,6 +429,7 @@ impl DebugInspector {
 macro_rules! delegate {
     ($self:expr => $insp:ident.$method:ident($($arg:expr),*)) => {
         match $self {
+            Self::PreStateTracer($insp, _) if $insp.rpc_only => Inspector::<T>::$method(&mut NoopInspector::default(), $($arg),*),
             Self::FourByte($insp) => Inspector::<T>::$method($insp, $($arg),*),
             Self::CallTracer($insp, config) => call_tracer_hook!($insp, config.only_top_call.unwrap_or_default(), T, $method($($arg),*)),
             Self::PreStateTracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
