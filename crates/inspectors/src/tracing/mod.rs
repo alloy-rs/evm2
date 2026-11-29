@@ -748,7 +748,10 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
         // exceeded, which any hook can cause.
         let steps = if self.budget.can_halt() {
             OpcodeSet::ALL
-        } else if self.config.record_steps {
+        } else if self.config.record_steps
+            && !self.budget.exceeded()
+            && self.config.step_limit.is_none_or(|limit| self.recorded_steps < limit.get())
+        {
             self.config.record_opcodes_filter.unwrap_or(OpcodeSet::ALL)
         } else {
             OpcodeSet::EMPTY

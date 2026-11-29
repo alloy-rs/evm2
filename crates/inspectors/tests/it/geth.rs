@@ -3577,6 +3577,30 @@ fn tracing_inspector_traces_the_same_with_the_steps_it_asks_for_and_with_every_s
 }
 
 #[test]
+fn reaching_the_step_limit_across_a_call_preserves_the_recorded_steps() {
+    // Exercise limits before the CALL, at its entry, inside the child and after its return.
+    let (unlimited, _) =
+        run_with_recorder(TracingInspectorConfig::default_geth(), OpcodeSet::EMPTY);
+    let total: u64 =
+        unlimited.traces().nodes().iter().map(|node| node.trace.steps.len() as u64).sum();
+    for limit in 1..=total + 1 {
+        let config = TracingInspectorConfig {
+            step_limit: core::num::NonZeroU64::new(limit),
+            ..TracingInspectorConfig::default_geth()
+        };
+        let (mut selective, _) = run_with_recorder(config, OpcodeSet::EMPTY);
+        let (forced, _) = run_with_recorder(config, OpcodeSet::ALL);
+        assert_eq!(selective.traces(), forced.traces(), "step limit {limit}");
+        assert_eq!(
+            Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(),
+            if limit <= total { OpcodeSet::EMPTY } else { OpcodeSet::ALL }
+        );
+        selective.fuse();
+        assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(), OpcodeSet::ALL);
+    }
+}
+
+#[test]
 fn debug_inspector_limits_halt_steps_and_call_inputs() {
     // `JUMPDEST PUSH0 JUMP` loops without memory, the `CALL` passes one byte of input, and the
     // `KECCAK256` hashes 32 zero bytes.
