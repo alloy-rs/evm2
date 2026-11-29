@@ -2,13 +2,13 @@ use crate::tracing::{
     types::{CallKind, CallTraceNode, CallTraceStep, StepDelta, TraceMemberOrder},
     utils::load_account_code,
 };
-use alloc::{string::ToString, vec, vec::Vec};
+use alloc::{string::ToString, vec::Vec};
 use alloy_primitives::{
     Address, Bytes, U64,
     map::{HashMap, HashSet},
 };
 use alloy_rpc_types_eth::TransactionInfo;
-use alloy_rpc_types_trace::parity::*;
+use alloy_rpc_types_trace::{geth::FlatCallConfig, parity::*};
 use core::mem;
 use evm2::{
     AccountInfo, EvmTypesHost, TxResultExt, TxResultWithState,
@@ -91,16 +91,7 @@ impl ParityTraceBuilder {
         self,
         info: TransactionInfo,
     ) -> impl Iterator<Item = LocalizedTransactionTrace> {
-        self.into_transaction_traces_iter().map(move |trace| {
-            let TransactionInfo { hash, index, block_hash, block_number, .. } = info;
-            LocalizedTransactionTrace {
-                trace,
-                transaction_position: index,
-                transaction_hash: hash,
-                block_number,
-                block_hash,
-            }
-        })
+        self.into_transaction_traces_iter().map(move |trace| localize(trace, info))
     }
 
     /// Returns all recorded traces for `trace_transaction`
@@ -205,14 +196,25 @@ impl ParityTraceBuilder {
 
     /// Returns an iterator over all recorded traces for `trace_transaction`.
     pub fn into_transaction_traces_iter(self) -> impl Iterator<Item = TransactionTrace> {
-        TransactionTraceIter {
-            root: (!self.nodes.is_empty()).then_some(0),
-            remaining: self.nodes.len()
-                - self.excluded.iter().filter(|&&excluded| excluded).count(),
-            nodes: self.nodes,
-            parents: Vec::new(),
-            selfdestructs: Vec::new(),
-        }
+        let count = self.nodes.len() - self.excluded.iter().filter(|&&excluded| excluded).count();
+        let mut nodes = self.nodes.into_iter();
+        let mut first = 0;
+        TransactionTraceIter::new(nodes.len() == 0, count, move |idx, address| {
+            // The recorder appends calls in visit order. Consume that prefix without writing
+            // an empty CallTraceNode back into each slot. Manually assembled arenas can have
+            // a different child order, and precompile filtering can leave holes.
+            let mut node = if idx == first {
+                first += 1;
+                nodes.next().expect("missing trace node")
+            } else if let Some(offset) = idx.checked_sub(first) {
+                mem::take(&mut nodes.as_mut_slice()[offset])
+            } else {
+                CallTraceNode::default()
+            };
+            let mut trace = node.take_parity_transaction_trace(address);
+            let last = selfdestruct_child(&node, &mut trace);
+            (trace, node.children.into_iter(), last)
+        })
     }
 
     /// Returns the raw traces of the transaction
@@ -362,6 +364,14 @@ pub enum PrecompileExclusion {
 }
 
 impl PrecompileExclusion {
+    pub(crate) fn for_flat_call(config: &FlatCallConfig) -> Self {
+        if config.include_precompiles.unwrap_or_default() {
+            Self::None
+        } else {
+            Self::CallAndStaticCall
+        }
+    }
+
     fn excludes(self, node: &CallTraceNode) -> bool {
         node.parent.is_some()
             && node.is_precompile()
@@ -409,19 +419,98 @@ fn collect_traces<T>(iter: impl Iterator<Item = T>) -> Vec<T> {
     traces
 }
 
-/// Walks the already-filtered child lists in trace address order. A selfdestruct is the last
-/// child of its call, even when that call had real children.
-struct TransactionTraceIter {
-    nodes: Vec<CallTraceNode>,
+const fn localize(trace: TransactionTrace, info: TransactionInfo) -> LocalizedTransactionTrace {
+    let TransactionInfo { hash, index, block_hash, block_number, .. } = info;
+    LocalizedTransactionTrace {
+        trace,
+        transaction_position: index,
+        transaction_hash: hash,
+        block_number,
+        block_hash,
+    }
+}
+
+/// Materializes flatCallTracer output without cloning or mutating the shared recording.
+pub(crate) fn flat_call_traces(
+    nodes: &[CallTraceNode],
+    config: &FlatCallConfig,
+    gas_used: u64,
+    info: TransactionInfo,
+) -> Vec<LocalizedTransactionTrace> {
+    let exclusion = PrecompileExclusion::for_flat_call(config);
+    let filtering =
+        exclusion != PrecompileExclusion::None && nodes.iter().any(|n| exclusion.excludes(n));
+    let lower_bound = if filtering { 0 } else { nodes.len() };
+    let iter = TransactionTraceIter::new(nodes.is_empty(), lower_bound, |idx, address| {
+        let node = &nodes[idx];
+        let children = node
+            .children
+            .iter()
+            .copied()
+            .filter(move |&i| !filtering || !exclusion.excludes(&nodes[i]));
+        let mut trace = node.parity_transaction_trace(address);
+        if filtering {
+            trace.subtraces = children.clone().count();
+        }
+        if idx == 0 {
+            match &mut trace.result {
+                Some(TraceOutput::Call(out)) => out.gas_used = gas_used,
+                Some(TraceOutput::Create(out)) => out.gas_used = gas_used,
+                None => {}
+            }
+        }
+        let last = selfdestruct_child(node, &mut trace);
+        (trace, children, last)
+    });
+    collect_traces(iter.map(|trace| localize(trace, info)))
+}
+
+fn selfdestruct_child(
+    node: &CallTraceNode,
+    trace: &mut TransactionTrace,
+) -> Option<TransactionTrace> {
+    if !node.is_selfdestruct() {
+        return None;
+    }
+    let mut address = Vec::with_capacity(trace.trace_address.len() + 1);
+    address.extend_from_slice(&trace.trace_address);
+    address.push(trace.subtraces);
+    let child = node.parity_selfdestruct_trace(address)?;
+    trace.subtraces += 1;
+    Some(child)
+}
+
+/// Walks visible children in trace address order. A selfdestruct is the last child of its call.
+struct TransactionTraceIter<F, I> {
+    frame: F,
     root: Option<usize>,
+    /// Lower bound on the number of visible calls remaining.
     remaining: usize,
-    /// Each open parent's children and the number visited so far.
-    parents: Vec<(vec::IntoIter<usize>, usize)>,
-    /// Synthetic traces awaiting the end of the parent at this stack depth.
+    parents: Vec<(I, usize)>,
     selfdestructs: Vec<(usize, TransactionTrace)>,
 }
 
-impl Iterator for TransactionTraceIter {
+impl<F, I> TransactionTraceIter<F, I>
+where
+    F: FnMut(usize, Vec<usize>) -> (TransactionTrace, I, Option<TransactionTrace>),
+    I: Iterator<Item = usize>,
+{
+    fn new(empty: bool, remaining: usize, frame: F) -> Self {
+        Self {
+            frame,
+            root: (!empty).then_some(0),
+            remaining,
+            parents: Vec::new(),
+            selfdestructs: Vec::new(),
+        }
+    }
+}
+
+impl<F, I> Iterator for TransactionTraceIter<F, I>
+where
+    F: FnMut(usize, Vec<usize>) -> (TransactionTrace, I, Option<TransactionTrace>),
+    I: Iterator<Item = usize>,
+{
     type Item = TransactionTrace;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -443,22 +532,15 @@ impl Iterator for TransactionTraceIter {
             }
         };
 
-        let mut node = mem::take(&mut self.nodes[idx]);
         let address = self.parents.iter().map(|(_, visited)| visited - 1).collect();
-        let mut trace = node.take_parity_transaction_trace(address);
-        if node.is_selfdestruct() {
-            let mut address = Vec::with_capacity(trace.trace_address.len() + 1);
-            address.extend_from_slice(&trace.trace_address);
-            address.push(trace.subtraces);
-            if let Some(last_child) = node.parity_selfdestruct_trace(address) {
-                trace.subtraces += 1;
-                self.selfdestructs.push((self.parents.len() + 1, last_child));
-            }
+        let (trace, children, last) = (self.frame)(idx, address);
+        if let Some(last) = last {
+            self.selfdestructs.push((self.parents.len() + 1, last));
         }
         if trace.subtraces != 0 {
-            self.parents.push((node.children.into_iter(), 0));
+            self.parents.push((children, 0));
         }
-        self.remaining -= 1;
+        self.remaining = self.remaining.saturating_sub(1);
         Some(trace)
     }
 
@@ -562,7 +644,7 @@ pub fn populate_state_diff(
 mod tests {
     use super::*;
     use crate::tracing::types::{CallTrace, SelfdestructTrace};
-    use alloc::boxed::Box;
+    use alloc::{boxed::Box, vec};
     use alloy_primitives::U256;
 
     #[test]
@@ -673,7 +755,8 @@ mod tests {
     #[test]
     fn nested_selfdestructs_follow_their_own_children() {
         let mut nodes = vec![CallTraceNode::default(); 4];
-        for (idx, parent) in [(1, 0), (2, 1), (3, 0)] {
+        // The child lists are in execution order even when the arena is stored differently.
+        for (idx, parent) in [(2, 0), (1, 2), (3, 0)] {
             nodes[idx].idx = idx;
             nodes[idx].parent = Some(parent);
             nodes[parent].children.push(idx);
@@ -737,6 +820,19 @@ mod tests {
                 ..Default::default()
             },
         ];
+
+        for include_precompiles in [false, true] {
+            let config = FlatCallConfig {
+                include_precompiles: Some(include_precompiles),
+                ..Default::default()
+            };
+            let info = TransactionInfo::default();
+            let expected =
+                ParityTraceBuilder::new(nodes.clone(), PrecompileExclusion::for_flat_call(&config))
+                    .with_transaction_gas_used(12345)
+                    .into_localized_transaction_traces(info);
+            assert_eq!(flat_call_traces(&nodes, &config, 12345, info), expected);
+        }
 
         let traces = ParityTraceBuilder::new(nodes, PrecompileExclusion::CallAndStaticCall)
             .into_transaction_traces();

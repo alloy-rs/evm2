@@ -363,12 +363,7 @@ impl TracingInspector {
     /// tracer's `includePrecompiles` option says.
     #[inline]
     pub fn into_flat_call_builder(self, config: &FlatCallConfig) -> ParityTraceBuilder {
-        let exclusion = if config.include_precompiles.unwrap_or_default() {
-            PrecompileExclusion::None
-        } else {
-            PrecompileExclusion::CallAndStaticCall
-        };
-        ParityTraceBuilder::new(self.traces.arena, exclusion)
+        ParityTraceBuilder::new(self.traces.arena, PrecompileExclusion::for_flat_call(config))
     }
 
     /// Consumes the Inspector and returns a [GethTraceBuilder].
