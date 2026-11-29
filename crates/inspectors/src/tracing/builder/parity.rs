@@ -313,8 +313,8 @@ impl ParityTraceBuilder {
     ///
     /// Iteratively creates a VM trace by traversing the recorded nodes in the arena
     fn make_vm_trace(&self, start: &CallTraceNode) -> VmTrace {
-        let mut child_idx_stack = Vec::with_capacity(self.nodes.len());
-        let mut sub_stack = Vec::with_capacity(self.nodes.len());
+        let mut child_idx_stack = Vec::new();
+        let mut sub_stack = Vec::with_capacity(start.children.len());
 
         // Excluded precompile calls are not attached to their parent; collect them in call order.
         let mut precompiles = HashMap::<usize, Vec<&CallTraceNode>>::default();
@@ -342,8 +342,8 @@ impl ParityTraceBuilder {
                     let mut instructions = Vec::with_capacity(current.trace.steps.len());
                     // The subtraces of this frame's children are the last entries on the stack,
                     // in call order; those of earlier siblings stay queued for their parents.
-                    let mut children =
-                        sub_stack.split_off(sub_stack.len() - current.children.len());
+                    let children_start = sub_stack.len() - current.children.len();
+                    let children = &mut sub_stack[children_start..];
                     let mut precompiles =
                         precompiles.remove(&current.idx).unwrap_or_default().into_iter();
 
@@ -377,6 +377,7 @@ impl ParityTraceBuilder {
                         instructions.push(self.make_instruction(step, delta, maybe_sub_call));
                     }
 
+                    sub_stack.truncate(children_start);
                     match current.parent {
                         Some(parent) => {
                             // A call or creation that failed its precheck entered no frame.
@@ -422,7 +423,11 @@ impl ParityTraceBuilder {
             cost: step.gas_cost,
             ex: maybe_execution,
             sub: maybe_sub_call,
-            op: Some(step.op.to_string()),
+            op: Some(if step.op.is_valid() {
+                step.op.as_str().into()
+            } else {
+                step.op.to_string()
+            }),
             idx: None,
         }
     }
