@@ -2462,7 +2462,7 @@ fn test_geth_calltracer_log_index_eip7708_revert() {
         });
 
     let mut insp = TracingInspector::new(TracingInspectorConfig::default_geth().record_logs());
-    let mut evm = context.build_mainnet().with_inspector(&mut insp);
+    let mut evm = context.clone().build_mainnet().with_inspector(&mut insp);
 
     let res = evm
         .inspect_tx(TxEnv {
@@ -2497,6 +2497,38 @@ fn test_geth_calltracer_log_index_eip7708_revert() {
     assert_eq!(top_call.logs.len(), 1);
     assert_eq!(top_call.logs[0].index, Some(1));
     assert_eq!(top_call.logs[0].position, Some(0));
+
+    // Exercise the root-only recorder, including gas fields, a committed child and a reverted one.
+    let opts = CallConfig::default().only_top_call().with_log();
+    // DebugInspector overrides the root execution gas allowance with the transaction gas limit.
+    insp.set_transaction_gas_limit(1_000_000);
+    let expected =
+        insp.geth_builder().geth_call_traces_with_result_gas(opts, &res.tx_result.result);
+    let mut inspector = DebugInspector::new(
+        serde_json::from_value(json!({
+            "tracer": "callTracer", "tracerConfig": opts
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut evm = context.build_mainnet().with_inspector(&mut inspector);
+    let res = evm
+        .inspect_tx(TxEnv {
+            caller,
+            gas_limit: 1_000_000,
+            kind: TransactTo::Call(contract),
+            ..Default::default()
+        })
+        .unwrap();
+    let (ctx, inspector) = evm.ctx_inspector();
+    let tx = ctx.tx().envelope();
+    let block = *ctx.block();
+    for _ in 0..2 {
+        let frame = inspector.get_result(None, &tx, &block, &res.tx_result, ctx.db_mut()).unwrap();
+        assert_eq!(frame, GethTrace::CallTracer(expected.clone()));
+    }
+    let DebugInspector::CallTracer(recording, _) = inspector else { unreachable!() };
+    assert_eq!(recording.traces().nodes().len(), 1);
 }
 
 #[test]
@@ -2504,6 +2536,10 @@ fn test_debug_call_log_index_seed_and_reset() {
     let account = address!("1000000000000000000000000000000000000001");
     for options in [
         serde_json::json!({ "tracer": "callTracer", "tracerConfig": { "withLog": true } }),
+        serde_json::json!({ "tracer": "callTracer", "tracerConfig": { "onlyTopCall": true, "withLog": true } }),
+        serde_json::json!({ "tracer": "muxTracer", "tracerConfig": {
+            "callTracer": { "onlyTopCall": true, "withLog": true }, "prestateTracer": {}
+        } }),
         serde_json::json!({ "tracer": "erc7562Tracer", "tracerConfig": { "withLog": true } }),
         serde_json::json!({ "tracer": "muxTracer", "tracerConfig": {
             "callTracer": { "withLog": true }
@@ -3586,6 +3622,12 @@ fn debug_inspector_limits_halt_steps_and_call_inputs() {
     for (options, code, halts) in [
         (json!({}), looping, true),
         (json!({"tracer": "callTracer"}), call, true),
+        (json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": true}}), call, true),
+        (
+            json!({"tracer": "muxTracer", "tracerConfig": {"callTracer": {"onlyTopCall": true}, "prestateTracer": {}}}),
+            call,
+            true,
+        ),
         (json!({"tracer": "erc7562Tracer"}), call, true),
         (json!({"tracer": "muxTracer", "tracerConfig": {"callTracer": {}}}), call, true),
         (json!({"tracer": "muxTracer", "tracerConfig": {"erc7562Tracer": {}}}), call, true),
@@ -3654,6 +3696,10 @@ fn debug_inspector_recorded_bytes_sums_mux_tracers() {
         inspector.recorded_bytes()
     };
     let call = recorded(json!({"tracer": "callTracer"}));
+    assert_eq!(
+        recorded(json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": true}})),
+        call
+    );
     let erc7562 = recorded(json!({"tracer": "erc7562Tracer"}));
     assert!(call > 0 && erc7562 > 0, "{call} {erc7562}");
     let mux = recorded(json!({

@@ -30,7 +30,7 @@ use alloc::boxed::Box;
 ///
 /// This inspector can be re-used for tracing multiple transactions. This is supported by
 /// requiring caller to invoke [`DebugInspector::fuse`] after each transaction. See method
-/// documentation for more details.
+/// documentation for more details. Inspectors created for `onlyTopCall` retain the root frame.
 #[derive(Debug)]
 pub enum DebugInspector {
     /// FourByte tracer
@@ -112,12 +112,7 @@ impl DebugInspector {
                     GethDebugBuiltInTracerType::CallTracer => {
                         let config = tracer_config.into_call_config()?;
 
-                        Self::CallTracer(
-                            TracingInspector::new(TracingInspectorConfig::from_geth_call_config(
-                                &config,
-                            )),
-                            config,
-                        )
+                        Self::call_tracer(config)
                     }
                     GethDebugBuiltInTracerType::PreStateTracer => {
                         let config = tracer_config.into_pre_state_config()?;
@@ -191,6 +186,16 @@ impl DebugInspector {
         };
 
         Ok(this)
+    }
+
+    fn call_tracer(config: CallConfig) -> Self {
+        let recording = TracingInspectorConfig::from_geth_call_config(&config);
+        let inspector = if config.only_top_call.unwrap_or_default() {
+            TracingInspector::for_rpc_root(recording)
+        } else {
+            TracingInspector::new(recording)
+        };
+        Self::CallTracer(inspector, config)
     }
 
     /// Applies the limits to the tracers that record trace data, see [`Self::set_limits`].
@@ -427,7 +432,7 @@ macro_rules! delegate {
     ($self:expr => $insp:ident.$method:ident($($arg:expr),*)) => {
         match $self {
             Self::FourByte($insp) => Inspector::<T>::$method($insp, $($arg),*),
-            Self::CallTracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
+            Self::CallTracer($insp, config) => call_tracer_hook!($insp, config.only_top_call.unwrap_or_default(), T, $method($($arg),*)),
             Self::PreStateTracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
             Self::FlatCallTracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Erc7562Tracer($insp) => Inspector::<T>::$method($insp, $($arg),*),

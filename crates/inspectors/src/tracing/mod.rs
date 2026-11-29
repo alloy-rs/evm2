@@ -69,6 +69,24 @@ pub use writer::{TraceWriter, TraceWriterConfig};
 #[allow(dead_code)]
 pub mod js;
 
+mod top_call;
+
+// Keep selection of the RPC-only recorder out of the general inspector's call and step hooks.
+macro_rules! call_tracer_hook {
+    ($insp:ident, $only_root:expr, $ty:ty, inspector_config()) => {{
+        // Both paths select the same step hooks, including when a byte limit can halt execution.
+        let _ = $only_root;
+        evm2::Inspector::<$ty>::inspector_config($insp)
+    }};
+    ($insp:ident, $only_root:expr, $ty:ty, $hook:ident($($arg:expr),*)) => {
+        if $insp.rpc_only && $only_root {
+            evm2::Inspector::<$ty>::$hook(&mut crate::tracing::top_call::TopCall($insp), $($arg),*)
+        } else {
+            evm2::Inspector::<$ty>::$hook($insp, $($arg),*)
+        }
+    };
+}
+
 mod mux;
 pub use mux::{Error as MuxError, MuxInspector};
 
@@ -86,10 +104,12 @@ pub use raw_struct_log::{RawDefaultFrame, RawStructLogInspector};
 /// The [TracingInspector] keeps track of everything by:
 ///   1. start tracking steps/calls on [Inspector::step] and [Inspector::call]
 ///   2. complete steps/calls on [Inspector::step_end] and [Inspector::call_end]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TracingInspector {
     /// Configures what and how the inspector records traces.
     config: TracingInspectorConfig,
+    /// Debug-only recorder that can skip frames outside the requested RPC result.
+    rpc_only: bool,
     /// Tracks retained and copied trace bytes.
     budget: TraceBudget,
     /// Records all call traces
@@ -124,10 +144,38 @@ pub struct TracingInspector {
     precompiles: Option<PrewarmSet>,
 }
 
+impl Default for TracingInspector {
+    fn default() -> Self {
+        Self::new(TracingInspectorConfig::default())
+    }
+}
+
 impl TracingInspector {
-    /// Returns a new instance for the given config
+    /// Returns a new instance for the given config.
     pub fn new(config: TracingInspectorConfig) -> Self {
-        Self { config, ..Default::default() }
+        Self::with_arena(config, false, CallTraceArena::default())
+    }
+
+    fn for_rpc_root(config: TracingInspectorConfig) -> Self {
+        let traces = CallTraceArena { arena: alloc::vec![CallTraceNode::default()] };
+        Self::with_arena(config, true, traces)
+    }
+
+    fn with_arena(config: TracingInspectorConfig, rpc_only: bool, traces: CallTraceArena) -> Self {
+        Self {
+            config,
+            rpc_only,
+            traces,
+            budget: TraceBudget::default(),
+            trace_stack: Vec::new(),
+            log_count: 0,
+            step_stack: Vec::new(),
+            recorded_steps: 0,
+            spec_id: None,
+            features: EvmFeatures::default(),
+            reusable_step_vecs: Vec::new(),
+            precompiles: None,
+        }
     }
 
     /// Configures the byte budget for recorded trace data.
@@ -168,6 +216,7 @@ impl TracingInspector {
             features,
             precompiles,
             // kept
+            rpc_only: _,
             config,
             budget,
             reusable_step_vecs,
@@ -210,6 +259,7 @@ impl TracingInspector {
 
     /// Returns a mutable reference to the config of the inspector.
     pub const fn config_mut(&mut self) -> &mut TracingInspectorConfig {
+        self.rpc_only = false;
         &mut self.config
     }
 
@@ -218,6 +268,7 @@ impl TracingInspector {
         &mut self,
         f: impl FnOnce(TracingInspectorConfig) -> TracingInspectorConfig,
     ) {
+        self.rpc_only = false;
         self.config = f(self.config);
     }
 
@@ -1020,6 +1071,11 @@ const fn storage_write(op: u8, stack: &[U256]) -> Option<StorageDelta> {
 struct TraceStackEntry {
     trace_idx: usize,
     log_count: usize,
+}
+
+impl TraceStackEntry {
+    /// Checkpoint for a hidden descendant with no entry in the arena.
+    const HIDDEN: usize = usize::MAX;
 }
 
 /// A step waiting for `step_end`.
