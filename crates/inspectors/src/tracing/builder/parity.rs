@@ -9,7 +9,7 @@ use alloy_primitives::{
 };
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::parity::*;
-use core::iter::Peekable;
+use core::mem;
 use evm2::{
     AccountInfo, EvmTypesHost, TxResultExt, TxResultWithState,
     evm::{DbResult, DynDatabase, PendingState},
@@ -25,7 +25,7 @@ pub struct ParityTraceBuilder {
     /// Recorded trace nodes
     nodes: Vec<CallTraceNode>,
     /// Marks the calls to precompiles left out of the traces, and everything they called; their
-    /// parents no longer list them as children.
+    /// parents no longer list them as children. Empty when all calls are included.
     excluded: Vec<bool>,
 }
 
@@ -33,13 +33,14 @@ impl ParityTraceBuilder {
     /// Returns a new instance of the builder that leaves out the calls to precompiles selected by
     /// `exclusion`.
     pub fn new(mut nodes: Vec<CallTraceNode>, exclusion: PrecompileExclusion) -> Self {
+        let Some(first) = nodes.iter().position(|node| exclusion.excludes(node)) else {
+            return Self { nodes, excluded: Vec::new() };
+        };
         // Parents always precede their children in the arena.
-        let mut excluded = Vec::<bool>::with_capacity(nodes.len());
-        for node in &nodes {
+        let mut excluded = Vec::with_capacity(nodes.len());
+        excluded.resize(first, false);
+        for node in &nodes[first..] {
             excluded.push(exclusion.excludes(node) || node.parent.is_some_and(|p| excluded[p]));
-        }
-        if !excluded.contains(&true) {
-            return Self { nodes, excluded };
         }
 
         for node in &mut nodes {
@@ -85,42 +86,6 @@ impl ParityTraceBuilder {
         self
     }
 
-    /// Returns the trace addresses of all call nodes in the set
-    ///
-    /// The `traceAddress` field of all returned traces, gives the exact location in the call trace
-    /// [index in root, index in first CALL, index in second CALL, …].
-    ///
-    /// Each entry in the returned vector represents the trace address of the corresponding node in
-    /// the nodes set.
-    ///
-    /// CAUTION: This also includes excluded precompile calls, which have an empty trace address, as
-    /// they are not tracked as children of their parent.
-    fn trace_addresses(&self) -> Vec<Vec<usize>> {
-        let mut all_addresses = vec![Vec::new(); self.nodes.len()];
-        // Parents always precede their children in the arena, so a single forward pass can derive
-        // every child's address from its parent's.
-        for (idx, node) in self.nodes.iter().enumerate() {
-            for (call_idx, &child) in node.children.iter().enumerate() {
-                let parent_address = &all_addresses[idx];
-                let mut address = Vec::with_capacity(parent_address.len() + 1);
-                address.extend_from_slice(parent_address);
-                address.push(call_idx);
-                all_addresses[child] = address;
-            }
-        }
-        all_addresses
-    }
-
-    /// Returns an iterator over all nodes to trace
-    ///
-    /// This excludes the calls to precompiles selected by the builder's [`PrecompileExclusion`].
-    fn iter_traceable_nodes(&self) -> impl Iterator<Item = &CallTraceNode> {
-        self.nodes
-            .iter()
-            .zip(&self.excluded)
-            .filter_map(|(node, &excluded)| (!excluded).then_some(node))
-    }
-
     /// Returns an iterator over all recorded traces  for `trace_transaction`
     pub fn into_localized_transaction_traces_iter(
         self,
@@ -143,7 +108,7 @@ impl ParityTraceBuilder {
         self,
         info: TransactionInfo,
     ) -> Vec<LocalizedTransactionTrace> {
-        self.into_localized_transaction_traces_iter(info).collect()
+        collect_traces(self.into_localized_transaction_traces_iter(info))
     }
 
     /// Consumes the inspector and returns the trace results according to the configured trace
@@ -230,76 +195,29 @@ impl ParityTraceBuilder {
 
         let vm_trace = trace_types.contains(&TraceType::VmTrace).then(|| self.vm_trace());
 
-        let traces = trace_types.contains(&TraceType::Trace).then(|| self.transaction_traces());
+        let traces =
+            trace_types.contains(&TraceType::Trace).then(|| self.into_transaction_traces());
 
         let diff = with_diff.then(StateDiff::default);
 
         (traces, vm_trace, diff)
     }
 
-    /// Returns all the ordered [`TransactionTrace`], including selfdestructs.
-    ///
-    /// Selfdestructs appear as individual [`TransactionTrace`] instance but selfdestructs are
-    /// tracked as metadata of the recorded nodes.
-    fn transaction_traces(&self) -> Vec<TransactionTrace> {
-        let mut traces = Vec::with_capacity(self.nodes.len());
-        let mut trace_addresses = self.trace_addresses();
-        // Boolean marker to track if sorting for selfdestruct is needed
-        let mut sorting_selfdestruct = false;
-
-        for node in self.iter_traceable_nodes() {
-            let trace_address = core::mem::take(&mut trace_addresses[node.idx]);
-            let trace = node.parity_transaction_trace(trace_address);
-            traces.push(trace);
-
-            if node.is_selfdestruct() {
-                // selfdestructs are not recorded as individual call traces but are derived from
-                // the call trace and are added as additional `TransactionTrace` objects in the
-                // trace array
-                let addr = {
-                    let last = traces.last_mut().expect("exists");
-                    let mut addr = Vec::with_capacity(last.trace_address.len() + 1);
-                    addr.extend_from_slice(&last.trace_address);
-                    addr.push(last.subtraces);
-                    last.subtraces += 1;
-                    addr
-                };
-
-                if let Some(trace) = node.parity_selfdestruct_trace(addr) {
-                    traces.push(trace);
-                    sorting_selfdestruct = true;
-                }
-            }
-        }
-
-        // Sort the traces only if a selfdestruct trace was encountered
-        if sorting_selfdestruct {
-            traces.sort_unstable_by(|a, b| a.trace_address.cmp(&b.trace_address));
-        }
-        traces
-    }
-
-    /// Returns an iterator over all recorded traces  for `trace_transaction`
+    /// Returns an iterator over all recorded traces for `trace_transaction`.
     pub fn into_transaction_traces_iter(self) -> impl Iterator<Item = TransactionTrace> {
-        let trace_addresses = self.trace_addresses();
         TransactionTraceIter {
-            next_selfdestructs: Default::default(),
-            iter: self
-                .nodes
-                .into_iter()
-                .zip(trace_addresses)
-                .zip(self.excluded)
-                .filter(|(_, excluded)| !excluded)
-                .map(|((node, trace_address), _)| {
-                    (node.parity_transaction_trace(trace_address), node)
-                })
-                .peekable(),
+            root: (!self.nodes.is_empty()).then_some(0),
+            remaining: self.nodes.len()
+                - self.excluded.iter().filter(|&&excluded| excluded).count(),
+            nodes: self.nodes,
+            parents: Vec::new(),
+            selfdestructs: Vec::new(),
         }
     }
 
     /// Returns the raw traces of the transaction
     pub fn into_transaction_traces(self) -> Vec<TransactionTrace> {
-        self.into_transaction_traces_iter().collect()
+        collect_traces(self.into_transaction_traces_iter())
     }
 
     /// Creates a VM trace by walking over `CallTraceNode`s
@@ -483,53 +401,69 @@ const fn entered_frame(node: &CallTraceNode) -> bool {
     )
 }
 
-/// An iterator for [TransactionTrace]s
-struct TransactionTraceIter<Iter: Iterator> {
-    /// The iterator over all traces
-    iter: Peekable<Iter>,
-    /// The selfdestruct objects that are derived from the yielded traces.
-    ///
-    /// This is a stack because we need to yield them in the correct order.
-    next_selfdestructs: Vec<TransactionTrace>,
+/// Reserve the visible call count, including for single-call traces where the default minimum
+/// vector growth would reserve several large RPC objects.
+fn collect_traces<T>(iter: impl Iterator<Item = T>) -> Vec<T> {
+    let mut traces = Vec::with_capacity(iter.size_hint().0);
+    traces.extend(iter);
+    traces
 }
 
-impl<Iter> Iterator for TransactionTraceIter<Iter>
-where
-    Iter: Iterator<Item = (TransactionTrace, CallTraceNode)>,
-{
+/// Walks the already-filtered child lists in trace address order. A selfdestruct is the last
+/// child of its call, even when that call had real children.
+struct TransactionTraceIter {
+    nodes: Vec<CallTraceNode>,
+    root: Option<usize>,
+    remaining: usize,
+    /// Each open parent's children and the number visited so far.
+    parents: Vec<(vec::IntoIter<usize>, usize)>,
+    /// Synthetic traces awaiting the end of the parent at this stack depth.
+    selfdestructs: Vec<(usize, TransactionTrace)>,
+}
+
+impl Iterator for TransactionTraceIter {
     type Item = TransactionTrace;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // ensure the selfdestruct trace is emitted just at the ending of the same depth
-        if !self.next_selfdestructs.is_empty() {
-            // find the next selfdestruct to yield
-            if let Some((next_trace, _)) = self.iter.peek() {
-                // find the most recently recorded selfdestruct that has a lower address
-                if let Some(pos) = self
-                    .next_selfdestructs
-                    .iter()
-                    .rposition(|selfdestruct| selfdestruct.trace_address < next_trace.trace_address)
-                {
-                    return Some(self.next_selfdestructs.remove(pos));
+        let idx = if let Some(root) = self.root.take() {
+            root
+        } else {
+            loop {
+                let (children, visited) = self.parents.last_mut()?;
+                if let Some(child) = children.next() {
+                    *visited += 1;
+                    break child;
                 }
-            } else {
-                // drain the recorded selfdestructs
-                return self.next_selfdestructs.pop();
+                let depth = self.parents.len();
+                self.parents.pop();
+                if let Some((_, trace)) = self.selfdestructs.pop_if(|(parent, _)| *parent == depth)
+                {
+                    return Some(trace);
+                }
             }
-        }
+        };
 
-        let (mut trace, node) = self.iter.next()?;
+        let mut node = mem::take(&mut self.nodes[idx]);
+        let address = self.parents.iter().map(|(_, visited)| visited - 1).collect();
+        let mut trace = node.take_parity_transaction_trace(address);
         if node.is_selfdestruct() {
-            // since selfdestructs are emitted as additional trace, increase the trace count
-            let mut addr = trace.trace_address.clone();
-            addr.push(trace.subtraces);
-            // need to account for the additional selfdestruct trace
-            trace.subtraces += 1;
-            if let Some(selfdestruct) = node.parity_selfdestruct_trace(addr) {
-                self.next_selfdestructs.push(selfdestruct);
+            let mut address = Vec::with_capacity(trace.trace_address.len() + 1);
+            address.extend_from_slice(&trace.trace_address);
+            address.push(trace.subtraces);
+            if let Some(last_child) = node.parity_selfdestruct_trace(address) {
+                trace.subtraces += 1;
+                self.selfdestructs.push((self.parents.len() + 1, last_child));
             }
         }
+        if trace.subtraces != 0 {
+            self.parents.push((node.children.into_iter(), 0));
+        }
+        self.remaining -= 1;
         Some(trace)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining + self.selfdestructs.len(), None)
     }
 }
 
@@ -734,6 +668,35 @@ mod tests {
         // [0, 1] suicide
         assert_eq!(traces[3].trace_address, vec![0, 1]);
         assert!(traces[3].action.is_selfdestruct());
+    }
+
+    #[test]
+    fn nested_selfdestructs_follow_their_own_children() {
+        let mut nodes = vec![CallTraceNode::default(); 4];
+        for (idx, parent) in [(1, 0), (2, 1), (3, 0)] {
+            nodes[idx].idx = idx;
+            nodes[idx].parent = Some(parent);
+            nodes[parent].children.push(idx);
+        }
+        for node in &mut nodes[..3] {
+            node.trace.status = Some(InstrStop::SelfDestruct);
+        }
+        let traces = ParityTraceBuilder::new(nodes, PrecompileExclusion::None)
+            .into_transaction_traces_iter()
+            .map(|trace| (trace.trace_address, trace.subtraces, trace.action.is_selfdestruct()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            traces,
+            [
+                (vec![], 3, false),
+                (vec![0], 2, false),
+                (vec![0, 0], 1, false),
+                (vec![0, 0, 0], 0, true),
+                (vec![0, 1], 0, true),
+                (vec![1], 0, false),
+                (vec![2], 0, true),
+            ]
+        );
     }
 
     #[test]
