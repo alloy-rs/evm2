@@ -10,7 +10,6 @@ use crate::tracing::{
     types::CallKind,
 };
 use alloc::{
-    boxed::Box,
     format,
     rc::Rc,
     string::{String, ToString},
@@ -132,8 +131,8 @@ pub(crate) struct ReusableStepLog {
 }
 
 impl ReusableStepLog {
-    pub(crate) fn new(ctx: &mut Context, op_names: OpcodeNames) -> JsResult<Self> {
-        let state = Shared::new(StepLogState::new(op_names));
+    pub(crate) fn new(ctx: &mut Context) -> JsResult<Self> {
+        let state = Shared::new(StepLogState::default());
         let object = JsObject::with_object_proto(ctx.intrinsics());
 
         object.set(js_string!("op"), build_step_op_object(state.clone(), ctx)?, false, ctx)?;
@@ -635,7 +634,7 @@ impl StepSnapshot {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct StepLogState {
     snapshot: StepSnapshot,
     cost: u64,
@@ -644,7 +643,6 @@ struct StepLogState {
     error: Option<String>,
     contract: Contract,
     call_id: u64,
-    op_names: OpcodeNames,
 }
 
 impl core::ops::Deref for StepLogState {
@@ -660,45 +658,19 @@ impl core::ops::DerefMut for StepLogState {
     }
 }
 
-impl StepLogState {
-    fn new(op_names: OpcodeNames) -> Self {
-        Self {
-            snapshot: StepSnapshot::default(),
-            cost: 0,
-            refund: 0,
-            depth: 0,
-            error: None,
-            contract: Contract::default(),
-            call_id: 0,
-            op_names,
-        }
+/// Share immutable opcode names across Boa contexts on this thread, filling entries on first use.
+fn opcode_name(op: u8) -> JsString {
+    std::thread_local! {
+        static NAMES: Box<[OnceCell<JsString>; 256]> = Box::new([const { OnceCell::new() }; 256]);
     }
-}
-
-/// Lazily initialized JS strings of all opcode names.
-///
-/// The first `log.op.toString()` call initializes the table; subsequent calls do not allocate.
-/// The table is shared by all step log objects an inspector creates, so rebuilding the objects on
-/// `fuse` does not rebuild the strings.
-#[derive(Clone, Debug)]
-pub(crate) struct OpcodeNames(Rc<OnceCell<Box<[JsString]>>>);
-
-impl OpcodeNames {
-    pub(crate) fn new() -> Self {
-        Self(Rc::new(OnceCell::new()))
-    }
-
-    fn get(&self, op: u8) -> JsString {
-        let names = self.0.get_or_init(|| {
-            (0..=u8::MAX)
-                .map(|op| match OpCode::new(op) {
-                    Some(op) => JsString::from(op.as_str()),
-                    None => JsString::from(format!("opcode {op:x} not defined").as_str()),
-                })
-                .collect()
-        });
-        names[op as usize].clone()
-    }
+    NAMES.with(|names| {
+        names[usize::from(op)]
+            .get_or_init(|| match OpCode::new(op) {
+                Some(op) => JsString::from(op.as_str()),
+                None => JsString::from(format!("opcode {op:x} not defined")),
+            })
+            .clone()
+    })
 }
 
 /// Pre-execution view of the stack, reconstructed from the post-execution stack and the items the
@@ -868,7 +840,7 @@ fn build_step_op_object(state: Shared<StepLogState>, ctx: &mut Context) -> JsRes
     });
     let to_string = state_fn(ctx, state, 0, |state, _, _| {
         let state = state.borrow();
-        Ok(state.op_names.get(state.op).into())
+        Ok(opcode_name(state.op).into())
     });
 
     obj.set(js_string!("toNumber"), to_number, false, ctx)?;
@@ -1159,7 +1131,7 @@ mod tests {
         register_builtins(&mut ctx).unwrap();
 
         let memory = RefCell::new(Vec::new());
-        let reusable_step = ReusableStepLog::new(&mut ctx, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut ctx).unwrap();
         with_step(&reusable_step, 0, &[], &memory, &contract, || {
             let s = "({
                 caller: function(log) { return log.contract.getCaller(); },
@@ -1460,7 +1432,7 @@ mod tests {
         let stack = [U256::from(35000); 3];
         let memory = RefCell::new(Vec::new());
         let contract = Contract::default();
-        let reusable_step = ReusableStepLog::new(&mut context, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut context).unwrap();
         with_step(&reusable_step, 0, &stack, &memory, &contract, || {
             step_fn.call(&eval, &[reusable_step.value()], &mut context).unwrap();
         });
@@ -1533,7 +1505,7 @@ mod tests {
         let stack = [U256::from(35000); 3];
         let memory = RefCell::new(Vec::new());
         let contract = Contract::default();
-        let reusable_step = ReusableStepLog::new(&mut context, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut context).unwrap();
         with_step(&reusable_step, 85, &stack, &memory, &contract, || {
             step_fn.call(&eval, &[reusable_step.value()], &mut context).unwrap();
         });
@@ -1547,7 +1519,7 @@ mod tests {
     fn test_scopes_revoke_access_on_return_error_and_unwind() {
         let mut ctx = Context::default();
         register_builtins(&mut ctx).unwrap();
-        let log = ReusableStepLog::new(&mut ctx, OpcodeNames::new()).unwrap();
+        let log = ReusableStepLog::new(&mut ctx).unwrap();
         let db = ReusableEvmDb::new(&mut ctx).unwrap();
         ctx.global_object().set(js_string!("savedLog"), log.value(), false, &mut ctx).unwrap();
         ctx.global_object().set(js_string!("savedDb"), db.value(), false, &mut ctx).unwrap();
@@ -1593,6 +1565,15 @@ mod tests {
                 .as_boolean()
                 .unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn opcode_names_preserve_geth_spelling() {
+        for (op, expected) in
+            [(opcode::STOP, "STOP"), (opcode::PUSH32, "PUSH32"), (0x0c, "opcode c not defined")]
+        {
+            assert_eq!(opcode_name(op).to_std_string().unwrap(), expected);
         }
     }
 
