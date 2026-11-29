@@ -155,7 +155,11 @@ fn jsonl(
         nodes,
         errors,
         logs: frame.struct_logs.iter(),
-        opcodes: (0..=u8::MAX).map(|byte| (OpCode::new_or_unknown(byte).as_str(), byte)).collect(),
+        // Struct logs name 0x44 PREVRANDAO from Paris on.
+        opcodes: (0..=u8::MAX)
+            .map(|byte| (OpCode::new_or_unknown(byte).as_str(), byte))
+            .chain([("PREVRANDAO", op::DIFFICULTY)])
+            .collect(),
         memory,
         out: String::new(),
     };
