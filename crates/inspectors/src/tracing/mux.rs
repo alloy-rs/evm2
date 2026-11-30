@@ -1,6 +1,6 @@
 use crate::tracing::{
-    DebugInspector, DebugInspectorError, FourByteInspector, TraceLimits, TracingInspector,
-    TracingInspectorConfig, TransactionContext, utils::transaction_info,
+    DebugInspector, DebugInspectorError, FourByteInspector, GethTraceBuilder, TraceLimits,
+    TracingInspector, TracingInspectorConfig, TransactionContext, utils::transaction_info,
 };
 use alloc::{boxed::Box, vec::Vec};
 use alloy_consensus::{Transaction, transaction::Recovered};
@@ -77,12 +77,9 @@ impl MuxInspector {
                     configs.push((builtin, TraceConfig::Call(call_config)));
                 }
                 GethDebugBuiltInTracerType::PreStateTracer => {
-                    record_calls = true;
                     let prestate_config =
                         tracer_config.unwrap_or_default().into_pre_state_config()?;
 
-                    inspector_config
-                        .merge(TracingInspectorConfig::from_geth_prestate_config(&prestate_config));
                     configs.push((builtin, TraceConfig::PreState(prestate_config)));
                 }
                 GethDebugBuiltInTracerType::NoopTracer => {
@@ -223,7 +220,10 @@ impl MuxInspector {
         }
         let tx_info = transaction_info::<T>(tx_context.as_ref(), block_env);
 
-        let mut frame = HashMap::with_capacity_and_hasher(self.configs.len(), Default::default());
+        let mut frame = HashMap::with_capacity_and_hasher(
+            self.configs.len() + self.children.len() + usize::from(self.four_byte.is_some()),
+            Default::default(),
+        );
 
         for (tracer_type, config) in &self.configs {
             let trace = match config {
@@ -237,15 +237,8 @@ impl MuxInspector {
                         continue;
                     }
                 }
-                TraceConfig::PreState(prestate_config) => {
-                    if let Some(inspector) = &self.tracing {
-                        inspector
-                            .geth_builder()
-                            .geth_prestate_traces(result, prestate_config, db)?
-                            .into()
-                    } else {
-                        continue;
-                    }
+                TraceConfig::PreState(config) => {
+                    GethTraceBuilder::prestate_from_state(result, config, db)?.into()
                 }
                 TraceConfig::FlatCall(flatcall_config) => {
                     if let Some(inspector) = &self.tracing {

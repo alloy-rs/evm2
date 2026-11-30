@@ -419,6 +419,15 @@ impl<'a> GethTraceBuilder<'a> {
     /// * `db` - The database to fetch state pre-transaction execution.
     pub fn geth_prestate_traces<T: EvmTypesHost>(
         &self,
+        result: &TxResultWithState<T>,
+        prestate_config: &PreStateConfig,
+        db: &mut dyn DynDatabase,
+    ) -> DbResult<PreStateFrame> {
+        Self::prestate_from_state(result, prestate_config, db)
+    }
+
+    /// Builds prestate output directly from the execution state, without a call arena.
+    pub(crate) fn prestate_from_state<T: EvmTypesHost>(
         TxResultWithState { pending_state, .. }: &TxResultWithState<T>,
         prestate_config: &PreStateConfig,
         db: &mut dyn DynDatabase,
@@ -426,14 +435,13 @@ impl<'a> GethTraceBuilder<'a> {
         let code_enabled = prestate_config.code_enabled();
         let storage_enabled = prestate_config.storage_enabled();
         if prestate_config.is_diff_mode() {
-            self.geth_prestate_diff_traces(pending_state, db, code_enabled, storage_enabled)
+            Self::geth_prestate_diff_traces(pending_state, db, code_enabled, storage_enabled)
         } else {
-            self.geth_prestate_pre_traces(pending_state, db, code_enabled, storage_enabled)
+            Self::geth_prestate_pre_traces(pending_state, db, code_enabled, storage_enabled)
         }
     }
 
     fn geth_prestate_pre_traces(
-        &self,
         state: &PendingState,
         db: &mut dyn DynDatabase,
         code_enabled: bool,
@@ -467,7 +475,6 @@ impl<'a> GethTraceBuilder<'a> {
     }
 
     fn geth_prestate_diff_traces(
-        &self,
         state: &PendingState,
         db: &mut dyn DynDatabase,
         code_enabled: bool,
@@ -546,7 +553,7 @@ impl<'a> GethTraceBuilder<'a> {
         // ensure we're only keeping changed entries
         state_diff.retain_changed();
 
-        self.diff_traces(&mut state_diff.pre, &mut state_diff.post, &empty_before);
+        Self::diff_traces(&mut state_diff.pre, &mut state_diff.post, &empty_before);
         Ok(PreStateFrame::Diff(state_diff))
     }
 
@@ -555,7 +562,6 @@ impl<'a> GethTraceBuilder<'a> {
     /// `empty_before` holds the accounts that were empty before the transaction. They are removed
     /// from `pre` after `post` is diffed against them.
     fn diff_traces(
-        &self,
         pre: &mut BTreeMap<Address, AccountState>,
         post: &mut BTreeMap<Address, AccountState>,
         empty_before: &AddressSet,
@@ -720,8 +726,8 @@ mod tests {
             AccountInfo::default().with_balance(U256::from(10)),
         );
 
-        let builder = GethTraceBuilder::new(Vec::new());
-        let frame = builder.geth_prestate_diff_traces(&state, &mut db, false, false).unwrap();
+        let frame =
+            GethTraceBuilder::geth_prestate_diff_traces(&state, &mut db, false, false).unwrap();
 
         match frame {
             PreStateFrame::Diff(diff) => {
@@ -749,8 +755,8 @@ mod tests {
         state.insert_account(address, None, Some(account));
 
         let mut db = InMemoryDB::default();
-        let builder = GethTraceBuilder::new(Vec::new());
-        let frame = builder.geth_prestate_diff_traces(&state, &mut db, true, false).unwrap();
+        let frame =
+            GethTraceBuilder::geth_prestate_diff_traces(&state, &mut db, true, false).unwrap();
 
         match frame {
             PreStateFrame::Diff(diff) => {
@@ -772,10 +778,9 @@ mod tests {
 
         let error = DatabaseError::new(evm2::AnyError::from("test database error"), true);
         let mut db = FailingDb::new(error.clone());
-        let builder = GethTraceBuilder::new(Vec::new());
 
         assert!(matches!(
-            builder.geth_prestate_pre_traces(&state, &mut db, false, false),
+            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false),
             Err(err) if err == error
         ));
     }
@@ -810,10 +815,10 @@ mod tests {
             state.insert_account(address, None, None);
         }
 
-        let builder = GethTraceBuilder::new(Vec::new());
         for code_enabled in [false, true] {
             let frame =
-                builder.geth_prestate_pre_traces(&state, &mut db, code_enabled, false).unwrap();
+                GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, code_enabled, false)
+                    .unwrap();
             assert_eq!(
                 frame,
                 PreStateFrame::Default(PreStateMode(BTreeMap::from([
