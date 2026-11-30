@@ -116,6 +116,8 @@ pub struct TracingInspector {
     traces: CallTraceArena,
     /// Tracks active calls
     trace_stack: Vec<TraceStackEntry>,
+    /// Whether a handler has emitted logs or run messages under an implicit root.
+    handler_logs: bool,
     /// Index of the first log of this transaction in the block.
     first_log_index: usize,
     /// Index of the next log.
@@ -170,6 +172,7 @@ impl TracingInspector {
             traces,
             budget: TraceBudget::default(),
             trace_stack: Vec::new(),
+            handler_logs: false,
             first_log_index: 0,
             log_count: 0,
             step_stack: Vec::new(),
@@ -212,6 +215,7 @@ impl TracingInspector {
         let Self {
             traces,
             trace_stack,
+            handler_logs,
             first_log_index,
             log_count,
             step_stack,
@@ -240,6 +244,7 @@ impl TracingInspector {
 
         traces.clear();
         trace_stack.clear();
+        *handler_logs = false;
         *first_log_index = 0;
         *log_count = 0;
         step_stack.clear();
@@ -386,6 +391,20 @@ impl TracingInspector {
     #[inline]
     pub fn geth_builder(&self) -> GethTraceBuilder<'_> {
         GethTraceBuilder::new_borrowed(self.traces.nodes()).with_features(self.features)
+    }
+
+    fn next_log_index<T: EvmTypes>(&mut self, host: &evm2::Evm<'_, T>) -> usize {
+        // A regular depth-zero transaction already accounts for reverts in its call hooks.
+        // Consult the transaction journal for handlers that run outside that call tree.
+        if self.trace_stack.first().is_none_or(|entry| entry.trace_idx != 0) {
+            self.handler_logs = true;
+        }
+        if self.handler_logs {
+            self.sync_transaction_logs(host.state().observed_log_count());
+        }
+        let index = self.log_count;
+        self.log_count += 1;
+        index
     }
 
     /// A handler can roll back a checkpoint spanning several calls. Retain the attempted logs
@@ -850,7 +869,7 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
         if !self.config.record_logs {
             return;
         }
-        self.sync_transaction_logs(host.state().observed_log_count());
+        let index = self.next_log_index(host);
         let (trace_idx, kind) = if let Some(entry) = self.trace_stack.last() {
             (entry.trace_idx, CallLogKind::Call)
         } else {
@@ -860,17 +879,15 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
         // The Geth builder appends a SELFDESTRUCT child when the root finishes.
         let position = trace.children.len()
             + usize::from(kind == CallLogKind::Transaction && trace.is_selfdestruct());
-        let mut log = CallLog::from(log.clone())
-            .with_position(position as u64)
-            .with_index(self.log_count as u64);
+        let mut log =
+            CallLog::from(log.clone()).with_position(position as u64).with_index(index as u64);
         log.kind = kind;
         trace.ordering.push(TraceMemberOrder::Log(trace.logs.len()));
         trace.logs.push(log);
-        self.log_count += 1;
     }
 
     fn logs_end(&mut self, count: usize) {
-        if self.config.record_logs {
+        if self.handler_logs {
             self.sync_transaction_logs(count);
         }
     }
@@ -1168,5 +1185,35 @@ mod tests {
         );
 
         assert_eq!(inspector.traces, traces);
+    }
+
+    #[test]
+    fn regular_call_respects_next_log_index() {
+        let mut inspector = TracingInspector::new(TracingInspectorConfig::none().record_logs());
+        let mut host = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            Default::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::CANCUN),
+        );
+        inspector.start_trace_on_call(
+            0,
+            Address::ZERO,
+            Bytes::new(),
+            U256::ZERO,
+            CallKind::Call,
+            Address::ZERO,
+            0,
+            None,
+        );
+        let event = Log::default();
+        for index in [5, 0] {
+            inspector.set_next_log_index(index);
+            Inspector::<BaseEvmTypes>::log(&mut inspector, &event, &mut host);
+            host.log(event.clone());
+        }
+        let logs = &inspector.traces.nodes()[0].logs;
+        assert_eq!([logs[0].index, logs[1].index], [5, 0]);
     }
 }
