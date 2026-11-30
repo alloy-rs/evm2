@@ -268,6 +268,10 @@ pub struct Evm<'a, T: EvmTypesHost> {
     /// again, and the execution guard restores it when one unwinds.
     #[derive_where(skip)]
     inspector_hook_running: bool,
+    /// Whether an [`EvmTypesHost`] message hook is running. Checked by
+    /// [`Self::assert_no_frame_running`] and restored by the execution guard on exit or unwind.
+    #[derive_where(skip)]
+    message_hook_running: bool,
     #[cfg(feature = "async")]
     #[derive_where(skip)]
     async_stack: r#async::FiberStack,
@@ -399,6 +403,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             enclosing_refund: 0,
             running: false,
             inspector_hook_running: false,
+            message_hook_running: false,
             #[cfg(feature = "async")]
             async_stack: r#async::FiberStack::default(),
             #[cfg(feature = "async")]
@@ -461,12 +466,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         assert!(!self.running, "transactions cannot be dispatched during EVM execution");
     }
 
-    /// Panics if a frame or an inspector hook is running, whose transaction environment a
-    /// transaction starting now would replace.
+    /// Panics if a frame, an inspector hook, or a message hook is running, whose transaction
+    /// environment a transaction starting now would replace.
     #[inline]
     pub(crate) fn assert_no_frame_running(&self) {
         assert!(
-            self.current_frame.is_none() && !self.inspector_hook_running,
+            self.current_frame.is_none()
+                && !self.inspector_hook_running
+                && !self.message_hook_running,
             "transactions cannot start inside a running frame"
         );
     }
@@ -485,11 +492,13 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     const fn enter_execution(&mut self) -> ExecutionGuard<'_, 'a, T> {
         let was_running = self.running;
         let was_hook_running = self.inspector_hook_running;
+        let was_message_hook_running = self.message_hook_running;
         self.running = true;
         ExecutionGuard {
             evm: self,
             was_running,
             was_hook_running,
+            was_message_hook_running,
             refund_on_exit: None,
             frame_on_exit: None,
         }
@@ -1358,6 +1367,8 @@ struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     was_running: bool,
     /// Restored also when a hook unwinds.
     was_hook_running: bool,
+    /// Restored also when a message hook unwinds.
+    was_message_hook_running: bool,
     /// The value of the enclosing refund counter to restore when the guard ends, also by
     /// unwinding.
     refund_on_exit: Option<i64>,
@@ -1370,6 +1381,7 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
     fn drop(&mut self) {
         self.evm.running = self.was_running;
         self.evm.inspector_hook_running = self.was_hook_running;
+        self.evm.message_hook_running = self.was_message_hook_running;
         if let Some(refund) = self.refund_on_exit {
             self.evm.enclosing_refund = refund;
         }
@@ -1638,9 +1650,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             | MessageKind::DelegateCall
             | MessageKind::StaticCall => self.execute_call_message(message),
         }?;
-        // Settle the returning frame's gas for its stop reason at this single exit,
-        // rather than in each result builder, so every consumer (parent
-        // `merge_child_gas`, top-level accounting, inspectors) reads the settled gas.
+        // Settle the returning frame's gas for its stop reason here, rather than in each result
+        // builder, so every consumer (parent `merge_child_gas`, top-level accounting, inspectors)
+        // reads the settled gas. `message_end` sees gas settled for the message's own stop; this
+        // settles it again for the stop `message_end` replaced it with.
         result.gas.settle_gas(result.stop);
         Ok(result)
     }
@@ -1768,6 +1781,20 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 HostError::Execution(error) => Err(error),
             };
         }
+        if let Some(result) = self.start_message(message, &checkpoint)? {
+            return Ok(result);
+        }
+        let result = self.run_create_message(message, checkpoint.clone())?;
+        self.end_message(message, checkpoint, result)
+    }
+
+    /// Runs a started create message: its initcode, then the code deposit.
+    #[inline(always)]
+    fn run_create_message(
+        &mut self,
+        message: &mut Message<T>,
+        checkpoint: StateCheckpoint,
+    ) -> Result<MessageResult<T>, ExecutionError> {
         // Empty initcode deploys an empty contract without executing the bytecode's padding STOP.
         let (stop, gas, output) = if message.code.is_empty() {
             (
@@ -1952,6 +1979,20 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             }
             self.log_eip7708_transfer(&message.caller, &message.destination, &message.value);
         }
+        if let Some(result) = self.start_message(message, &checkpoint)? {
+            return Ok(result);
+        }
+        let result = self.run_call_message(message, checkpoint.clone())?;
+        self.end_message(message, checkpoint, result)
+    }
+
+    /// Runs a started call message: a precompile or the destination's code.
+    #[inline(always)]
+    fn run_call_message(
+        &mut self,
+        message: &mut Message<T>,
+        checkpoint: StateCheckpoint,
+    ) -> Result<MessageResult<T>, ExecutionError> {
         if self.contains_precompile(message) {
             return self.execute_call_precompile(checkpoint, message);
         }
@@ -1968,6 +2009,61 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         }
         let stop = self.run_frame(message, checkpoint.clone())?;
         Ok(self.finish_call_message_run(checkpoint, stop))
+    }
+
+    /// Runs an [`EvmTypesHost`] message hook under the execution guard.
+    #[inline(always)]
+    fn call_message_hook<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let guard = self.enter_execution();
+        guard.evm.message_hook_running = true;
+        f(guard.evm)
+    }
+
+    /// Applies [`EvmTypesHost::message_start`].
+    #[inline(always)]
+    fn start_message(
+        &mut self,
+        message: &Message<T>,
+        checkpoint: &StateCheckpoint,
+    ) -> Result<Option<MessageResult<T>>, ExecutionError> {
+        let Some(stop) =
+            self.call_message_hook(|evm| T::message_start(evm, message, checkpoint))?
+        else {
+            return Ok(None);
+        };
+        assert_hook_failure_stop("message_start", stop);
+        self.state.rollback(checkpoint.clone(), self.features);
+        let result = Self::error_message_result(stop, message.gas_limit, message.reservoir);
+        self.end_message(message, checkpoint.clone(), result).map(Some)
+    }
+
+    /// Applies [`EvmTypesHost::message_end`]. A replaced stop is settled again by
+    /// [`Self::execute_message_impl`].
+    #[inline(always)]
+    fn end_message(
+        &mut self,
+        message: &Message<T>,
+        checkpoint: StateCheckpoint,
+        mut result: MessageResult<T>,
+    ) -> Result<MessageResult<T>, ExecutionError> {
+        result.gas.settle_gas(result.stop);
+        let hook_checkpoint = (!result.stop.is_success()).then(|| self.state.checkpoint());
+        let Some(stop) =
+            self.call_message_hook(|evm| T::message_end(evm, message, &checkpoint, &result))?
+        else {
+            if let Some(hook_checkpoint) = hook_checkpoint {
+                // Drop the hook's own writes: a failed message changes no state.
+                self.state.rollback_if_changed(hook_checkpoint, self.features);
+            }
+            return Ok(result);
+        };
+        assert!(result.stop.is_success(), "message_end failed a message that already failed");
+        assert_hook_failure_stop("message_end", stop);
+        self.state.rollback(checkpoint, self.features);
+        result.stop = stop;
+        result.output = Bytes::new();
+        result.created_address = None;
+        Ok(result)
     }
 
     #[inline(never)]
@@ -2547,6 +2643,15 @@ fn eip7708_transfer_log(from: &Address, to: &Address, value: &Word) -> Option<Lo
     ))
 }
 
+/// Checks that a message hook fails a message with a stop it is allowed to return.
+#[track_caller]
+fn assert_hook_failure_stop(hook: &str, stop: InstrStop) {
+    assert!(
+        !stop.is_success() && !matches!(stop, InstrStop::FatalExternalError | InstrStop::Reload),
+        "{hook} must fail a message with a revert or halt stop, not {stop:?}",
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2591,6 +2696,363 @@ mod tests {
         type TxResultExt = ();
         type BlockEnvExt = ();
         type Host<'a> = Evm<'a, Self>;
+    }
+
+    const HOOK_CALLER: Address = Address::with_last_byte(0x61);
+    const HOOK_FAILED: Address = Address::with_last_byte(0x62);
+    const HOOK_REFUSED: Address = Address::with_last_byte(0x63);
+    const HOOK_HALTED: Address = Address::with_last_byte(0x64);
+    const HOOK_ABORTED: Address = Address::with_last_byte(0x65);
+    const HOOK_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x66);
+    const HOOK_END_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x67);
+    const HOOK_SYSTEM_CALL: Address = Address::with_last_byte(0x68);
+
+    /// Records message hook calls. `message_start` refuses every message to [`HOOK_REFUSED`] and
+    /// aborts every message to [`HOOK_ABORTED`]. `message_end` reverts every successful message to
+    /// [`HOOK_FAILED`], halts every successful message to [`HOOK_HALTED`], and writes to the state
+    /// of every message that already failed. Both take the precompiles for messages to
+    /// [`HOOK_TAKES_PRECOMPILES`] and [`HOOK_END_TAKES_PRECOMPILES`] respectively.
+    struct MessageHookTestTypes;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum HookEvent {
+        Start { destination: Address, checkpoint: usize, setup_writes: usize },
+        End { destination: Address, stop: InstrStop },
+    }
+
+    impl EvmTypesHost for MessageHookTestTypes {
+        type ConfigSelector = BaseEvmConfigSelector;
+        type SpecId = SpecId;
+        type Tx = ();
+        type EvmExt = Vec<HookEvent>;
+        type MessageExt = ();
+        type MessageResultExt = ();
+        type TxEnvExt = ();
+        type TxResultExt = ();
+        type BlockEnvExt = ();
+        type Host<'a> = Evm<'a, Self>;
+
+        fn message_start(
+            host: &mut Evm<'_, Self>,
+            message: &Message<Self>,
+            checkpoint: &StateCheckpoint,
+        ) -> Result<Option<InstrStop>, ExecutionError> {
+            let setup_writes = host.state().journal().len() - checkpoint.journal_len();
+            host.ext_mut().push(HookEvent::Start {
+                destination: message.destination,
+                checkpoint: checkpoint.journal_len(),
+                setup_writes,
+            });
+            match message.destination {
+                HOOK_REFUSED => Ok(Some(InstrStop::Revert)),
+                HOOK_ABORTED => Err(ExecutionError::Fatal("aborted".into())),
+                HOOK_TAKES_PRECOMPILES => {
+                    host.take_precompiles();
+                    Ok(None)
+                }
+                HOOK_SYSTEM_CALL => {
+                    let _ = host.execute_system_call(super::system::SystemTx::default());
+                    Ok(None)
+                }
+                _ => Ok(None),
+            }
+        }
+
+        fn message_end(
+            host: &mut Evm<'_, Self>,
+            message: &Message<Self>,
+            _checkpoint: &StateCheckpoint,
+            result: &MessageResult<Self>,
+        ) -> Result<Option<InstrStop>, ExecutionError> {
+            host.ext_mut()
+                .push(HookEvent::End { destination: message.destination, stop: result.stop });
+            if !result.stop.is_success() {
+                host.log(Log::new_unchecked(message.destination, Vec::new(), Bytes::new()));
+                Host::sstore(host, &message.destination, &Word::ONE, &Word::from(9), false)
+                    .unwrap();
+                return Ok(None);
+            }
+            if message.destination == HOOK_END_TAKES_PRECOMPILES {
+                host.take_precompiles();
+            }
+            Ok(match message.destination {
+                HOOK_FAILED => Some(InstrStop::Revert),
+                HOOK_HALTED => Some(InstrStop::OutOfGas),
+                _ => None,
+            })
+        }
+    }
+
+    /// Calls `target` with one wei and stores the call's success flag at `slot`.
+    fn call_and_store_result(code: &mut Vec<u8>, target: Address, slot: u8) {
+        code.extend([op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 1]);
+        code.push(op::PUSH20);
+        code.extend(target.as_slice());
+        code.extend([op::PUSH2, 0xff, 0xff, op::CALL, op::PUSH1, slot, op::SSTORE]);
+    }
+
+    #[test]
+    fn message_hooks_fail_messages_and_report_failure_to_their_caller() {
+        // Stores 1 at slot 1, then stops.
+        let child_code = [op::PUSH1, 1, op::PUSH1, 1, op::SSTORE, op::STOP];
+        let mut caller_code = Vec::new();
+        call_and_store_result(&mut caller_code, HOOK_FAILED, 0);
+        call_and_store_result(&mut caller_code, HOOK_REFUSED, 1);
+        caller_code.push(op::STOP);
+        let caller_code = Bytecode::new_legacy(Bytes::from(caller_code));
+
+        let mut database = InMemoryDB::default();
+        for child in [HOOK_FAILED, HOOK_REFUSED] {
+            database.insert_account_info(
+                &child,
+                AccountInfo::default()
+                    .with_code(Bytecode::new_legacy(Bytes::copy_from_slice(&child_code))),
+            );
+        }
+        database.insert_account_info(
+            &HOOK_CALLER,
+            AccountInfo::default().with_balance(Word::from(2)).with_code(caller_code.clone()),
+        );
+        for slot in [Word::ZERO, Word::ONE] {
+            database.insert_account_storage(&HOOK_CALLER, &slot, &Word::from(7));
+        }
+        let mut evm = message_hook_evm(database, PrecompileMap::new());
+        let mut message = MessageExt {
+            destination: HOOK_CALLER,
+            code: caller_code,
+            gas_limit: 200_000,
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Stop);
+        for slot in [Word::ZERO, Word::ONE] {
+            assert_eq!(
+                evm.state.storage_slot_untracked(&HOOK_CALLER, &slot).unwrap(),
+                Word::ZERO,
+                "the caller observes call {slot} as failed",
+            );
+        }
+        for child in [HOOK_FAILED, HOOK_REFUSED] {
+            assert_eq!(evm.state.storage_slot_untracked(&child, &Word::ONE).unwrap(), Word::ZERO);
+            assert_eq!(evm.state.account(&child).unwrap().balance(), Word::ZERO);
+        }
+        let events = core::mem::take(evm.ext_mut());
+        let [
+            HookEvent::Start { destination: HOOK_CALLER, checkpoint: 0, .. },
+            HookEvent::Start { destination: HOOK_FAILED, setup_writes: 2, .. },
+            HookEvent::End { destination: HOOK_FAILED, stop: InstrStop::Stop },
+            HookEvent::Start { destination: HOOK_REFUSED, setup_writes: 2, .. },
+            HookEvent::End { destination: HOOK_REFUSED, stop: InstrStop::Revert },
+            HookEvent::End { destination: HOOK_CALLER, stop: InstrStop::Stop },
+        ] = events.as_slice()
+        else {
+            panic!("unexpected hook calls: {events:?}");
+        };
+    }
+
+    fn message_hook_evm(
+        database: InMemoryDB,
+        precompiles: PrecompileMap<MessageHookTestTypes>,
+    ) -> Evm<'static, MessageHookTestTypes> {
+        Evm::new_with_ext(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            Precompiles::new(Cow::Owned(precompiles)),
+            Vec::new(),
+        )
+    }
+
+    /// Asserts that the hooks saw exactly one message to [`HOOK_FAILED`], which ended with `stop`.
+    fn assert_one_failed_message(evm: &mut Evm<'_, MessageHookTestTypes>, stop: InstrStop) {
+        let events = core::mem::take(evm.ext_mut());
+        let [
+            HookEvent::Start { destination: HOOK_FAILED, .. },
+            HookEvent::End { destination: HOOK_FAILED, stop: end_stop },
+        ] = events.as_slice()
+        else {
+            panic!("unexpected hook calls: {events:?}");
+        };
+        assert_eq!(*end_stop, stop);
+    }
+
+    #[test]
+    fn message_end_hook_fails_a_create_and_clears_its_address() {
+        // Stores 1 at slot 1, then deploys one byte of code.
+        let initcode =
+            [op::PUSH1, 1, op::PUSH1, 1, op::SSTORE, op::PUSH1, 1, op::PUSH1, 0, op::RETURN];
+        let mut evm = message_hook_evm(InMemoryDB::default(), PrecompileMap::new());
+        let mut message = MessageExt {
+            kind: MessageKind::Create,
+            caller: HOOK_CALLER,
+            destination: HOOK_FAILED,
+            code: Bytecode::new_legacy(Bytes::copy_from_slice(&initcode)),
+            gas_limit: 200_000,
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.created_address, None);
+        assert!(result.output.is_empty());
+        assert_eq!(evm.state.storage_slot_untracked(&HOOK_FAILED, &Word::ONE).unwrap(), Word::ZERO);
+        let account = evm.state.account_info_untracked(&HOOK_FAILED).unwrap();
+        assert!(account.as_ref().is_none_or(AccountInfo::is_empty), "{account:?}");
+        assert_one_failed_message(&mut evm, InstrStop::Return);
+    }
+
+    #[test]
+    fn message_start_hook_refuses_a_message_without_running_it() {
+        let precompile =
+            Precompile::new(HOOK_REFUSED, PrecompileId::custom("refused"), |_, _, _| {
+                panic!("the refused message ran");
+            });
+        let mut evm =
+            message_hook_evm(InMemoryDB::default(), PrecompileMap::from_precompiles([precompile]));
+        let mut message = MessageExt {
+            destination: HOOK_REFUSED,
+            call_target: HOOK_REFUSED,
+            code_address: HOOK_REFUSED,
+            gas_limit: 30_000,
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.gas.remaining(), 30_000, "a refused message returns all its gas");
+    }
+
+    /// Runs `code` at `destination`, whose slot 1 holds 7, as a top-level message.
+    fn run_hooked_message(
+        destination: Address,
+        code: &[u8],
+    ) -> (Evm<'static, MessageHookTestTypes>, MessageResult<MessageHookTestTypes>) {
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(&destination, AccountInfo::default().with_nonce(1));
+        database.insert_account_storage(&destination, &Word::ONE, &Word::from(7));
+        let mut evm = message_hook_evm(database, PrecompileMap::new());
+        let mut message = MessageExt {
+            destination,
+            code: Bytecode::new_legacy(Bytes::copy_from_slice(code)),
+            gas_limit: 100_000,
+            ..Default::default()
+        };
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        (evm, result)
+    }
+
+    #[test]
+    fn message_end_hook_settles_gas_for_the_stop_it_returns() {
+        // Clears slot 1, which earns a refund.
+        let code = [op::PUSH1, 0, op::PUSH1, 1, op::SSTORE, op::STOP];
+        let (_, succeeded) = run_hooked_message(HOOK_CALLER, &code);
+        assert_eq!(succeeded.stop, InstrStop::Stop);
+        assert!(succeeded.gas.refunded() > 0);
+
+        let (mut evm, reverted) = run_hooked_message(HOOK_FAILED, &code);
+        assert_eq!(reverted.stop, InstrStop::Revert);
+        assert_eq!(
+            reverted.gas.remaining(),
+            succeeded.gas.remaining(),
+            "a revert keeps unused gas"
+        );
+        assert_eq!(reverted.gas.refunded(), 0);
+        assert_eq!(
+            evm.state.storage_slot_untracked(&HOOK_FAILED, &Word::ONE).unwrap(),
+            Word::from(7)
+        );
+
+        let (_, halted) = run_hooked_message(HOOK_HALTED, &code);
+        assert_eq!(halted.stop, InstrStop::OutOfGas);
+        assert_eq!(halted.gas.remaining(), 0, "a halt consumes all gas");
+        assert_eq!(halted.gas.refunded(), 0);
+    }
+
+    #[test]
+    fn message_end_hook_writes_to_a_failed_message_are_dropped() {
+        let (mut evm, result) = run_hooked_message(HOOK_REFUSED, &[op::STOP]);
+
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert!(evm.logs().is_empty());
+        assert_eq!(
+            evm.state.storage_slot_untracked(&HOOK_REFUSED, &Word::ONE).unwrap(),
+            Word::from(7)
+        );
+    }
+
+    #[test]
+    #[should_panic = "precompile provider cannot be modified during EVM execution"]
+    fn message_start_hook_runs_during_execution() {
+        run_hooked_message(HOOK_TAKES_PRECOMPILES, &[op::STOP]);
+    }
+
+    #[test]
+    #[should_panic = "precompile provider cannot be modified during EVM execution"]
+    fn message_end_hook_runs_during_execution() {
+        run_hooked_message(HOOK_END_TAKES_PRECOMPILES, &[op::STOP]);
+    }
+
+    #[test]
+    #[should_panic = "transactions cannot start inside a running frame"]
+    fn message_start_hook_rejects_nested_system_call() {
+        run_hooked_message(HOOK_SYSTEM_CALL, &[op::STOP]);
+    }
+
+    #[test]
+    fn message_start_hook_error_aborts_without_message_end() {
+        let mut evm = message_hook_evm(InMemoryDB::default(), PrecompileMap::new());
+        let mut message = MessageExt {
+            destination: HOOK_ABORTED,
+            code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+            gas_limit: 30_000,
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message);
+
+        assert!(matches!(result, Err(ExecutionError::Fatal(_))), "{result:?}");
+        let events = core::mem::take(evm.ext_mut());
+        let [HookEvent::Start { destination: HOOK_ABORTED, .. }] = events.as_slice() else {
+            panic!("unexpected hook calls: {events:?}");
+        };
+    }
+
+    #[test]
+    fn inspector_call_end_sees_the_message_end_hook_result() {
+        #[derive(Default)]
+        struct StopInspector(Vec<InstrStop>);
+
+        impl Inspector<MessageHookTestTypes> for StopInspector {
+            fn call_end(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, MessageHookTestTypes>,
+                _message: &Message<MessageHookTestTypes>,
+                result: &mut MessageResult<MessageHookTestTypes>,
+            ) {
+                self.0.push(result.stop);
+            }
+        }
+
+        let mut evm = message_hook_evm(InMemoryDB::default(), PrecompileMap::new());
+        evm.set_inspector(StopInspector::default());
+        let mut message = MessageExt {
+            destination: HOOK_FAILED,
+            code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+            gas_limit: 30_000,
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Revert);
+        let inspector = evm.clear_inspector_as::<StopInspector>().unwrap();
+        assert_eq!(inspector.0, [InstrStop::Revert]);
+        assert_one_failed_message(&mut evm, InstrStop::Stop);
     }
 
     #[test]

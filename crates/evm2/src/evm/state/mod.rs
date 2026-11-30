@@ -937,6 +937,21 @@ impl<'a> State<'a> {
             .collect()
     }
 
+    /// Reverts state changes after the checkpoint, skipping the call when nothing changed.
+    #[inline]
+    pub(crate) fn rollback_if_changed(
+        &mut self,
+        checkpoint: StateCheckpoint,
+        features: EvmFeatures,
+    ) {
+        if self.journal.len() > checkpoint.journal_len
+            || self.logs.len() > checkpoint.logs_len
+            || self.uncollected_logs > checkpoint.uncollected_logs
+        {
+            self.rollback(checkpoint, features);
+        }
+    }
+
     /// Reverts state changes after the checkpoint.
     #[inline(never)]
     pub fn rollback(&mut self, checkpoint: StateCheckpoint, features: EvmFeatures) {
