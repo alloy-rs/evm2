@@ -455,11 +455,11 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     fn refresh_runner_support(&mut self) {
         self.runner_supported = None;
-        let supported = self
-            .interpreter_runner
-            .as_ref()
-            .is_some_and(|runner| runner.supports(&self.execution_config));
-        self.runner_supported = Some(supported);
+        self.runner_supported = Some(
+            self.interpreter_runner
+                .as_ref()
+                .is_some_and(|runner| runner.supports(&self.execution_config)),
+        );
     }
 
     #[inline]
