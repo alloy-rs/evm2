@@ -379,12 +379,18 @@ impl<'a> GethTraceBuilder<'a> {
 
         // Only child lists and inherited log visibility need staging. Build each full
         // frame once its children are ready and move it directly into its parent's list.
+        // Parent links determine where frames are inserted, even when an external arena's
+        // child indexes disagree. Size the lists from those same links.
+        let mut child_counts = vec![0; self.nodes.len()];
+        for parent in self.nodes.iter().filter_map(|node| node.parent) {
+            child_counts[parent] += 1;
+        }
         let mut children = Vec::<(bool, Vec<CallFrame>)>::with_capacity(self.nodes.len());
-        for node in self.nodes.iter() {
+        for (node, child_count) in self.nodes.iter().zip(child_counts) {
             let visible = include_logs
                 && !node.trace.is_error()
                 && node.parent.is_none_or(|parent| children[parent].0);
-            let count = node.children.len() + usize::from(node.is_selfdestruct());
+            let count = child_count + usize::from(node.is_selfdestruct());
             children.push((visible, Vec::with_capacity(count)));
         }
         for node in self.nodes.iter().rev() {
@@ -398,6 +404,11 @@ impl<'a> GethTraceBuilder<'a> {
                 frame.calls = calls;
                 children[parent].1.push(frame);
             } else {
+                debug_assert!(children.is_empty(), "only one root node has no parent");
+                if !children.is_empty() {
+                    // As before, a release build returns the second root with its own children.
+                    root_call_frame = node.geth_empty_call_frame(visible);
+                }
                 root_call_frame.calls = calls;
                 break;
             }
@@ -695,6 +706,21 @@ mod tests {
                 assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6]);
             }
         }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "only one root node has no parent"))]
+    fn second_root_keeps_its_own_frame_in_release() {
+        let second = CallTraceNode {
+            idx: 1,
+            trace: CallTrace { gas_used: 42, ..Default::default() },
+            ..Default::default()
+        };
+        let child = CallTraceNode { idx: 2, parent: Some(1), ..Default::default() };
+        let builder = GethTraceBuilder::new(vec![CallTraceNode::default(), second, child]);
+        let frame = builder.geth_call_traces(CallConfig::default(), 100);
+        assert_eq!(frame.gas_used, U256::from(42));
+        assert_eq!(frame.calls.len(), 1);
     }
 
     #[test]
