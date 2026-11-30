@@ -803,22 +803,39 @@ impl MemoryView {
 
     /// Returns pre-execution bytes, padding beyond the original memory length with zeros.
     fn bytes(&self, range: Range<usize>) -> JsResult<AlignedVec<u8>> {
-        let Some(post) = self.post else {
-            return Err(type_error("tracer accessed memory outside of a callback".to_string()));
-        };
-        let patch = self.patch_offset..self.patch_offset + self.patch.len();
-        Ok(AlignedVec::from_iter(
-            0,
-            range.map(|i| {
-                if i >= self.len {
-                    0
-                } else if patch.contains(&i) {
-                    self.patch[i - self.patch_offset]
-                } else {
-                    post.get(i).copied().unwrap_or_default()
-                }
-            }),
-        ))
+        let post = self.post_bytes(range.clone())?;
+        let mut bytes = AlignedVec::with_capacity(0, range.len());
+        bytes.extend_from_slice(post);
+        bytes.resize(range.len(), 0);
+        self.restore_patch(range, &mut bytes);
+        Ok(bytes)
+    }
+
+    fn word(&self, offset: usize) -> JsResult<U256> {
+        let range = offset..offset + 32;
+        let mut bytes = [0; 32];
+        let post = self.post_bytes(range.clone())?;
+        bytes[..post.len()].copy_from_slice(post);
+        self.restore_patch(range, &mut bytes);
+        Ok(U256::from_be_bytes(bytes))
+    }
+
+    /// The part of the read that was already in memory before the opcode.
+    fn post_bytes(&self, range: Range<usize>) -> JsResult<&[u8]> {
+        let post = self.post.ok_or_else(|| {
+            type_error("tracer accessed memory outside of a callback".to_string())
+        })?;
+        let end = range.end.min(self.len).min(post.len());
+        Ok(&post[range.start.min(end)..end])
+    }
+
+    fn restore_patch(&self, range: Range<usize>, bytes: &mut [u8]) {
+        let start = range.start.max(self.patch_offset);
+        let end = range.end.min(self.patch_offset + self.patch.len());
+        if start < end {
+            bytes[start - range.start..end - range.start]
+                .copy_from_slice(&self.patch[start - self.patch_offset..end - self.patch_offset]);
+        }
     }
 }
 
@@ -924,9 +941,7 @@ fn build_step_memory_object(state: Shared<StepLogState>, ctx: &mut Context) -> J
                 "tracer accessed out of bound memory: available {len}, offset {offset}, size 32"
             )));
         }
-        let offset = offset as usize;
-        let bytes = state.borrow().memory.bytes(offset..offset + 32)?;
-        Ok(to_bigint(U256::from_be_slice(bytes.as_slice())))
+        Ok(to_bigint(state.borrow().memory.word(offset as usize)?))
     });
 
     obj.set(js_string!("slice"), slice, false, ctx)?;
@@ -1627,7 +1642,7 @@ mod tests {
         // MSTORE at offset 16, expanding memory to 96 bytes
         let mut post = pre.clone();
         post[16..48].copy_from_slice(&[0xff; 32]);
-        post.resize(96, 0);
+        post.resize(96, 0xcc);
         let stack = [U256::from(16)];
 
         let mut view = MemoryView::default();
@@ -1639,6 +1654,18 @@ mod tests {
         assert_eq!(view.len(), 64);
         assert_eq!(view.bytes(0..64).unwrap().as_slice(), pre);
         assert_eq!(view.bytes(10..20).unwrap().as_slice(), &pre[10..20]);
+
+        // Compare every overlap with the saved write, including reads padded on the right.
+        let mut padded = pre.clone();
+        padded.resize(96, 0);
+        for start in 0..=96 {
+            for end in start..=96 {
+                assert_eq!(view.bytes(start..end).unwrap().as_slice(), &padded[start..end]);
+            }
+            if start + 32 <= pre.len() {
+                assert_eq!(view.word(start).unwrap(), U256::from_be_slice(&pre[start..start + 32]));
+            }
+        }
 
         // writes beyond the pre-execution length only expand memory
         let mut view = MemoryView::default();
