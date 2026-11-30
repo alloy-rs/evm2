@@ -13,7 +13,7 @@ use alloy_rpc_types_trace::geth::{
     PreStateConfig, PreStateFrame, PreStateMode, StructLog, erc7562::CallFrameType,
 };
 use evm2::{
-    EvmFeatures, EvmTypesHost, TxResultExt, TxResultWithState,
+    AccountInfo, EvmFeatures, EvmTypesHost, TxResultExt, TxResultWithState,
     evm::{DbResult, DynDatabase, PendingState},
 };
 
@@ -466,7 +466,7 @@ impl<'a> GethTraceBuilder<'a> {
                 continue;
             }
             let code = if code_enabled { load_account_code(db, &db_acc)? } else { None };
-            let mut acc_state = AccountState::from_account_info(db_acc.nonce, db_acc.balance, code);
+            let mut acc_state = account_state(&db_acc, code);
 
             // insert the original value of all loaded storage slots
             if storage_enabled {
@@ -498,9 +498,8 @@ impl<'a> GethTraceBuilder<'a> {
             // deleted accounts are treated as drained: the post info is empty
             let info = changed_acc.current.cloned().unwrap_or_default();
 
-            let mut post_state = AccountState::from_account_info(
-                info.nonce,
-                info.balance,
+            let mut post_state = account_state(
+                &info,
                 if code_enabled {
                     if info.code_hash == db_acc.code_hash {
                         pre_code.clone()
@@ -513,12 +512,16 @@ impl<'a> GethTraceBuilder<'a> {
                 },
             );
 
-            let mut pre_state =
-                AccountState::from_account_info(db_acc.nonce, db_acc.balance, pre_code);
+            let mut pre_state = account_state(&db_acc, pre_code);
 
             // Geth reports `"code":"0x"` when the transaction clears the code the account had.
             if pre_state.code.is_some() && post_state.code.is_none() {
                 post_state.code = Some(Bytes::new());
+            }
+            // An empty extension reports that the transaction cleared the one the account had.
+            #[cfg(feature = "account-ext")]
+            if pre_state.extension.is_some() && post_state.extension.is_none() {
+                post_state.extension = Some(Default::default());
             }
 
             // handle storage changes
@@ -595,6 +598,16 @@ impl<'a> GethTraceBuilder<'a> {
             CallKind::AuthCall => CallFrameType::Call,
         }
     }
+}
+
+/// Builds the traced state of an account, with its extension when it has one.
+fn account_state(info: &AccountInfo, code: Option<Bytes>) -> AccountState {
+    let state = AccountState::from_account_info(info.nonce, info.balance, code);
+    #[cfg(feature = "account-ext")]
+    if !info.extension.is_empty() {
+        return state.with_extension(info.extension.to_vec());
+    }
+    state
 }
 
 #[cfg(test)]
@@ -790,6 +803,55 @@ mod tests {
             }
             _ => panic!("expected diff prestate frame"),
         }
+    }
+
+    #[cfg(feature = "account-ext")]
+    #[test]
+    fn prestate_reports_account_extensions() {
+        let with_extension = |nonce: u64, extension: &[u8]| {
+            let mut info = AccountInfo::default().with_nonce(nonce);
+            info.extension = evm2::evm::AccountExtension::copy_from_slice(extension);
+            info
+        };
+        let updated = Address::with_last_byte(1);
+        let unchanged = Address::with_last_byte(2);
+        let cleared = Address::with_last_byte(3);
+        let plain = Address::with_last_byte(4);
+
+        let mut db = InMemoryDB::default();
+        let mut state = PendingState::default();
+        for (address, before, after) in [
+            (updated, with_extension(1, &[0x11]), with_extension(2, &[0x22])),
+            (unchanged, with_extension(1, &[0x11]), with_extension(2, &[0x11])),
+            (cleared, with_extension(1, &[0x11]), with_extension(2, &[])),
+            (plain, with_extension(1, &[]), with_extension(2, &[])),
+        ] {
+            db.insert_account_info(&address, before.clone());
+            state.insert_account(address, Some(before), Some(after));
+        }
+        let extension = |bytes: &[u8]| Some(bytes.to_vec().into());
+
+        let PreStateFrame::Default(pre) =
+            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false).unwrap()
+        else {
+            panic!("expected default prestate frame")
+        };
+        assert_eq!(pre.0[&updated].extension, extension(&[0x11]));
+        assert_eq!(pre.0[&plain].extension, None);
+
+        let PreStateFrame::Diff(diff) =
+            GethTraceBuilder::geth_prestate_diff_traces(&state, &mut db, false, false).unwrap()
+        else {
+            panic!("expected diff prestate frame")
+        };
+        assert_eq!(diff.pre[&updated].extension, extension(&[0x11]));
+        assert_eq!(diff.post[&updated].extension, extension(&[0x22]));
+        // Only the nonce changed.
+        assert_eq!(diff.pre[&unchanged].extension, extension(&[0x11]));
+        assert_eq!(diff.post[&unchanged].extension, None);
+        assert_eq!(diff.post[&cleared].extension, extension(&[]));
+        assert_eq!(diff.pre[&plain].extension, None);
+        assert_eq!(diff.post[&plain].extension, None);
     }
 
     #[test]
