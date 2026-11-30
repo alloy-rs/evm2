@@ -23,6 +23,41 @@ fn funded_db() -> InMemoryDB {
 }
 
 #[test]
+fn frame_input_is_available_to_each_observing_hook() {
+    let outer = Address::with_last_byte(0x42);
+    let child = Address::with_last_byte(0x43);
+    let mut db = funded_db();
+    // CALL with the byte at offset zero (0xab), then CREATE with the byte at offset one (STOP).
+    for (addr, code) in
+        [(outer, bytes!("60ab5f535f5f60015f5f60435af150600160015ff05000")), (child, bytes!("00"))]
+    {
+        db.insert_account_info(
+            &addr,
+            AccountInfo { code: Some(Bytecode::new_legacy(code)), ..Default::default() },
+        );
+    }
+    let tx = TxEnv {
+        gas_limit: 1_000_000,
+        kind: TransactTo::Call(outer),
+        data: bytes!("cafe"),
+        ..Default::default()
+    };
+    for (hooks, seen) in [
+        ("", json!([])),
+        ("enter(f){this.seen.push(toHex(f.getInput()))},exit(){},", json!(["0xab", "0x00"])),
+        (
+            "step(l){if(l.op.toNumber()===0)this.seen.push(toHex(l.contract.getInput()))},",
+            json!(["0xab", "0x00", "0xcafe"]),
+        ),
+    ] {
+        let tracer = format!(
+            "{{seen:[],{hooks}fault(){{}},result(ctx){{return [toHex(ctx.input),this.seen]}}}}"
+        );
+        assert_eq!(trace_tx(&tracer, db.clone(), tx.clone()), json!(["0xcafe", seen]));
+    }
+}
+
+#[test]
 fn test_selfdestruct_frame_describes_the_destruction() {
     let contract = Address::repeat_byte(0xaa);
     let beneficiary = Address::repeat_byte(0xcc);
