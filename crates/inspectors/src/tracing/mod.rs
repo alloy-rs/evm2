@@ -439,6 +439,12 @@ impl TracingInspector {
         }
     }
 
+    /// Whether the byte budget and step limit allow recording another step.
+    fn within_step_limits(&self) -> bool {
+        !self.budget.exceeded()
+            && self.config.step_limit.is_none_or(|limit| self.recorded_steps < limit.get())
+    }
+
     /// Starts tracking a step
     ///
     /// Invoked on [Inspector::step]
@@ -458,9 +464,8 @@ impl TracingInspector {
         // The step record is charged before any of its byte buffers, so the budget bounds the
         // number of steps even when they copy no memory, as with a parity `vmTrace` of a tight
         // loop.
-        let record = !self.budget.exceeded()
+        let record = self.within_step_limits()
             && self.config.should_record_opcode(op)
-            && self.config.step_limit.is_none_or(|limit| self.recorded_steps < limit.get())
             && self.budget.reserve(self.step_record_size(op, interp));
         if !record {
             // Push a sentinel so that the upcoming `step_end` stays paired with this step.
@@ -748,10 +753,7 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
         // exceeded, which any hook can cause.
         let steps = if self.budget.can_halt() {
             OpcodeSet::ALL
-        } else if self.config.record_steps
-            && !self.budget.exceeded()
-            && self.config.step_limit.is_none_or(|limit| self.recorded_steps < limit.get())
-        {
+        } else if self.config.record_steps && self.within_step_limits() {
             self.config.record_opcodes_filter.unwrap_or(OpcodeSet::ALL)
         } else {
             OpcodeSet::EMPTY

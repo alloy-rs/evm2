@@ -3460,7 +3460,7 @@ impl Inspector<BaseEvmTypes> for StepRecorder {
 /// Traces a contract that stores, loads, writes memory, logs and calls a second contract that
 /// stores and loads.
 fn run_with_recorder(
-    config: TracingInspectorConfig,
+    inspector: TracingInspector,
     recorder_steps: OpcodeSet,
 ) -> (TracingInspector, OpcodeSet) {
     let (contract, mut db) = contract_with_code(&hex!(
@@ -3475,10 +3475,8 @@ fn run_with_recorder(
             bytes!("6007" "6001" "55" "5f54" "50" "00"),
         )),
     );
-    let mut inspectors = (
-        TracingInspector::new(config),
-        StepRecorder { steps: recorder_steps, stepped: OpcodeSet::EMPTY },
-    );
+    let mut inspectors =
+        (inspector, StepRecorder { steps: recorder_steps, stepped: OpcodeSet::EMPTY });
     Context::mainnet()
         .with_db(db)
         .build_mainnet_with_inspector(&mut inspectors)
@@ -3563,8 +3561,9 @@ fn tracing_inspector_traces_the_same_with_the_steps_it_asks_for_and_with_every_s
     ] {
         // The recorder asks for nothing in the first run, so the tracer's own set decides what
         // both are stepped for. In the second run the recorder asks for every opcode.
-        let (asked, asked_steps) = run_with_recorder(config, OpcodeSet::EMPTY);
-        let (every, every_steps) = run_with_recorder(config, OpcodeSet::ALL);
+        let (asked, asked_steps) =
+            run_with_recorder(TracingInspector::new(config), OpcodeSet::EMPTY);
+        let (every, every_steps) = run_with_recorder(TracingInspector::new(config), OpcodeSet::ALL);
         assert_eq!(format!("{:?}", asked.traces()), format!("{:?}", every.traces()), "{config:?}");
         match stepped {
             Some(set) => {
@@ -3579,8 +3578,10 @@ fn tracing_inspector_traces_the_same_with_the_steps_it_asks_for_and_with_every_s
 #[test]
 fn reaching_the_step_limit_across_a_call_preserves_the_recorded_steps() {
     // Exercise limits before the CALL, at its entry, inside the child and after its return.
-    let (unlimited, _) =
-        run_with_recorder(TracingInspectorConfig::default_geth(), OpcodeSet::EMPTY);
+    let (unlimited, _) = run_with_recorder(
+        TracingInspector::new(TracingInspectorConfig::default_geth()),
+        OpcodeSet::EMPTY,
+    );
     let total: u64 =
         unlimited.traces().nodes().iter().map(|node| node.trace.steps.len() as u64).sum();
     for limit in 1..=total + 1 {
@@ -3588,12 +3589,37 @@ fn reaching_the_step_limit_across_a_call_preserves_the_recorded_steps() {
             step_limit: core::num::NonZeroU64::new(limit),
             ..TracingInspectorConfig::default_geth()
         };
-        let (mut selective, _) = run_with_recorder(config, OpcodeSet::EMPTY);
-        let (forced, _) = run_with_recorder(config, OpcodeSet::ALL);
+        let (mut selective, _) = run_with_recorder(TracingInspector::new(config), OpcodeSet::EMPTY);
+        let (forced, _) = run_with_recorder(TracingInspector::new(config), OpcodeSet::ALL);
         assert_eq!(selective.traces(), forced.traces(), "step limit {limit}");
         assert_eq!(
             Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(),
             if limit <= total { OpcodeSet::EMPTY } else { OpcodeSet::ALL }
+        );
+        selective.fuse();
+        assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(), OpcodeSet::ALL);
+    }
+}
+
+#[test]
+fn exceeding_a_skip_byte_budget_preserves_the_recorded_steps() {
+    let config = TracingInspectorConfig::default_geth();
+    let (unlimited, _) = run_with_recorder(TracingInspector::new(config), OpcodeSet::EMPTY);
+    let total = unlimited.recorded_bytes();
+    for max_bytes in [0, total / 2, total - 1, total] {
+        let limits = TraceLimits::default()
+            .set_max_recorded_bytes(Some(max_bytes))
+            .set_behavior(TraceLimitBehavior::Skip);
+        let inspector = || TracingInspector::new(config).with_limits(limits);
+        let (mut selective, _) = run_with_recorder(inspector(), OpcodeSet::EMPTY);
+        let (forced, _) = run_with_recorder(inspector(), OpcodeSet::ALL);
+
+        assert_eq!(selective.traces(), forced.traces(), "byte budget {max_bytes}");
+        assert_eq!(selective.recorded_bytes(), forced.recorded_bytes());
+        assert_eq!(selective.limit_exceeded(), max_bytes < total);
+        assert_eq!(
+            Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(),
+            if max_bytes < total { OpcodeSet::EMPTY } else { OpcodeSet::ALL }
         );
         selective.fuse();
         assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(), OpcodeSet::ALL);
