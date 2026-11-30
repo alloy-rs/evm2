@@ -22,7 +22,7 @@ impl TopCall<'_> {
             return false;
         }
         // Parentless calls have always been exempt from the input budget, including at depth > 0.
-        if !tracer.trace_stack.is_empty() {
+        if tracer.config.record_inputs && !tracer.trace_stack.is_empty() {
             tracer.budget.reserve(message.input.len());
         }
         tracer.features = interp.version().features;

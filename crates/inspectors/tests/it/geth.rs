@@ -3623,6 +3623,7 @@ fn debug_inspector_limits_halt_steps_and_call_inputs() {
         (json!({}), looping, true),
         (json!({"tracer": "callTracer"}), call, true),
         (json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": true}}), call, true),
+        (json!({"tracer": "muxTracer", "tracerConfig": {"prestateTracer": {}}}), call, false),
         (
             json!({"tracer": "muxTracer", "tracerConfig": {"callTracer": {"onlyTopCall": true}, "prestateTracer": {}}}),
             call,
