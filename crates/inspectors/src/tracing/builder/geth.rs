@@ -101,14 +101,6 @@ const fn digits(value: u64) -> usize {
     }
 }
 
-/// A frame awaiting tree assembly, with visibility inherited by children in the forward pass.
-struct PendingCallFrame {
-    /// Whether this call and its ancestors permit descendant logs. Independent of whether
-    /// the frame itself contains logs.
-    logs_visible: bool,
-    frame: CallFrame,
-}
-
 #[cfg(test)]
 mod steps_tests;
 
@@ -356,57 +348,72 @@ impl<'a> GethTraceBuilder<'a> {
             return root_call_frame;
         }
 
-        // selfdestructs are not recorded as individual call traces but are derived from
-        // the call trace and are added as additional `CallFrame` objects to the parent call
-        if let Some(selfdestruct) = main_trace_node.geth_selfdestruct_call_trace() {
-            root_call_frame.calls.push(selfdestruct);
-        }
-
-        // fill all the call frames in the root call frame with the recorded traces.
-        // traces are identified by their index in the arena
-        // so we can populate the call frame tree by walking up the call tree
-        let mut call_frames = Vec::with_capacity(self.nodes.len());
-        call_frames
-            .push(PendingCallFrame { logs_visible: root_logs_visible, frame: root_call_frame });
-
-        for trace in self.nodes.iter().skip(1) {
-            // Parents precede their children, so inherit log visibility without walking back
-            // to the root for every call. Keep the flag alongside the frame we already allocate.
-            let include_logs = include_logs
-                && !trace.trace.is_error()
-                && trace.parent.is_none_or(|parent| call_frames[parent].logs_visible);
-            call_frames.push(PendingCallFrame {
-                logs_visible: include_logs,
-                frame: trace.geth_empty_call_frame(include_logs),
-            });
-
-            // selfdestructs are not recorded as individual call traces but are derived from
-            // the call trace and are added as additional `CallFrame` objects
-            // becoming the first child of the derived call
-            if let Some(selfdestruct) = trace.geth_selfdestruct_call_trace() {
-                call_frames.last_mut().expect("not empty").frame.calls.push(selfdestruct);
+        if self.nodes.len() == 1 {
+            if let Some(last) = main_trace_node.geth_selfdestruct_call_trace() {
+                root_call_frame.calls.push(last);
             }
+            return root_call_frame;
         }
 
-        // pop the _children_ calls frame and move it to the parent
-        // this will roll up the child frames to their parent; this works because `child idx >
-        // parent idx`
-        loop {
-            let PendingCallFrame { frame: mut call, .. } =
-                call_frames.pop().expect("call frames not empty");
-            let idx = call_frames.len();
-            // Children are appended in reverse call order because we walk the arena from the
-            // back, and the selfdestruct frame (if any) was pushed first. Reversing once per frame
-            // restores call order and moves the selfdestruct frame last.
-            call.calls.reverse();
-            let node = &self.nodes[idx];
+        // A batch of direct calls can write its leaf frames straight into the RPC response.
+        // Parent links determine the call order, including for externally constructed arenas.
+        if main_trace_node.children.len() == self.nodes.len() - 1
+            && self.nodes[1..].iter().all(|n| n.parent == Some(0))
+        {
+            root_call_frame.calls.reserve_exact(
+                main_trace_node.children.len() + usize::from(main_trace_node.is_selfdestruct()),
+            );
+            for node in &self.nodes[1..] {
+                let mut frame =
+                    node.geth_empty_call_frame(root_logs_visible && !node.trace.is_error());
+                if let Some(last) = node.geth_selfdestruct_call_trace() {
+                    frame.calls.push(last);
+                }
+                root_call_frame.calls.push(frame);
+            }
+            if let Some(last) = main_trace_node.geth_selfdestruct_call_trace() {
+                root_call_frame.calls.push(last);
+            }
+            return root_call_frame;
+        }
+
+        // Only child lists and inherited log visibility need staging. Build each full
+        // frame once its children are ready and move it directly into its parent's list.
+        // Parent links determine where frames are inserted, even when an external arena's
+        // child indexes disagree. Size the lists from those same links.
+        let mut child_counts = vec![0; self.nodes.len()];
+        for parent in self.nodes.iter().filter_map(|node| node.parent) {
+            child_counts[parent] += 1;
+        }
+        let mut children = Vec::<(bool, Vec<CallFrame>)>::with_capacity(self.nodes.len());
+        for (node, child_count) in self.nodes.iter().zip(child_counts) {
+            let visible = include_logs
+                && !node.trace.is_error()
+                && node.parent.is_none_or(|parent| children[parent].0);
+            let count = child_count + usize::from(node.is_selfdestruct());
+            children.push((visible, Vec::with_capacity(count)));
+        }
+        for node in self.nodes.iter().rev() {
+            let (visible, mut calls) = children.pop().expect("one child list per node");
+            calls.reverse();
+            if let Some(last) = node.geth_selfdestruct_call_trace() {
+                calls.push(last);
+            }
             if let Some(parent) = node.parent {
-                call_frames[parent].frame.calls.push(call);
+                let mut frame = node.geth_empty_call_frame(visible);
+                frame.calls = calls;
+                children[parent].1.push(frame);
             } else {
-                debug_assert!(call_frames.is_empty(), "only one root node has no parent");
-                return call;
+                debug_assert!(children.is_empty(), "only one root node has no parent");
+                if !children.is_empty() {
+                    // As before, a release build returns the second root with its own children.
+                    root_call_frame = node.geth_empty_call_frame(visible);
+                }
+                root_call_frame.calls = calls;
+                break;
             }
         }
+        root_call_frame
     }
 
     ///  Returns the accounts necessary for transaction execution.
@@ -705,6 +712,21 @@ mod tests {
                 assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6]);
             }
         }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "only one root node has no parent"))]
+    fn second_root_keeps_its_own_frame_in_release() {
+        let second = CallTraceNode {
+            idx: 1,
+            trace: CallTrace { gas_used: 42, ..Default::default() },
+            ..Default::default()
+        };
+        let child = CallTraceNode { idx: 2, parent: Some(1), ..Default::default() };
+        let builder = GethTraceBuilder::new(vec![CallTraceNode::default(), second, child]);
+        let frame = builder.geth_call_traces(CallConfig::default(), 100);
+        assert_eq!(frame.gas_used, U256::from(42));
+        assert_eq!(frame.calls.len(), 1);
     }
 
     #[test]
