@@ -175,7 +175,8 @@ impl TracingInspector {
 
         // if we record steps we can reuse the individual calltracestep vecs
         if config.record_steps {
-            for node in traces.nodes_mut() {
+            // Pop buffers in call order next time, so the root gets its own capacity back.
+            for node in traces.nodes_mut().iter_mut().rev() {
                 // move out and store the reusable steps vec
                 let mut steps = mem::take(&mut node.trace.steps);
                 // ensure steps are cleared
