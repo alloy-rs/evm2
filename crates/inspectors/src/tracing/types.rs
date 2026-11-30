@@ -234,6 +234,26 @@ pub struct DecodedCallLog {
     pub params: Option<Vec<(String, String)>>,
 }
 
+/// How an observed log participates in the transaction's call trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CallLogKind {
+    /// Emitted by a call and subject to its outcome.
+    #[default]
+    Call,
+    /// Emitted by the transaction handler outside a call.
+    Transaction,
+    /// Discarded by a journal rollback outside the recorded call tree.
+    Reverted,
+}
+
+impl CallLogKind {
+    #[cfg(feature = "serde")]
+    const fn is_call(&self) -> bool {
+        matches!(self, Self::Call)
+    }
+}
+
 /// A log with optional decoded data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -248,12 +268,22 @@ pub struct CallLog {
     pub position: u64,
     /// The position of the log relative to subcalls within the same trace.
     pub index: u64,
+    /// Whether this log belongs to a call or the surrounding transaction.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "CallLogKind::is_call"))]
+    pub kind: CallLogKind,
 }
 
 impl From<Log> for CallLog {
     /// Converts a [`Log`] into a [`CallLog`].
     fn from(log: Log) -> Self {
-        Self { address: log.address, raw_log: log.data, decoded: None, position: 0, index: 0 }
+        Self {
+            address: log.address,
+            raw_log: log.data,
+            decoded: None,
+            position: 0,
+            index: 0,
+            kind: CallLogKind::Call,
+        }
     }
 }
 
@@ -496,6 +526,14 @@ impl CallTraceNode {
 
     /// Converts this call trace into an _empty_ geth [CallFrame]
     pub fn geth_empty_call_frame(&self, include_logs: bool) -> CallFrame {
+        self.geth_call_frame_with_logs(include_logs, true)
+    }
+
+    pub(crate) fn geth_call_frame_with_logs(
+        &self,
+        include_logs: bool,
+        call_logs_visible: bool,
+    ) -> CallFrame {
         let mut call_frame = CallFrame {
             typ: self.trace.kind.to_str().into(),
             from: self.trace.caller,
@@ -533,6 +571,11 @@ impl CallTraceNode {
             call_frame.logs = self
                 .logs
                 .iter()
+                .filter(|log| match log.kind {
+                    CallLogKind::Call => call_logs_visible,
+                    CallLogKind::Transaction => true,
+                    CallLogKind::Reverted => false,
+                })
                 .map(|log| CallLogFrame {
                     address: Some(log.address),
                     topics: Some(log.raw_log.topics().to_vec()),

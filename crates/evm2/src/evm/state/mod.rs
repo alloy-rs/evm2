@@ -74,6 +74,8 @@ pub struct StateSnapshot {
     prewarm_set: PrewarmSet,
     journal: Vec<JournalEntry>,
     logs: Vec<Log>,
+    /// Logs observed by an inspector while receipt collection was disabled.
+    uncollected_logs: usize,
 }
 
 impl StateSnapshot {
@@ -93,6 +95,7 @@ impl StateSnapshot {
                 prewarm_set: self.prewarm_set,
                 journal: self.journal,
                 logs: self.logs,
+                uncollected_logs: self.uncollected_logs,
             },
         }
     }
@@ -117,6 +120,7 @@ impl State<'_> {
             prewarm_set: self.prewarm_set.clone(),
             journal: self.journal.clone(),
             logs: self.logs.clone(),
+            uncollected_logs: self.uncollected_logs,
         }
     }
 
@@ -148,6 +152,7 @@ impl State<'_> {
                 database,
                 journal: Vec::new(),
                 logs: Vec::new(),
+                uncollected_logs: 0,
                 prewarm_set: PrewarmSet::new(),
             },
         }
@@ -185,6 +190,8 @@ pub struct StateInner<'a> {
     journal: Vec<JournalEntry>,
     /// Logs emitted by the current transaction.
     logs: Vec<Log>,
+    /// Logs observed by an inspector while receipt collection was disabled.
+    uncollected_logs: usize,
     /// Pre-warmed set: precompiles, coinbase, and the EIP-2930 access list.
     prewarm_set: PrewarmSet,
 }
@@ -241,6 +248,7 @@ impl<'a> State<'a> {
                 database: CacheDB::new(initial),
                 journal: Vec::new(),
                 logs: Vec::new(),
+                uncollected_logs: 0,
                 prewarm_set: PrewarmSet::new(),
             },
         }
@@ -249,7 +257,11 @@ impl<'a> State<'a> {
     /// Returns a checkpoint for later rollback.
     #[inline]
     pub const fn checkpoint(&self) -> StateCheckpoint {
-        StateCheckpoint::new(self.inner.journal.len(), self.inner.logs.len())
+        StateCheckpoint {
+            journal_len: self.inner.journal.len(),
+            logs_len: self.inner.logs.len(),
+            uncollected_logs: self.inner.uncollected_logs,
+        }
     }
 
     /// Returns the initial database.
@@ -500,6 +512,7 @@ impl<'a> State<'a> {
 
     /// Takes logs emitted by the current in-flight transaction.
     pub(crate) fn take_logs(&mut self) -> Vec<Log> {
+        self.uncollected_logs = 0;
         let logs = &mut self.inner.logs;
         if logs.capacity() > 4 && logs.len() <= logs.capacity() / 2 {
             // Moves the logs into a right-sized vector and keeps the buffer; `mem::take` would not.
@@ -511,6 +524,18 @@ impl<'a> State<'a> {
             logs.reserve_exact(taken.len());
         }
         taken
+    }
+
+    /// Number of surviving logs observed in this transaction, including inspector-only logs.
+    #[inline]
+    pub fn observed_log_count(&self) -> usize {
+        self.logs.len() + self.uncollected_logs
+    }
+
+    /// Records the position of an inspected log without retaining its payload for the receipt.
+    #[inline]
+    pub(crate) fn count_uncollected_log(&mut self) {
+        self.uncollected_logs += 1;
     }
 
     /// Records a transaction log.
@@ -566,7 +591,7 @@ impl<'a> State<'a> {
             accounts,
             storage_pool,
             transient_storage,
-            inner: StateInner { prewarm_set, journal, logs, database: _ },
+            inner: StateInner { prewarm_set, journal, logs, uncollected_logs, database: _ },
             ..
         } = self;
         for account in accounts.values_mut() {
@@ -577,6 +602,7 @@ impl<'a> State<'a> {
         prewarm_set.clear();
         journal.clear();
         logs.clear();
+        *uncollected_logs = 0;
     }
 
     /// Loads an account without skipping cold accesses.
@@ -892,6 +918,7 @@ impl<'a> State<'a> {
         // Restoring an older snapshot can leave active cursors past the current lengths. Preserve
         // shorter prefixes and revert only entries beyond each cursor.
         self.logs.truncate(checkpoint.logs_len());
+        self.uncollected_logs = self.uncollected_logs.min(checkpoint.uncollected_logs);
         while self.journal.len() > checkpoint.journal_len() {
             let Some(entry) = self.journal.pop() else {
                 unreachable!("journal length is checked above")

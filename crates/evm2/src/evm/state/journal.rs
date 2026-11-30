@@ -12,13 +12,15 @@ pub struct StateCheckpoint {
     pub(crate) journal_len: usize,
     /// Emitted log count at the checkpoint.
     pub(crate) logs_len: usize,
+    /// Inspector-only logs, counted separately from the retained receipt logs.
+    pub(crate) uncollected_logs: usize,
 }
 
 impl StateCheckpoint {
     /// Creates a checkpoint from journal and log cursors.
     #[inline]
     pub const fn new(journal_len: usize, logs_len: usize) -> Self {
-        Self { journal_len, logs_len }
+        Self { journal_len, logs_len, uncollected_logs: 0 }
     }
 
     /// Returns the revert-journal cursor captured by this checkpoint.

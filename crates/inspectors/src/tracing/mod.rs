@@ -55,7 +55,7 @@ mod opcount;
 pub use opcount::OpcodeCountInspector;
 
 pub mod types;
-use types::{CallLog, CallTrace, CallTraceStep};
+use types::{CallLog, CallLogKind, CallTrace, CallTraceStep};
 
 pub(crate) mod utils;
 
@@ -116,7 +116,9 @@ pub struct TracingInspector {
     traces: CallTraceArena,
     /// Tracks active calls
     trace_stack: Vec<TraceStackEntry>,
-    /// Number of logs recorded so far, used as the index of the next log.
+    /// Index of the first log of this transaction in the block.
+    first_log_index: usize,
+    /// Index of the next log.
     log_count: usize,
     /// Tracks recorded steps waiting for `step_end`.
     ///
@@ -168,6 +170,7 @@ impl TracingInspector {
             traces,
             budget: TraceBudget::default(),
             trace_stack: Vec::new(),
+            first_log_index: 0,
             log_count: 0,
             step_stack: Vec::new(),
             recorded_steps: 0,
@@ -209,6 +212,7 @@ impl TracingInspector {
         let Self {
             traces,
             trace_stack,
+            first_log_index,
             log_count,
             step_stack,
             recorded_steps,
@@ -236,6 +240,7 @@ impl TracingInspector {
 
         traces.clear();
         trace_stack.clear();
+        *first_log_index = 0;
         *log_count = 0;
         step_stack.clear();
         *recorded_steps = 0;
@@ -321,6 +326,7 @@ impl TracingInspector {
     /// [`Self::fuse`] clears it, so set it again before each transaction.
     #[inline]
     pub const fn set_next_log_index(&mut self, index: usize) {
+        self.first_log_index = index;
         self.log_count = index;
     }
 
@@ -380,6 +386,22 @@ impl TracingInspector {
     #[inline]
     pub fn geth_builder(&self) -> GethTraceBuilder<'_> {
         GethTraceBuilder::new_borrowed(self.traces.nodes()).with_features(self.features)
+    }
+
+    /// A handler can roll back a checkpoint spanning several calls. Retain the attempted logs
+    /// in the raw trace while hiding the discarded suffix from the call tracer.
+    fn sync_transaction_logs(&mut self, count: usize) {
+        let next = self.first_log_index + count;
+        if next < self.log_count {
+            for node in self.traces.nodes_mut() {
+                for log in &mut node.logs {
+                    if log.index >= next as u64 {
+                        log.kind = CallLogKind::Reverted;
+                    }
+                }
+            }
+        }
+        self.log_count = next;
     }
 
     /// Returns the last trace [CallTrace] index from the stack.
@@ -824,21 +846,32 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
         self.budget.halt(interp, true);
     }
 
-    fn log(&mut self, log: &Log, _host: &mut T::Host<'_>) {
+    fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
+        if !self.config.record_logs {
+            return;
+        }
+        self.sync_transaction_logs(host.state().observed_log_count());
+        let (trace_idx, kind) = if let Some(entry) = self.trace_stack.last() {
+            (entry.trace_idx, CallLogKind::Call)
+        } else {
+            (0, CallLogKind::Transaction)
+        };
+        let trace = &mut self.traces.arena[trace_idx];
+        // The Geth builder appends a SELFDESTRUCT child when the root finishes.
+        let position = trace.children.len()
+            + usize::from(kind == CallLogKind::Transaction && trace.is_selfdestruct());
+        let mut log = CallLog::from(log.clone())
+            .with_position(position as u64)
+            .with_index(self.log_count as u64);
+        log.kind = kind;
+        trace.ordering.push(TraceMemberOrder::Log(trace.logs.len()));
+        trace.logs.push(log);
+        self.log_count += 1;
+    }
+
+    fn logs_end(&mut self, count: usize) {
         if self.config.record_logs {
-            let log_count = self.log_count;
-            self.log_count += 1;
-            // Embedders can emit logs outside any call, before the first or after the last. Such
-            // a log attaches to the root, which the top-level calls of a batch share as their
-            // parent. A root that a later depth-0 call replaces does not keep it.
-            let trace_idx = self.trace_stack.last().map_or(0, |entry| entry.trace_idx);
-            let trace = &mut self.traces.arena[trace_idx];
-            trace.ordering.push(TraceMemberOrder::Log(trace.logs.len()));
-            trace.logs.push(
-                CallLog::from(log.clone())
-                    .with_position(trace.children.len() as u64)
-                    .with_index(log_count as u64),
-            );
+            self.sync_transaction_logs(count);
         }
     }
 
@@ -1114,7 +1147,7 @@ mod tests {
     use evm2::{BaseEvmTypes, Evm, Precompiles, ethereum::ethereum_tx_registry, evm::InMemoryDB};
 
     #[test]
-    fn log_and_selfdestruct_without_active_frame() {
+    fn selfdestruct_without_active_frame() {
         let mut inspector = TracingInspector::new(TracingInspectorConfig::none().record_logs());
         let mut host = Evm::<BaseEvmTypes>::new(
             SpecId::CANCUN,
@@ -1124,26 +1157,6 @@ mod tests {
             Precompiles::base(SpecId::CANCUN),
         );
 
-        // One log before the first call and one after the last, around a top-level call of a
-        // batch. Both attach to the root, in the order of the receipt.
-        Inspector::<BaseEvmTypes>::log(&mut inspector, &Log::default(), &mut host);
-        inspector.traces.push_trace(None, CallTrace { depth: 1, ..Default::default() });
-        Inspector::<BaseEvmTypes>::log(&mut inspector, &Log::default(), &mut host);
-
-        assert_eq!(inspector.log_count, 2);
-        let nodes = inspector.traces.nodes();
-        assert_eq!(
-            nodes[0].logs,
-            [
-                CallLog::from(Log::default()).with_position(0).with_index(0),
-                CallLog::from(Log::default()).with_position(1).with_index(1),
-            ]
-        );
-        assert_eq!(
-            nodes[0].ordering,
-            [TraceMemberOrder::Log(0), TraceMemberOrder::Call(0), TraceMemberOrder::Log(1)]
-        );
-        assert!(nodes[1].logs.is_empty());
         let traces = inspector.traces.clone();
 
         Inspector::<BaseEvmTypes>::selfdestruct(

@@ -191,7 +191,11 @@ impl Erc7562Inspector {
             let logs_visible = self.with_log
                 && !node.trace.is_error()
                 && node.parent.is_none_or(|parent| frames[parent].0);
-            let call = node.geth_empty_call_frame(logs_visible);
+            let call = if idx == 0 {
+                node.geth_call_frame_with_logs(self.with_log, logs_visible)
+            } else {
+                node.geth_empty_call_frame(logs_visible)
+            };
             let frame = Erc7562Frame {
                 call_frame_type: GethTraceBuilder::convert_call_kind(node.kind()),
                 from: call.from,
@@ -393,6 +397,10 @@ impl<T: EvmTypes> Inspector<T> for Erc7562Inspector {
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         Inspector::<T>::log(&mut self.calls, log, host);
+    }
+
+    fn logs_end(&mut self, count: usize) {
+        Inspector::<T>::logs_end(&mut self.calls, count);
     }
 
     fn call(
