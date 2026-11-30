@@ -31,7 +31,7 @@ use evm2::{
     InspectorConfig, OpcodeSet, Precompiles, Version,
     ethereum::ethereum_tx_registry,
     evm::{DbResult, DynDatabase, InMemoryDB},
-    interpreter::{Interpreter, Word},
+    interpreter::{Host, Interpreter, MessageExt, Word},
 };
 use evm2_inspectors::tracing::{
     DebugInspector, Erc7562Error, Erc7562Inspector, KECCAK256_PREIMAGE_TRACER,
@@ -3759,4 +3759,76 @@ fn debug_inspector_recorded_bytes_sums_mux_tracers() {
     }));
     assert_eq!(mux, call + erc7562);
     assert_eq!(recorded(json!({"tracer": "noopTracer"})), 0);
+}
+
+#[test]
+fn call_tracer_attaches_logs_outside_a_call_to_the_root() {
+    let [first, second] = [Address::with_last_byte(0xa1), Address::with_last_byte(0xa2)];
+    let codes = [
+        // Emits an empty log and stops.
+        (first, hex!("60006000a000").to_vec()),
+        // Emits an empty log and reverts.
+        (second, hex!("60006000a060006000fd").to_vec()),
+    ];
+    let outside = |byte| {
+        alloy_primitives::Log::new_unchecked(Address::repeat_byte(byte), vec![], Bytes::new())
+    };
+
+    for only_top_call in [false, true] {
+        let config = CallConfig { only_top_call: Some(only_top_call), with_log: Some(true) };
+        let mut tracer = DebugInspector::new(GethDebugTracingOptions::call_tracer(config)).unwrap();
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            Default::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_inspector(&mut tracer);
+        evm.set_initial_call_depth(1);
+
+        // A batch emits a log before its calls and one after, outside every call. The calls run
+        // below an implicit root, and the second one reverts together with its log.
+        evm.log(outside(0xb0));
+        for (destination, code) in codes.clone() {
+            let mut message = MessageExt {
+                destination,
+                caller: Address::repeat_byte(0xc0),
+                call_target: destination,
+                code_address: destination,
+                code: Bytecode::new_raw(code.into()),
+                depth: 1,
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            evm.execute_message(&mut message).unwrap();
+        }
+        evm.log(outside(0xb1));
+        drop(evm);
+
+        let DebugInspector::CallTracer(inspector, _) = tracer else { unreachable!() };
+        let frame = inspector.geth_builder().geth_call_traces(config, 0);
+        let logs = |frame: &alloy_rpc_types_trace::geth::CallFrame| {
+            frame
+                .logs
+                .iter()
+                .map(|log| (log.address.unwrap(), log.position, log.index))
+                .collect::<Vec<_>>()
+        };
+        // The reverted log gives its index back, so the receipt has indices 0, 1 and 2.
+        let top = if only_top_call { 0 } else { 2 };
+        assert_eq!(
+            logs(&frame),
+            [
+                (Address::repeat_byte(0xb0), Some(0), Some(0)),
+                (Address::repeat_byte(0xb1), Some(top), Some(2)),
+            ],
+            "only_top_call {only_top_call}"
+        );
+        if !only_top_call {
+            assert_eq!(frame.calls.len(), 2);
+            assert_eq!(logs(&frame.calls[0]), [(first, Some(0), Some(1))]);
+            assert!(frame.calls[1].logs.is_empty());
+        }
+    }
 }
