@@ -357,12 +357,13 @@ impl DebugInspector {
             Self::FlatCallTracer(inspector, config) => {
                 inspector.set_transaction_gas_limit(tx.gas_limit());
                 inspector.set_transaction_caller(tx.signer());
-                inspector
-                    .clone()
-                    .into_flat_call_builder(config)
-                    .with_transaction_gas_used(res.result.tx_gas_used())
-                    .into_localized_transaction_traces(tx_info)
-                    .into()
+                super::parity::flat_call_traces(
+                    inspector.traces().nodes(),
+                    config,
+                    res.result.tx_gas_used(),
+                    tx_info,
+                )
+                .into()
             }
             Self::Erc7562Tracer(inspector) => inspector.frame(tx, &res.result)?.into(),
             Self::Keccak256Preimage(inspector) => GethTrace::JS(inspector.json_result()?),

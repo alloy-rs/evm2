@@ -249,12 +249,13 @@ impl MuxInspector {
                 }
                 TraceConfig::FlatCall(flatcall_config) => {
                     if let Some(inspector) = &self.tracing {
-                        inspector
-                            .clone()
-                            .into_flat_call_builder(flatcall_config)
-                            .with_transaction_gas_used(result.result.tx_gas_used())
-                            .into_localized_transaction_traces(tx_info)
-                            .into()
+                        super::parity::flat_call_traces(
+                            inspector.traces().nodes(),
+                            flatcall_config,
+                            result.result.tx_gas_used(),
+                            tx_info,
+                        )
+                        .into()
                     } else {
                         continue;
                     }
