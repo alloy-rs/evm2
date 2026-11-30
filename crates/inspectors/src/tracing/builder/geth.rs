@@ -17,6 +17,9 @@ use evm2::{
     evm::{DbResult, DynDatabase, PendingState},
 };
 
+#[cfg(feature = "account-ext")]
+use alloy_trie::AccountExtension;
+
 /// The smallest size in bytes of the JSON of a struct log,
 /// `{"pc":0,"op":"OR","gas":0,"gasCost":0,"depth":1}`.
 pub(crate) const MIN_STRUCT_LOG_JSON_LEN: u64 = 48;
@@ -605,7 +608,8 @@ fn account_state(info: &AccountInfo, code: Option<Bytes>) -> AccountState {
     let state = AccountState::from_account_info(info.nonce, info.balance, code);
     #[cfg(feature = "account-ext")]
     if !info.extension.is_empty() {
-        return state.with_extension(info.extension.to_vec());
+        return state
+            .with_extension(AccountExtension::from_shared(info.extension.clone().into_shared()));
     }
     state
 }
@@ -817,19 +821,23 @@ mod tests {
         let unchanged = Address::with_last_byte(2);
         let cleared = Address::with_last_byte(3);
         let plain = Address::with_last_byte(4);
+        let registered = Address::with_last_byte(5);
+        let read_only = Address::with_last_byte(6);
 
         let mut db = InMemoryDB::default();
         let mut state = PendingState::default();
         for (address, before, after) in [
-            (updated, with_extension(1, &[0x11]), with_extension(2, &[0x22])),
+            (updated, with_extension(0, &[0x11]), with_extension(0, &[0x22])),
             (unchanged, with_extension(1, &[0x11]), with_extension(2, &[0x11])),
             (cleared, with_extension(1, &[0x11]), with_extension(2, &[])),
             (plain, with_extension(1, &[]), with_extension(2, &[])),
+            (read_only, with_extension(0, &[0x11]), with_extension(0, &[0x11])),
         ] {
             db.insert_account_info(&address, before.clone());
             state.insert_account(address, Some(before), Some(after));
         }
-        let extension = |bytes: &[u8]| Some(bytes.to_vec().into());
+        state.insert_account(registered, None, Some(with_extension(0, &[0x33])));
+        let extension = |bytes: &[u8]| Some(AccountExtension::copy_from_slice(bytes));
 
         let PreStateFrame::Default(pre) =
             GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false).unwrap()
@@ -838,6 +846,8 @@ mod tests {
         };
         assert_eq!(pre.0[&updated].extension, extension(&[0x11]));
         assert_eq!(pre.0[&plain].extension, None);
+        assert_eq!(pre.0[&read_only].extension, extension(&[0x11]));
+        assert!(!pre.0.contains_key(&registered));
 
         let PreStateFrame::Diff(diff) =
             GethTraceBuilder::geth_prestate_diff_traces(&state, &mut db, false, false).unwrap()
@@ -852,6 +862,20 @@ mod tests {
         assert_eq!(diff.post[&cleared].extension, extension(&[]));
         assert_eq!(diff.pre[&plain].extension, None);
         assert_eq!(diff.post[&plain].extension, None);
+        assert!(!diff.pre.contains_key(&registered));
+        assert_eq!(diff.post[&registered].extension, extension(&[0x33]));
+        assert!(!diff.pre.contains_key(&read_only));
+        assert!(!diff.post.contains_key(&read_only));
+
+        assert_eq!(
+            serde_json::to_value(&diff.post[&updated]).unwrap(),
+            serde_json::json!({ "extension": "0x22" })
+        );
+        assert_eq!(serde_json::to_value(&diff.post[&cleared]).unwrap()["extension"], "0x");
+        assert_eq!(
+            serde_json::to_value(&diff.post[&plain]).unwrap(),
+            serde_json::json!({ "nonce": 2 })
+        );
     }
 
     #[test]
