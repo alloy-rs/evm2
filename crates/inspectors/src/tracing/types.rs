@@ -389,13 +389,30 @@ impl CallTraceNode {
 
     /// Converts this node into a parity `TransactionTrace`
     pub fn parity_transaction_trace(&self, trace_address: Vec<usize>) -> TransactionTrace {
-        let action = self.parity_action();
-        let result = if self.trace.is_error() && !self.trace.is_revert() {
-            // if the trace is a selfdestruct or an error that is not a revert, the result is None
-            None
-        } else {
-            Some(self.parity_trace_output())
-        };
+        self.parity_transaction_trace_with(trace_address, self.trace.data.clone(), || {
+            self.trace.output.clone()
+        })
+    }
+
+    /// Moves a consumed node's byte buffers into the RPC trace.
+    pub(super) fn take_parity_transaction_trace(
+        &mut self,
+        trace_address: Vec<usize>,
+    ) -> TransactionTrace {
+        let data = core::mem::take(&mut self.trace.data);
+        let output = core::mem::take(&mut self.trace.output);
+        self.parity_transaction_trace_with(trace_address, data, || output)
+    }
+
+    fn parity_transaction_trace_with(
+        &self,
+        trace_address: Vec<usize>,
+        data: Bytes,
+        output: impl FnOnce() -> Bytes,
+    ) -> TransactionTrace {
+        let action = self.parity_action_with(data);
+        let result = (!self.trace.is_error() || self.trace.is_revert())
+            .then(|| self.parity_trace_output_with(output()));
         let error = self.trace.as_error_msg(TraceStyle::Parity);
         TransactionTrace { action, error, result, trace_address, subtraces: self.children.len() }
     }
@@ -405,17 +422,18 @@ impl CallTraceNode {
     /// A reverted creation reports its gas and revert data like a call, since no contract exists
     /// at the address it would have created.
     pub fn parity_trace_output(&self) -> TraceOutput {
+        self.parity_trace_output_with(self.trace.output.clone())
+    }
+
+    fn parity_trace_output_with(&self, output: Bytes) -> TraceOutput {
         if self.kind().is_any_create() && !self.trace.is_revert() {
             TraceOutput::Create(CreateOutput {
                 gas_used: self.trace.gas_used,
-                code: self.trace.output.clone(),
+                code: output,
                 address: self.trace.address,
             })
         } else {
-            TraceOutput::Call(CallOutput {
-                gas_used: self.trace.gas_used,
-                output: self.trace.output.clone(),
-            })
+            TraceOutput::Call(CallOutput { gas_used: self.trace.gas_used, output })
         }
     }
 
@@ -458,6 +476,10 @@ impl CallTraceNode {
     /// Caution: This does not include the selfdestruct action, if the trace is a selfdestruct,
     /// since those are handled in addition to the call action.
     pub fn parity_action(&self) -> Action {
+        self.parity_action_with(self.trace.data.clone())
+    }
+
+    fn parity_action_with(&self, input: Bytes) -> Action {
         match self.kind() {
             CallKind::Call
             | CallKind::StaticCall
@@ -468,14 +490,14 @@ impl CallTraceNode {
                 to: self.trace.address,
                 value: self.trace.value,
                 gas: self.trace.gas_limit,
-                input: self.trace.data.clone(),
+                input,
                 call_type: self.kind().into(),
             }),
             CallKind::Create | CallKind::Create2 => Action::Create(CreateAction {
                 from: self.trace.caller,
                 value: self.trace.value,
                 gas: self.trace.gas_limit,
-                init: self.trace.data.clone(),
+                init: input,
                 creation_method: self.kind().into(),
             }),
         }
@@ -484,7 +506,7 @@ impl CallTraceNode {
     /// Converts this call trace into an _empty_ geth [CallFrame]
     pub fn geth_empty_call_frame(&self, include_logs: bool) -> CallFrame {
         let mut call_frame = CallFrame {
-            typ: self.trace.kind.to_string(),
+            typ: self.trace.kind.to_str().into(),
             from: self.trace.caller,
             to: Some(self.trace.address),
             value: Some(self.trace.value),
