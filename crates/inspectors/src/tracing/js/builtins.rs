@@ -7,8 +7,8 @@ use crate::tracing::{
 use alloc::{borrow::Cow, format, rc::Rc, vec::Vec};
 use alloy_primitives::{Address, B256, FixedBytes, U256, hex};
 use boa_engine::{
-    Context, JsArgs, JsBigInt, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction,
-    Source,
+    Context, JsArgs, JsBigInt, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
+    NativeFunction, Source,
     builtins::{
         array_buffer::ArrayBuffer,
         typed_array::{TypedArray, TypedArrayKind},
@@ -17,42 +17,69 @@ use boa_engine::{
     object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
     property::Attribute,
 };
-use boa_gc::{Finalize, Trace, empty_trace};
+use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
 use core::{borrow::Borrow, cell::RefCell};
 use evm2::evm::PrewarmSet;
 
+/// Maximum nesting depth of a tracer result converted to JSON.
+const MAX_RESULT_DEPTH: usize = 128;
+
 /// Converts the given `JsValue` to a `serde_json::Value`.
 ///
-/// This first attempts to use the built-in `JSON.stringify` function to convert the value to a JSON
-///
-/// If that fails it uses boa's to_json function to convert the value to a JSON object
+/// This uses the built-in `JSON.stringify` function, with nesting bounded to [`MAX_RESULT_DEPTH`].
 ///
 /// We use `JSON.stringify` so that `toJSON` properties are used when converting the value to JSON,
 /// this ensures the `bigint` is serialized properly.
 pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_json::Value> {
-    if let Ok(json) = json_stringify(val.clone(), ctx) {
-        let json = json.to_std_string().map_err(|err| {
-            JsError::from_native(
-                JsNativeError::error()
-                    .with_message(format!("failed to convert JSON to string: {err}")),
-            )
-        })?;
-        serde_json::from_str(&json).map_err(|err| {
-            JsError::from_native(
-                JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
-            )
-        })
-    } else {
-        val.to_json(ctx)?.ok_or_else(|| {
-            JsError::from_native(
-                JsNativeError::error().with_message("failed to convert JsValue to JSON"),
-            )
-        })
-    }
+    // `JSON.stringify` recurses natively, so bound the depth with a replacer that tracks the
+    // current path of holders (serialization is depth-first).
+    let path = Gc::new(GcRefCell::new(Vec::<JsObject>::new()));
+    let replacer = NativeFunction::from_copy_closure_with_captures(
+        |this, args, path: &Gc<GcRefCell<Vec<JsObject>>>, _ctx| {
+            let value = args.get_or_undefined(1).clone();
+            let mut path = path.borrow_mut();
+            if let Some(holder) = this.as_object() {
+                while path.last().is_some_and(|top| !JsObject::equals(top, &holder)) {
+                    path.pop();
+                }
+            }
+            if let Some(obj) = value.as_object() {
+                path.push(obj);
+                if path.len() > MAX_RESULT_DEPTH {
+                    return Err(JsNativeError::range()
+                        .with_message(format!("result exceeds maximum depth of {MAX_RESULT_DEPTH}"))
+                        .into());
+                }
+            }
+            Ok(value)
+        },
+        path,
+    )
+    .to_js_function(ctx.realm());
+    let json = json_stringify_with(val, Some(replacer.into()), ctx)?;
+    let json = json.to_std_string().map_err(|err| {
+        JsError::from_native(
+            JsNativeError::error().with_message(format!("failed to convert JSON to string: {err}")),
+        )
+    })?;
+    serde_json::from_str(&json).map_err(|err| {
+        JsError::from_native(
+            JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
+        )
+    })
 }
 
 /// Attempts to use the global `JSON` object to stringify the given value.
 pub(crate) fn json_stringify(val: JsValue, ctx: &mut Context) -> JsResult<JsString> {
+    json_stringify_with(val, None, ctx)
+}
+
+/// Like [`json_stringify`], with an optional replacer function.
+fn json_stringify_with(
+    val: JsValue,
+    replacer: Option<JsValue>,
+    ctx: &mut Context,
+) -> JsResult<JsString> {
     let json = ctx.global_object().get(js_string!("JSON"), ctx)?;
     let json_obj = json.as_object().ok_or_else(|| {
         JsError::from_native(JsNativeError::typ().with_message("JSON is not an object"))
@@ -63,7 +90,7 @@ pub(crate) fn json_stringify(val: JsValue, ctx: &mut Context) -> JsResult<JsStri
     let stringify = stringify.as_callable().ok_or_else(|| {
         JsError::from_native(JsNativeError::typ().with_message("JSON.stringify is not callable"))
     })?;
-    let res = stringify.call(&json, &[val], ctx)?;
+    let res = stringify.call(&json, &[val, replacer.unwrap_or_default()], ctx)?;
     res.to_string(ctx)
 }
 
@@ -860,5 +887,44 @@ mod tests {
 
         let result = ctx.eval(Source::from_bytes(b"var ret = bigInt(0); !ret.equals(0)")).unwrap();
         assert!(!result.as_boolean().unwrap());
+    }
+
+    #[test]
+    fn test_to_serde_value_depth_limit() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut ctx = Context::default();
+                register_builtins(&mut ctx).unwrap();
+                let val = ctx
+                    .eval(Source::from_bytes(
+                        b"let o = {}; for (let i = 0; i < 10000; i++) { o = {a: o}; } o",
+                    ))
+                    .unwrap();
+                let err = to_serde_value(val, &mut ctx).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "RangeError: result exceeds maximum depth of 128 (native)"
+                );
+
+                // A failing `toJSON` must not fall back to an unbounded conversion.
+                let val =
+                    ctx.eval(Source::from_bytes(b"({x: {toJSON() { throw 1; }}, y: o})")).unwrap();
+                assert!(to_serde_value(val, &mut ctx).is_err());
+
+                let val = ctx
+                    .eval(Source::from_bytes(
+                        b"let p = [1n]; for (let i = 1; i < 127; i++) { p = {a: p, b: [i]}; } p",
+                    ))
+                    .unwrap();
+                let mut expected = serde_json::json!(["1"]);
+                for i in 1..127 {
+                    expected = serde_json::json!({"a": expected, "b": [i]});
+                }
+                assert_eq!(to_serde_value(val, &mut ctx).unwrap(), expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
