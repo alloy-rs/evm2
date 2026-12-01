@@ -56,6 +56,9 @@ open = { version = "5", optional = true }
 mimalloc = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+# jit
+libc = { workspace = true, optional = true }
+
 # jemalloc
 tikv-jemallocator = { workspace = true, optional = true }
 
@@ -70,6 +73,7 @@ jit = [
     "dep:evm2-jit-llvm",
     "dep:evm2-jit-runtime",
     "dep:evm2-jit-build",
+    "dep:libc",
     "dep:libloading",
     "dep:open",
 ]
@@ -80,6 +84,7 @@ mimalloc = ["dep:mimalloc"]
 [dev-dependencies]
 criterion.workspace = true
 revm = { workspace = true, features = ["test-types"] }
+tempfile = "3.10"
 
 [[bench]]
 name = "evm"

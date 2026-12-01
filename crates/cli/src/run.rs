@@ -20,9 +20,12 @@ use std::{
     borrow::Cow,
     hint::black_box,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
 const BENCH_CALLER: Address = Address::repeat_byte(0x11);
 const BENCH_TARGET: Address = Address::repeat_byte(0xcc);
@@ -170,7 +173,9 @@ impl RunArgs {
         };
 
         let name = bench_entry.name.as_ref();
-        let default_aot_dir = || std::env::temp_dir().join("evm2-cli").join(&bench_name);
+        let default_aot_dir = || {
+            default_out_dir(&std::env::temp_dir()).map(|dir| dir.join(relative_path(&bench_name)))
+        };
         let mut aot_dir = None;
         let mut pending_jit = None;
         let entry_bytecode = bench_entry.entry_bytecode()?;
@@ -183,7 +188,7 @@ impl RunArgs {
             let out_dir = if self.out_dir.is_some() {
                 self.out_dir.clone()
             } else if self.dot.is_some() || self.display || self.parse_only {
-                Some(std::env::temp_dir().join("evm2-cli"))
+                Some(default_out_dir(&std::env::temp_dir())?)
             } else {
                 None
             };
@@ -219,10 +224,10 @@ impl RunArgs {
             let f_id = compiler.translate_inner(name, &parsed)?;
 
             if self.aot {
-                let out_dir = if let Some(out_dir) = compiler.out_dir() {
+                let out_dir = if let Some(out_dir) = &self.out_dir {
                     out_dir.join(&bench_name)
                 } else {
-                    let dir = default_aot_dir();
+                    let dir = default_aot_dir()?;
                     std::fs::create_dir_all(&dir)?;
                     dir
                 };
@@ -253,13 +258,17 @@ impl RunArgs {
             }
         }
 
-        let load_path = self.load.as_ref().map(|load| match load {
-            Some(path) => path.clone(),
-            None => {
-                let out_dir = aot_dir.unwrap_or_else(default_aot_dir);
-                shared_library_path(&out_dir, "a")
+        let load_path = match &self.load {
+            Some(Some(path)) => Some(path.clone()),
+            Some(None) => {
+                let out_dir = match aot_dir {
+                    Some(dir) => dir,
+                    None => default_aot_dir()?,
+                };
+                Some(shared_library_path(&out_dir, "a"))
             }
-        });
+            None => None,
+        };
         let (prepared, _compiler, _lib);
         if let Some(ref load_path) = load_path {
             let lib;
@@ -861,11 +870,43 @@ fn read_code_string(contents: &[u8], ext: Option<&str>) -> eyre::Result<Vec<u8>>
     }
 }
 
+/// Returns the `evm2-cli` directory in `temp_dir`, creating it if needed.
+///
+/// A bare `--load` runs the library found here, so on Unix the directory must belong to the
+/// current user and must not be writable by anyone else.
+fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
+    let dir = temp_dir.join("evm2-cli");
+    #[cfg(unix)]
+    {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let metadata = std::fs::symlink_metadata(&dir)?;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        eyre::ensure!(
+            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+            "{} must be a directory owned by the current user and not writable by others; \
+             remove it or pass `--out-dir`",
+            dir.display(),
+        );
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Returns the normal components of `path`, so that joining it to a directory stays inside it.
+fn relative_path(path: &str) -> PathBuf {
+    Path::new(path).components().filter(|c| matches!(c, Component::Normal(_))).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SpecId, parse_spec_id, read_code_string};
+    use super::*;
     use crate::args::{Args, Command};
     use clap::Parser;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
     fn read_code_string_accepts_prefixed_hex() {
@@ -889,5 +930,34 @@ mod tests {
         assert_eq!(command.load, Some(None));
         assert_eq!(command.bench_name.as_deref(), Some("STOP"));
         assert_eq!(command.n_iters, 1);
+    }
+
+    #[test]
+    fn relative_path_drops_root_and_parent_components() {
+        assert_eq!(relative_path("/tmp/a/../b"), Path::new("tmp/a/b"));
+        assert_eq!(relative_path("0x6000"), Path::new("0x6000"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_out_dir_is_private_to_the_current_user() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = default_out_dir(temp_dir.path()).unwrap();
+        assert_eq!(dir, temp_dir.path().join("evm2-cli"));
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(default_out_dir(temp_dir.path()).unwrap(), dir);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(default_out_dir(temp_dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_out_dir_rejects_symlink() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, temp_dir.path().join("evm2-cli")).unwrap();
+        assert!(default_out_dir(temp_dir.path()).is_err());
     }
 }
