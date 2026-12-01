@@ -19,6 +19,16 @@ fn trace_handler(
     collect: bool,
     execute: impl Fn(&mut Evm<'_, BaseEvmTypes>) -> InstrStop + Send + Sync + 'static,
 ) -> (CallFrame, Vec<Log>) {
+    let (trace, logs) = trace_with(GethDebugTracingOptions::call_tracer(config), collect, execute);
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected a call trace") };
+    (frame, logs)
+}
+
+fn trace_with(
+    opts: GethDebugTracingOptions,
+    collect: bool,
+    execute: impl Fn(&mut Evm<'_, BaseEvmTypes>) -> InstrStop + Send + Sync + 'static,
+) -> (GethTrace, Vec<Log>) {
     let registry = TxRegistry::new().with_handler(
         0,
         TxEnvelope::as_legacy,
@@ -45,17 +55,14 @@ fn trace_handler(
         InMemoryDB::default(),
         Precompiles::base(spec),
     );
-    let mut tracer = DebugInspector::new(GethDebugTracingOptions::call_tracer(config)).unwrap();
+    let mut tracer = DebugInspector::new(opts).unwrap();
     tracer.set_next_log_index(FIRST_INDEX as usize);
     let tx = Recovered::new_unchecked(TxEnvelope::Legacy(TxLegacy::default()), SENDER);
     let result = host.transact_with_inspector(&tx, &mut tracer).unwrap().detach();
-    let GethTrace::CallTracer(frame) = tracer
+    let trace = tracer
         .get_result::<BaseEvmTypes>(None, &tx, host.block(), &result, &mut InMemoryDB::default())
-        .unwrap()
-    else {
-        panic!("expected a call trace")
-    };
-    (frame, result.result.logs)
+        .unwrap();
+    (trace, result.result.logs)
 }
 
 fn emit(host: &mut Evm<'_, BaseEvmTypes>, address: Address) {
@@ -175,6 +182,18 @@ fn depth_zero_fee_after_revert_or_selfdestruct() {
             }
         }
     }
+
+    // `erc7562Tracer` adds no SELFDESTRUCT child, so the fee log stays at position zero.
+    let config = Erc7562Config { with_log: Some(true), ..Default::default() };
+    let (trace, _) = trace_with(GethDebugTracingOptions::erc7562_tracer(config), true, |host| {
+        let stop = call(host, 0, &[op::PUSH0, op::SELFDESTRUCT]);
+        emit(host, TOKEN);
+        stop
+    });
+    let GethTrace::Erc7562Tracer(frame) = trace else { panic!("expected an ERC-7562 trace") };
+    assert!(frame.calls.is_empty());
+    assert_eq!(frame.logs.len(), 1);
+    assert_eq!(frame.logs[0].position, Some(0));
 }
 
 #[test]

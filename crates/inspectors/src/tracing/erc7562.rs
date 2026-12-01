@@ -192,7 +192,7 @@ impl Erc7562Inspector {
                 && !node.trace.is_error()
                 && node.parent.is_none_or(|parent| frames[parent].0);
             let call = if idx == 0 {
-                node.geth_call_frame_with_logs(self.with_log, logs_visible)
+                node.geth_call_frame_with_logs(self.with_log, logs_visible, false)
             } else {
                 node.geth_empty_call_frame(logs_visible)
             };

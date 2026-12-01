@@ -526,13 +526,14 @@ impl CallTraceNode {
 
     /// Converts this call trace into an _empty_ geth [CallFrame]
     pub fn geth_empty_call_frame(&self, include_logs: bool) -> CallFrame {
-        self.geth_call_frame_with_logs(include_logs, true)
+        self.geth_call_frame_with_logs(include_logs, true, false)
     }
 
     pub(crate) fn geth_call_frame_with_logs(
         &self,
         include_logs: bool,
         call_logs_visible: bool,
+        selfdestruct_child: bool,
     ) -> CallFrame {
         let mut call_frame = CallFrame {
             typ: self.trace.kind.to_str().into(),
@@ -568,6 +569,9 @@ impl CallTraceNode {
         }
 
         if include_logs && !self.logs.is_empty() {
+            // A handler emits its logs outside a call, so on a root that self-destructed they
+            // follow the SELFDESTRUCT child that the caller appends.
+            let after_child = u64::from(selfdestruct_child && self.is_selfdestruct());
             call_frame.logs = self
                 .logs
                 .iter()
@@ -580,7 +584,10 @@ impl CallTraceNode {
                     address: Some(log.address),
                     topics: Some(log.raw_log.topics().to_vec()),
                     data: Some(log.raw_log.data.clone()),
-                    position: Some(log.position),
+                    position: Some(
+                        log.position
+                            + if log.kind == CallLogKind::Transaction { after_child } else { 0 },
+                    ),
                     index: Some(log.index),
                 })
                 .collect();

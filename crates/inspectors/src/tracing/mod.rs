@@ -876,11 +876,9 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
             (0, CallLogKind::Transaction)
         };
         let trace = &mut self.traces.arena[trace_idx];
-        // The Geth builder appends a SELFDESTRUCT child when the root finishes.
-        let position = trace.children.len()
-            + usize::from(kind == CallLogKind::Transaction && trace.is_selfdestruct());
-        let mut log =
-            CallLog::from(log.clone()).with_position(position as u64).with_index(index as u64);
+        let mut log = CallLog::from(log.clone())
+            .with_position(trace.children.len() as u64)
+            .with_index(index as u64);
         log.kind = kind;
         trace.ordering.push(TraceMemberOrder::Log(trace.logs.len()));
         trace.logs.push(log);
