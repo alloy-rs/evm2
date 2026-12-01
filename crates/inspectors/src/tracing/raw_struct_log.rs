@@ -166,6 +166,7 @@ impl RawStructLogInspector {
         *storage_access = None;
         tail.clear();
         tail.buf.clear();
+        tail.stack.clear();
         open_steps.clear();
         patches.clear();
         storage.clear();
@@ -794,6 +795,8 @@ struct StorageAccess {
 /// growing or zeroing the buffer.
 #[derive(Clone, Debug, Default)]
 struct Tail {
+    /// Stack words and the end of their JSON encoding in the prefix of `buf`.
+    stack: Vec<(U256, usize)>,
     buf: Vec<u8>,
     /// The number of bytes written for the running step.
     len: usize,
@@ -824,18 +827,28 @@ impl Tail {
 
     fn push_stack(&mut self, stack: &[U256]) {
         const KEY: &[u8] = b",\"stack\":[";
-        let dst = self.spare(KEY.len() + stack.len() * (WORD_JSON_LEN + 1) + 1);
-        dst[..KEY.len()].copy_from_slice(KEY);
-        let mut len = KEY.len();
-        for (index, word) in stack.iter().enumerate() {
+        // The stack is the first field. Words below the operands usually survive the step.
+        debug_assert_eq!(self.len, 0);
+        let common = self.stack.iter().zip(stack).take_while(|((old, _), new)| old == *new).count();
+        self.stack.truncate(common);
+        let mut len = self.stack.last().map_or(KEY.len(), |&(_, end)| end);
+        let capacity = len + (stack.len() - common) * (WORD_JSON_LEN + 1) + 1;
+        if self.buf.len() < capacity {
+            self.buf.resize(capacity, 0);
+        }
+        if common == 0 {
+            self.buf[..KEY.len()].copy_from_slice(KEY);
+        }
+        for (index, word) in stack.iter().enumerate().skip(common) {
             if index != 0 {
-                dst[len] = b',';
+                self.buf[len] = b',';
                 len += 1;
             }
-            len += write_word(&mut dst[len..], word);
+            len += write_word(&mut self.buf[len..], word);
+            self.stack.push((*word, len));
         }
-        dst[len] = b']';
-        self.len += len + 1;
+        self.buf[len] = b']';
+        self.len = len + 1;
     }
 
     /// Returns the bytes [`Self::push_return_data`] writes for `data`.
@@ -1171,11 +1184,36 @@ mod tests {
     }
 
     #[test]
+    fn stack_prefix_survives_growth_swaps_and_frame_changes() {
+        let mut tail = Tail::default();
+        for words in [
+            &[1, 255, 3][..],
+            &[1, 255, 3],
+            &[1, 255],
+            &[1, 255, 0, 256],
+            &[1, 256, 0, 255],
+            &[9],
+            &[],
+            &[255, 255],
+        ] {
+            let stack: Vec<_> = words.iter().copied().map(U256::from).collect();
+            tail.clear();
+            tail.push_stack(&stack);
+            let json = serde_json::to_string(&stack).unwrap();
+            assert_eq!(tail.as_slice(), format!(",\"stack\":{json}").as_bytes());
+            tail.push_return_data(&[0xff; 8]);
+            tail.push_memory(&[42; 32]);
+        }
+    }
+
+    #[test]
     fn fuse_discards_initialized_tail_bytes() {
         let mut inspector = RawStructLogInspector::new(Default::default());
+        inspector.tail.push_stack(&[U256::MAX]);
         inspector.tail.push_return_data(b"previous transaction");
         inspector.fuse();
         assert!(inspector.tail.buf.is_empty());
+        assert!(inspector.tail.stack.is_empty());
         assert_eq!(inspector.tail.len, 0);
     }
 }
