@@ -446,6 +446,20 @@ impl JsInspector {
         self.active_call()
     }
 
+    /// Only step logs and nested enter callbacks expose the message input. The result
+    /// context gets the top-level input directly from the transaction.
+    fn frame_input<T: EvmTypes>(
+        &self,
+        interp: &Interpreter<'_, '_, T>,
+        message: &Message<T>,
+    ) -> Bytes {
+        if self.step_fn.is_some() || (self.enter_fn.is_some() && !self.call_stack.is_empty()) {
+            message.input.to_bytes(interp.memory())
+        } else {
+            Bytes::new()
+        }
+    }
+
     /// Sets the active precompiles read by `isPrecompiled`.
     fn register_precompiles<T: EvmTypes>(&mut self, host: &Evm<'_, T>) {
         if !self.precompiles.is_set() {
@@ -734,7 +748,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
                 caller,
                 contract,
                 value: message.value,
-                input: message.input.to_bytes(interp.memory()),
+                input: self.frame_input(interp, message),
             },
             message.kind.into(),
             message.gas_limit,
@@ -796,7 +810,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
                 caller: message.caller,
                 contract: message.destination,
                 value: message.value,
-                input: message.input.to_bytes(interp.memory()),
+                input: self.frame_input(interp, message),
             },
             message.kind.into(),
             message.gas_limit,
