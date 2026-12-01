@@ -6,7 +6,8 @@ use crate::{
     env::BlockEnvExt,
     ethereum::ethereum_tx_registry,
     evm::{
-        AccountInfo, BEACON_ROOTS_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS, HISTORY_STORAGE_ADDRESS,
+        AccountInfo, BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_REQUEST_ADDRESS,
+        BUILDER_EXIT_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS, HISTORY_STORAGE_ADDRESS,
         InMemoryDB, WITHDRAWAL_REQUEST_ADDRESS,
     },
     utils::b256_to_word,
@@ -19,7 +20,7 @@ use alloy_eips::{
     eip2935::HISTORY_STORAGE_CODE, eip4788::BEACON_ROOTS_CODE,
     eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_CODE, eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_CODE,
 };
-use alloy_primitives::{Signature, TxKind, U256};
+use alloy_primitives::{Bytes, Signature, TxKind, U256};
 
 const SENDER: Address = Address::repeat_byte(0x01);
 const RECIPIENT: Address = Address::repeat_byte(0x02);
@@ -228,6 +229,32 @@ fn request_contract_without_code_produces_no_requests() {
     executor.apply_pre_execution_changes().unwrap();
     let output = executor.finish().unwrap();
     assert!(output.result.requests.is_empty());
+}
+
+#[test]
+fn amsterdam_requires_builder_request_contracts() {
+    let contracts = [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS];
+    for missing in [Some(contracts[0]), Some(contracts[1]), None] {
+        let mut database = database();
+        for address in contracts {
+            if Some(address) != missing {
+                let code = Bytecode::new_legacy(Bytes::from_static(&[0x00]));
+                database.insert_account_info(&address, AccountInfo::default().with_code(code));
+            }
+        }
+        let evm = evm_with(SpecId::AMSTERDAM, 30_000_000, database);
+        let mut executor =
+            EthBlockExecutor::new(evm, ctx(), EthBlockRules::default(), EthReceiptBuilder);
+        executor.apply_pre_execution_changes().unwrap();
+        let output = executor.finish();
+        if let Some(expected) = missing {
+            assert!(matches!(output, Err(BlockExecutionError::Validation(
+                BlockValidationError::SystemContractEmpty { address }
+            )) if address == expected));
+        } else {
+            assert!(output.unwrap().result.requests.is_empty());
+        }
+    }
 }
 
 #[test]
