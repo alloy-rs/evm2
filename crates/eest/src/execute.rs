@@ -513,15 +513,17 @@ pub(crate) fn state_root_from_database(state: &InMemoryDB) -> B256 {
     let accounts = state.cache.accounts.iter().filter_map(|(&address, info)| {
         let info = info.as_ref()?;
         let storage = storage_for_root(state, address);
-        Some((
-            address,
-            TrieAccount {
-                nonce: info.nonce,
-                balance: info.balance,
-                storage_root: storage_root_unhashed(storage),
-                code_hash: info.code_hash,
-            },
-        ))
+        // Another crate of the same build can enable `alloy-trie/account-ext`, which adds an
+        // extension to the account. Ethereum fixtures have none, so it stays empty.
+        #[allow(clippy::needless_update)]
+        let account = TrieAccount {
+            nonce: info.nonce,
+            balance: info.balance,
+            storage_root: storage_root_unhashed(storage),
+            code_hash: info.code_hash,
+            ..Default::default()
+        };
+        Some((address, account))
     });
 
     state_root_unhashed(accounts)

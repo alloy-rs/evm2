@@ -1,6 +1,6 @@
 use crate::tracing::{
-    DebugInspector, DebugInspectorError, FourByteInspector, TraceLimits, TracingInspector,
-    TracingInspectorConfig, TransactionContext, utils::transaction_info,
+    DebugInspector, DebugInspectorError, FourByteInspector, GethTraceBuilder, TraceLimits,
+    TracingInspector, TracingInspectorConfig, TransactionContext, utils::transaction_info,
 };
 use alloc::{boxed::Box, vec::Vec};
 use alloy_consensus::{Transaction, transaction::Recovered};
@@ -49,6 +49,9 @@ impl MuxInspector {
         let mut configs = Vec::new();
         let mut children = Vec::new();
 
+        let mut record_calls = false;
+        let mut only_root = true;
+
         // Process each tracer configuration
         for (tracer_type, tracer_config) in config.0 {
             let builtin = match &tracer_type {
@@ -67,6 +70,8 @@ impl MuxInspector {
                 GethDebugBuiltInTracerType::CallTracer => {
                     let call_config = tracer_config.unwrap_or_default().into_call_config()?;
 
+                    record_calls = true;
+                    only_root &= call_config.only_top_call.unwrap_or_default();
                     inspector_config
                         .merge(TracingInspectorConfig::from_geth_call_config(&call_config));
                     configs.push((builtin, TraceConfig::Call(call_config)));
@@ -75,8 +80,6 @@ impl MuxInspector {
                     let prestate_config =
                         tracer_config.unwrap_or_default().into_pre_state_config()?;
 
-                    inspector_config
-                        .merge(TracingInspectorConfig::from_geth_prestate_config(&prestate_config));
                     configs.push((builtin, TraceConfig::PreState(prestate_config)));
                 }
                 GethDebugBuiltInTracerType::NoopTracer => {
@@ -89,6 +92,8 @@ impl MuxInspector {
                     let flatcall_config =
                         tracer_config.unwrap_or_default().into_flat_call_config()?;
 
+                    record_calls = true;
+                    only_root = false;
                     inspector_config.merge(TracingInspectorConfig::default_parity());
                     configs.push((builtin, TraceConfig::FlatCall(flatcall_config)));
                 }
@@ -103,7 +108,13 @@ impl MuxInspector {
             }
         }
 
-        let tracing = (!configs.is_empty()).then(|| TracingInspector::new(inspector_config));
+        let tracing = record_calls.then(|| {
+            if only_root {
+                TracingInspector::for_rpc_root(inspector_config)
+            } else {
+                TracingInspector::new(inspector_config)
+            }
+        });
 
         Ok(Self { four_byte, tracing, configs, children })
     }
@@ -209,7 +220,10 @@ impl MuxInspector {
         }
         let tx_info = transaction_info::<T>(tx_context.as_ref(), block_env);
 
-        let mut frame = HashMap::with_capacity_and_hasher(self.configs.len(), Default::default());
+        let mut frame = HashMap::with_capacity_and_hasher(
+            self.configs.len() + self.children.len() + usize::from(self.four_byte.is_some()),
+            Default::default(),
+        );
 
         for (tracer_type, config) in &self.configs {
             let trace = match config {
@@ -223,24 +237,18 @@ impl MuxInspector {
                         continue;
                     }
                 }
-                TraceConfig::PreState(prestate_config) => {
-                    if let Some(inspector) = &self.tracing {
-                        inspector
-                            .geth_builder()
-                            .geth_prestate_traces(result, prestate_config, db)?
-                            .into()
-                    } else {
-                        continue;
-                    }
+                TraceConfig::PreState(config) => {
+                    GethTraceBuilder::prestate_from_state(result, config, db)?.into()
                 }
                 TraceConfig::FlatCall(flatcall_config) => {
                     if let Some(inspector) = &self.tracing {
-                        inspector
-                            .clone()
-                            .into_flat_call_builder(flatcall_config)
-                            .with_transaction_gas_used(result.result.tx_gas_used())
-                            .into_localized_transaction_traces(tx_info)
-                            .into()
+                        super::parity::flat_call_traces(
+                            inspector.traces().nodes(),
+                            flatcall_config,
+                            result.result.tx_gas_used(),
+                            tx_info,
+                        )
+                        .into()
                     } else {
                         continue;
                     }
@@ -286,7 +294,7 @@ macro_rules! fan_out {
             Inspector::<T>::$hook(inspector, $($arg),*);
         }
         if let Some(inspector) = &mut $mux.tracing {
-            Inspector::<T>::$hook(inspector, $($arg),*);
+            call_tracer_hook!(inspector, true, T, $hook($($arg),*));
         }
     }};
 }
@@ -330,13 +338,9 @@ impl<T: EvmTypes> Inspector<T> for MuxInspector {
         interp: &mut Interpreter<'_, '_, T>,
         message: &mut Message<T>,
     ) -> Option<MessageResult<T>> {
-        for (_, child) in &mut self.children {
-            let _ = child.call(interp, message);
-        }
-        if let Some(inspector) = &mut self.four_byte {
-            let _ = inspector.call(interp, message);
-        }
-        self.tracing.as_mut().and_then(|inspector| inspector.call(interp, message))
+        fan_out!(self.call(interp, message));
+        // Mux children observe the message. The shared tracing recorder never overrides it.
+        None
     }
 
     #[inline]
@@ -355,13 +359,9 @@ impl<T: EvmTypes> Inspector<T> for MuxInspector {
         interp: &mut Interpreter<'_, '_, T>,
         message: &mut Message<T>,
     ) -> Option<MessageResult<T>> {
-        for (_, child) in &mut self.children {
-            let _ = child.create(interp, message);
-        }
-        if let Some(inspector) = &mut self.four_byte {
-            let _ = inspector.create(interp, message);
-        }
-        self.tracing.as_mut().and_then(|inspector| inspector.create(interp, message))
+        fan_out!(self.create(interp, message));
+        // Mux children observe the message. The shared tracing recorder never overrides it.
+        None
     }
 
     #[inline]
