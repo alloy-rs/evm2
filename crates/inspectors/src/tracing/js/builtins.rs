@@ -45,12 +45,14 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
                         path.pop();
                     }
                 }
-                path.push(obj);
+                // Check the holder rather than the value, so objects serialized as leaves (boxed
+                // primitives, functions) do not count as a level.
                 if path.len() > MAX_RESULT_DEPTH {
                     return Err(JsNativeError::range()
                         .with_message(format!("result exceeds maximum depth of {MAX_RESULT_DEPTH}"))
                         .into());
                 }
+                path.push(obj);
             }
             Ok(value)
         },
@@ -915,10 +917,10 @@ mod tests {
 
                 let val = ctx
                     .eval(Source::from_bytes(
-                        b"let p = [1n]; for (let i = 1; i < 127; i++) { p = {a: p, b: [i]}; } p",
+                        b"let p = [1n, new Number(2), () => 0]; for (let i = 1; i < 127; i++) { p = {a: p, b: [i]}; } p",
                     ))
                     .unwrap();
-                let mut expected = serde_json::json!(["1"]);
+                let mut expected = serde_json::json!(["1", 2, null]);
                 for i in 1..127 {
                     expected = serde_json::json!({"a": expected, "b": [i]});
                 }
