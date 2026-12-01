@@ -118,6 +118,10 @@ pub struct TracingInspector {
     trace_stack: Vec<TraceStackEntry>,
     /// Whether a handler has emitted logs or run messages under an implicit root.
     handler_logs: bool,
+    /// Trace and log positions of the recorded logs in log index order, kept once `handler_logs`
+    /// is set, so that a handler rollback pops only the logs it discards. A failed frame can
+    /// leave entries out of order, but the frame already hides their logs.
+    log_stack: Vec<(usize, usize)>,
     /// Index of the first log of this transaction in the block.
     first_log_index: usize,
     /// Index of the next log.
@@ -173,6 +177,7 @@ impl TracingInspector {
             budget: TraceBudget::default(),
             trace_stack: Vec::new(),
             handler_logs: false,
+            log_stack: Vec::new(),
             first_log_index: 0,
             log_count: 0,
             step_stack: Vec::new(),
@@ -216,6 +221,7 @@ impl TracingInspector {
             traces,
             trace_stack,
             handler_logs,
+            log_stack,
             first_log_index,
             log_count,
             step_stack,
@@ -245,6 +251,7 @@ impl TracingInspector {
         traces.clear();
         trace_stack.clear();
         *handler_logs = false;
+        log_stack.clear();
         *first_log_index = 0;
         *log_count = 0;
         step_stack.clear();
@@ -396,8 +403,21 @@ impl TracingInspector {
     fn next_log_index<T: EvmTypes>(&mut self, host: &evm2::Evm<'_, T>) -> usize {
         // A regular depth-zero transaction already accounts for reverts in its call hooks.
         // Consult the transaction journal for handlers that run outside that call tree.
-        if self.trace_stack.first().is_none_or(|entry| entry.trace_idx != 0) {
+        if !self.handler_logs && self.trace_stack.first().is_none_or(|entry| entry.trace_idx != 0) {
             self.handler_logs = true;
+            // Earlier logs followed their call outcomes, and a handler rollback can still
+            // discard the ones below the log count.
+            let end = self.log_count as u64;
+            let nodes = self.traces.nodes();
+            for (trace_idx, node) in nodes.iter().enumerate() {
+                for (log_idx, log) in node.logs.iter().enumerate() {
+                    if log.index < end {
+                        self.log_stack.push((trace_idx, log_idx));
+                    }
+                }
+            }
+            self.log_stack
+                .sort_by_key(|&(trace_idx, log_idx)| nodes[trace_idx].logs[log_idx].index);
         }
         if self.handler_logs {
             self.sync_transaction_logs(host.state().observed_log_count());
@@ -411,14 +431,12 @@ impl TracingInspector {
     /// in the raw trace while hiding the discarded suffix from the call tracer.
     fn sync_transaction_logs(&mut self, count: usize) {
         let next = self.first_log_index + count;
-        if next < self.log_count {
-            for node in self.traces.nodes_mut() {
-                for log in &mut node.logs {
-                    if log.index >= next as u64 {
-                        log.kind = CallLogKind::Reverted;
-                    }
-                }
-            }
+        while let Some(&(trace_idx, log_idx)) = self.log_stack.last()
+            && let log = &mut self.traces.arena[trace_idx].logs[log_idx]
+            && log.index >= next as u64
+        {
+            log.kind = CallLogKind::Reverted;
+            self.log_stack.pop();
         }
         self.log_count = next;
     }
@@ -491,6 +509,10 @@ impl TracingInspector {
                 ..Default::default()
             },
         );
+        // Only a new depth-zero root takes index zero, and it replaces the recorded logs.
+        if trace_idx == 0 {
+            self.log_stack.clear();
+        }
         self.trace_stack.push(TraceStackEntry { trace_idx, log_count: self.log_count });
     }
 
@@ -880,6 +902,9 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
             .with_position(trace.children.len() as u64)
             .with_index(index as u64);
         log.kind = kind;
+        if self.handler_logs {
+            self.log_stack.push((trace_idx, trace.logs.len()));
+        }
         trace.ordering.push(TraceMemberOrder::Log(trace.logs.len()));
         trace.logs.push(log);
     }

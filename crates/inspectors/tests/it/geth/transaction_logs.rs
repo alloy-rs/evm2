@@ -194,6 +194,30 @@ fn depth_zero_fee_after_revert_or_selfdestruct() {
     assert!(frame.calls.is_empty());
     assert_eq!(frame.logs.len(), 1);
     assert_eq!(frame.logs[0].position, Some(0));
+
+    // A handler rollback after the fee also discards the call's log, which the tracer recorded
+    // before any handler log, and handler logs that a new depth-zero root left out of the trace.
+    for before in [false, true] {
+        for only_top in [false, true] {
+            let config = CallConfig { with_log: Some(true), only_top_call: Some(only_top) };
+            let (frame, receipt) = trace_handler(config, true, move |host| {
+                let checkpoint = host.state().checkpoint();
+                if before {
+                    emit(host, REGISTRY);
+                    emit(host, REGISTRY);
+                }
+                let code = [op::PUSH0, op::PUSH0, op::LOG0, op::STOP];
+                assert_eq!(call(host, 0, &code), InstrStop::Stop);
+                emit(host, TOKEN);
+                let features = host.version().features;
+                host.state_mut().rollback(checkpoint, features);
+                emit(host, REGISTRY);
+                InstrStop::Stop
+            });
+            assert_eq!(receipt.iter().map(|log| log.address).collect::<Vec<_>>(), [REGISTRY]);
+            assert_eq!(frame_logs(&frame), [(REGISTRY, FIRST_INDEX, 0)]);
+        }
+    }
 }
 
 #[test]
