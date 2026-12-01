@@ -38,13 +38,13 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
     let replacer = NativeFunction::from_copy_closure_with_captures(
         |this, args, path: &Gc<GcRefCell<Vec<JsObject>>>, _ctx| {
             let value = args.get_or_undefined(1).clone();
-            let mut path = path.borrow_mut();
-            if let Some(holder) = this.as_object() {
-                while path.last().is_some_and(|top| !JsObject::equals(top, &holder)) {
-                    path.pop();
-                }
-            }
             if let Some(obj) = value.as_object() {
+                let mut path = path.borrow_mut();
+                if let Some(holder) = this.as_object() {
+                    while path.last().is_some_and(|top| !JsObject::equals(top, &holder)) {
+                        path.pop();
+                    }
+                }
                 path.push(obj);
                 if path.len() > MAX_RESULT_DEPTH {
                     return Err(JsNativeError::range()
