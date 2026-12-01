@@ -149,15 +149,26 @@ fn execute_prepared_inner<T: EvmTypes, H: TxHandlerHooks<T>>(
     // first unaffordable charge — later authorities are never loaded, keeping them out of the
     // block access list. Pre-Amsterdam the pessimistic per-auth intrinsic charge is refilled
     // instead and never runs out of gas: an execution refund for each already-existing authority.
-    let (auth_oog, execution_refund) = if req.host.feature(EvmFeatures::EIP2780) {
-        let mut auth_charges =
-            RuntimeAuthCharges::new(req.host.version(), &mut tx_gas, caller, tx.to, tx.value);
-        let oog = apply_auth_list(req.host, chain_id, tx.authorizations(), &mut auth_charges)?;
-        (oog, 0)
-    } else {
-        let mut auth_refunds = AuthRefunds::new(req.host.version());
-        apply_auth_list(req.host, chain_id, tx.authorizations(), &mut auth_refunds)?;
-        (false, auth_refunds.execution_refund)
+    // The intrinsic policy keeps hook-provided costs without runtime charges or refunds.
+    let (auth_oog, execution_refund) = match (
+        H::eip7702_auth_gas_policy(req.host, envelope),
+        req.host.feature(EvmFeatures::EIP2780),
+    ) {
+        (AuthGasPolicy::Intrinsic, _) => {
+            let oog = apply_auth_list(req.host, chain_id, tx.authorizations(), &mut IntrinsicAuth)?;
+            (oog, 0)
+        }
+        (AuthGasPolicy::Ethereum, true) => {
+            let mut auth_charges =
+                RuntimeAuthCharges::new(req.host.version(), &mut tx_gas, caller, tx.to, tx.value);
+            let oog = apply_auth_list(req.host, chain_id, tx.authorizations(), &mut auth_charges)?;
+            (oog, 0)
+        }
+        (AuthGasPolicy::Ethereum, false) => {
+            let mut auth_refunds = AuthRefunds::new(req.host.version());
+            apply_auth_list(req.host, chain_id, tx.authorizations(), &mut auth_refunds)?;
+            (false, auth_refunds.execution_refund)
+        }
     };
 
     req.host.set_pre_execution_refund(i64::try_from(execution_refund).unwrap_or(i64::MAX));
@@ -484,6 +495,31 @@ impl Eip7702Authorization for LazyAuthorization<'_> {
 
     fn authority(&self) -> Option<Address> {
         Self::authority(self)
+    }
+}
+
+/// Authorization gas accounting selected by [`TxHandlerHooks::eip7702_auth_gas_policy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthGasPolicy {
+    /// Ethereum's fork-dependent runtime charges or intrinsic-cost refunds.
+    #[default]
+    Ethereum,
+    /// All authorization costs were charged intrinsically by the transaction handler.
+    ///
+    /// Authorizations are still validated and applied normally, but incur no further charges
+    /// or refunds, including for rejected entries. The handler must include their costs in
+    /// [`TxHandlerHooks::adjust_intrinsic_gas`]. Execution failure does not undo these costs.
+    Intrinsic,
+}
+
+/// Authorization costs are already paid and never refunded.
+struct IntrinsicAuth;
+
+impl AuthAccounting for IntrinsicAuth {
+    fn rejected(&mut self) {}
+
+    fn accepted(&mut self, _authority: Address, _auth: &AppliedAuth) -> Result<(), InstrStop> {
+        Ok(())
     }
 }
 

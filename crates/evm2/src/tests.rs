@@ -790,3 +790,110 @@ fn apply_auth_list_accepts_custom_filtered_authorizations() {
     let per_auth = evm.version().gas_params.get(GasId::TxEip7702AuthRefund);
     assert_eq!(refunds.execution_refund, per_auth);
 }
+
+struct IntrinsicAuthorizationHooks;
+
+impl crate::evm::handler::TxHandlerHooks<BaseEvmTypes> for IntrinsicAuthorizationHooks {
+    fn adjust_intrinsic_gas(
+        _host: &mut Evm<'_, BaseEvmTypes>,
+        envelope: &TxEnvelope,
+        _intrinsic: &mut u64,
+        initial_state_gas: &mut u64,
+        _floor_gas: &mut u64,
+    ) -> crate::registry::HandlerResult<()> {
+        *initial_state_gas = envelope.as_eip7702().unwrap().authorizations().len() as u64 * 225_000;
+        Ok(())
+    }
+
+    fn eip7702_auth_gas_policy(
+        _host: &Evm<'_, BaseEvmTypes>,
+        _envelope: &TxEnvelope,
+    ) -> crate::ethereum::eip7702::AuthGasPolicy {
+        crate::ethereum::eip7702::AuthGasPolicy::Intrinsic
+    }
+}
+
+#[rstest::rstest]
+#[case(op::STOP, InstrStop::Stop)]
+#[case(op::REVERT, InstrStop::Revert)]
+#[case(op::INVALID, InstrStop::InvalidFEOpcode)]
+fn intrinsic_authorization_policy_preserves_charges_and_delegations(
+    #[values(SpecId::PRAGUE, SpecId::AMSTERDAM)] spec: SpecId,
+    #[values(0, 1)] authority_nonce: u64,
+    #[case] exit: u8,
+    #[case] expected_stop: InstrStop,
+) {
+    let caller = Address::repeat_byte(0xbb);
+    let recipient = Address::repeat_byte(0xaa);
+    let authority = Address::repeat_byte(0xcc);
+    let delegate = Address::repeat_byte(0xdd);
+    let mut database = InMemoryDB::default();
+    database.insert_account_info(
+        &caller,
+        AccountInfo { balance: U256::from(u64::MAX), ..Default::default() },
+    );
+    if authority_nonce != 0 {
+        database
+            .insert_account_info(&authority, AccountInfo::default().with_nonce(authority_nonce));
+    }
+    database.insert_account_info(
+        &recipient,
+        AccountInfo::default().with_code(legacy_bytecode([op::PUSH0, op::PUSH0, exit])),
+    );
+    let mut version = Version::new(spec);
+    version.features.insert(EvmFeatures::EIP8037);
+    version.gas_params.set(GasId::TxEip7702PerEmptyAccountCost, 25_000);
+    let chain_id = version.chain_id;
+    let registry =
+        TxRegistry::new().with_handler(
+            4,
+            TxEnvelope::as_eip7702,
+            crate::registry::handler(
+                crate::ethereum::eip7702::prepare_with_hooks::<
+                    BaseEvmTypes,
+                    IntrinsicAuthorizationHooks,
+                >,
+                crate::ethereum::eip7702::execute_prepared::<
+                    BaseEvmTypes,
+                    IntrinsicAuthorizationHooks,
+                >,
+            ),
+        );
+    let mut evm = TestEvm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        BlockEnvExt::default(),
+        registry,
+        database,
+        Precompiles::base(spec),
+    );
+    let authorization =
+        |nonce, address| unsigned(Authorization { chain_id: U256::ZERO, address, nonce });
+    let tx = Recovered::new_unchecked(
+        TxEnvelope::Eip7702(LazyTxEip7702::from_cached_recovered_authorizations(
+            TxEip7702 {
+                chain_id,
+                to: recipient,
+                gas_limit: 1_500_000,
+                // New delegation, repeated target, clearing, and a rejected stale entry.
+                authorization_list: vec![
+                    authorization(authority_nonce, delegate),
+                    authorization(authority_nonce + 1, delegate),
+                    authorization(authority_nonce + 2, Address::ZERO),
+                    authorization(99, delegate),
+                ],
+                ..Default::default()
+            },
+            vec![Some(authority); 4],
+        )),
+        caller,
+    );
+    let result = evm.transact(&tx).unwrap().detach();
+    assert_eq!(result.result.status, exit == op::STOP);
+    assert_eq!(result.result.stop, expected_stop);
+    assert_eq!(result.result.state_gas_spent, 4 * 225_000);
+    assert_eq!(result.result.refunded, 0);
+    let authority = result.pending_state.account_info(&authority).unwrap();
+    assert_eq!(authority.nonce, authority_nonce + 3);
+    assert_eq!(authority.code_hash, alloy_primitives::KECCAK256_EMPTY);
+}
