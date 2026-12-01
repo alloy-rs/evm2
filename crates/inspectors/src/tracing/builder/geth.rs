@@ -330,9 +330,10 @@ impl<'a> GethTraceBuilder<'a> {
         let include_logs = opts.with_log.unwrap_or_default();
         // first fill up the root
         let main_trace_node = &self.nodes[0];
-        // Like any other failed call, a failed root drops its own logs.
+        // The root call can revert before its handler emits settlement logs.
         let root_logs_visible = include_logs && !main_trace_node.trace.is_error();
-        let mut root_call_frame = main_trace_node.geth_empty_call_frame(root_logs_visible);
+        let mut root_call_frame =
+            main_trace_node.geth_call_frame_with_logs(include_logs, root_logs_visible, true);
         root_call_frame.gas_used = U256::from(gas_used);
         if let Some(gas) = gas.filter(|_| self.is_eip8037_enabled()) {
             root_call_frame.execution_gas_used = Some(U256::from(gas.0));

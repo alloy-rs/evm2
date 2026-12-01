@@ -99,7 +99,11 @@ impl<T: EvmTypes> Inspector<T> for TopCall<'_> {
         if self.0.trace_stack.last().is_none_or(|entry| entry.trace_idx == 0) {
             Inspector::<T>::log(self.0, log, host);
         } else if self.0.config.record_logs {
-            self.0.log_count += 1;
+            self.0.next_log_index(host);
         }
+    }
+
+    fn logs_end(&mut self, count: usize) {
+        Inspector::<T>::logs_end(self.0, count);
     }
 }
