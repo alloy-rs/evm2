@@ -6,7 +6,7 @@ use alloy_primitives::{
     map::{HashMap, HashSet},
 };
 use evm2::{
-    Evm, EvmTypes, Inspector,
+    Evm, EvmTypes, Inspector, InspectorConfig,
     evm::PrewarmSet,
     interpreter::{Interpreter, Message, MessageResult, op},
     utils::WordExt,
@@ -144,6 +144,26 @@ impl AccessListInspector {
 }
 
 impl<T: EvmTypes> Inspector<T> for AccessListInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::new().with_steps(
+            [
+                op::SLOAD,
+                op::SSTORE,
+                op::EXTCODECOPY,
+                op::EXTCODEHASH,
+                op::EXTCODESIZE,
+                op::BALANCE,
+                op::SELFDESTRUCT,
+                op::DELEGATECALL,
+                op::CALL,
+                op::STATICCALL,
+                op::CALLCODE,
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         match interp.opcode() {
             op::SLOAD | op::SSTORE => {
