@@ -437,7 +437,7 @@ impl JsInspector {
         interp: &Interpreter<'_, '_, T>,
         message: &Message<T>,
     ) -> Bytes {
-        if self.step_fn.is_some() || (self.enter_fn.is_some() && !self.call_stack.is_empty()) {
+        if self.step_fn.is_some() || (self.frame_hooks.is_some() && !self.call_stack.is_empty()) {
             message.input.to_bytes(interp.memory())
         } else {
             Bytes::new()
