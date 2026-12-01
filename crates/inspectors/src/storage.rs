@@ -1,6 +1,6 @@
 use alloy_primitives::{Address, B256, map::HashMap};
 use evm2::{
-    EvmTypesHost, Inspector,
+    EvmTypesHost, Inspector, InspectorConfig,
     interpreter::{Interpreter, op},
 };
 
@@ -47,6 +47,10 @@ impl StorageInspector {
 }
 
 impl<T: EvmTypesHost> Inspector<T> for StorageInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::new().with_steps([op::SLOAD].into_iter().collect())
+    }
+
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         if interp.opcode() == op::SLOAD
             && let Some([slot]) = interp.stack().peekn()
