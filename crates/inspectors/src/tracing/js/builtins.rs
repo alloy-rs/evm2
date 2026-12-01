@@ -21,8 +21,9 @@ use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
 use core::{borrow::Borrow, cell::RefCell};
 use evm2::evm::PrewarmSet;
 
-/// Maximum nesting depth of a tracer result converted to JSON.
-const MAX_RESULT_DEPTH: usize = 128;
+/// Maximum nesting depth of a tracer result converted to JSON: the deepest nesting `serde_json`
+/// parses.
+const MAX_RESULT_DEPTH: usize = 127;
 
 /// Converts the given `JsValue` to a `serde_json::Value`.
 ///
@@ -904,7 +905,7 @@ mod tests {
                 let err = to_serde_value(val, &mut ctx).unwrap_err();
                 assert_eq!(
                     err.to_string(),
-                    "RangeError: result exceeds maximum depth of 128 (native)"
+                    "RangeError: result exceeds maximum depth of 127 (native)"
                 );
 
                 // A failing `toJSON` must not fall back to an unbounded conversion.
@@ -922,6 +923,14 @@ mod tests {
                     expected = serde_json::json!({"a": expected, "b": [i]});
                 }
                 assert_eq!(to_serde_value(val, &mut ctx).unwrap(), expected);
+
+                // One level deeper is rejected by the depth limit, not by the JSON parser.
+                let val = ctx.eval(Source::from_bytes(b"[p]")).unwrap();
+                let err = to_serde_value(val, &mut ctx).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "RangeError: result exceeds maximum depth of 127 (native)"
+                );
             })
             .unwrap()
             .join()
