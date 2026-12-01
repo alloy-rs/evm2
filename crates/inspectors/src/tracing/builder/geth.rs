@@ -13,9 +13,12 @@ use alloy_rpc_types_trace::geth::{
     PreStateConfig, PreStateFrame, PreStateMode, StructLog, erc7562::CallFrameType,
 };
 use evm2::{
-    EvmFeatures, EvmTypesHost, TxResultExt, TxResultWithState,
+    AccountInfo, EvmFeatures, EvmTypesHost, TxResultExt, TxResultWithState,
     evm::{DbResult, DynDatabase, PendingState},
 };
+
+#[cfg(feature = "account-ext")]
+use alloy_trie::AccountExtension;
 
 /// The smallest size in bytes of the JSON of a struct log,
 /// `{"pc":0,"op":"OR","gas":0,"gasCost":0,"depth":1}`.
@@ -99,14 +102,6 @@ const fn digits(value: u64) -> usize {
         Some(log) => log as usize + 1,
         None => 1,
     }
-}
-
-/// A frame awaiting tree assembly, with visibility inherited by children in the forward pass.
-struct PendingCallFrame {
-    /// Whether this call and its ancestors permit descendant logs. Independent of whether
-    /// the frame itself contains logs.
-    logs_visible: bool,
-    frame: CallFrame,
 }
 
 #[cfg(test)]
@@ -356,57 +351,72 @@ impl<'a> GethTraceBuilder<'a> {
             return root_call_frame;
         }
 
-        // selfdestructs are not recorded as individual call traces but are derived from
-        // the call trace and are added as additional `CallFrame` objects to the parent call
-        if let Some(selfdestruct) = main_trace_node.geth_selfdestruct_call_trace() {
-            root_call_frame.calls.push(selfdestruct);
-        }
-
-        // fill all the call frames in the root call frame with the recorded traces.
-        // traces are identified by their index in the arena
-        // so we can populate the call frame tree by walking up the call tree
-        let mut call_frames = Vec::with_capacity(self.nodes.len());
-        call_frames
-            .push(PendingCallFrame { logs_visible: root_logs_visible, frame: root_call_frame });
-
-        for trace in self.nodes.iter().skip(1) {
-            // Parents precede their children, so inherit log visibility without walking back
-            // to the root for every call. Keep the flag alongside the frame we already allocate.
-            let include_logs = include_logs
-                && !trace.trace.is_error()
-                && trace.parent.is_none_or(|parent| call_frames[parent].logs_visible);
-            call_frames.push(PendingCallFrame {
-                logs_visible: include_logs,
-                frame: trace.geth_empty_call_frame(include_logs),
-            });
-
-            // selfdestructs are not recorded as individual call traces but are derived from
-            // the call trace and are added as additional `CallFrame` objects
-            // becoming the first child of the derived call
-            if let Some(selfdestruct) = trace.geth_selfdestruct_call_trace() {
-                call_frames.last_mut().expect("not empty").frame.calls.push(selfdestruct);
+        if self.nodes.len() == 1 {
+            if let Some(last) = main_trace_node.geth_selfdestruct_call_trace() {
+                root_call_frame.calls.push(last);
             }
+            return root_call_frame;
         }
 
-        // pop the _children_ calls frame and move it to the parent
-        // this will roll up the child frames to their parent; this works because `child idx >
-        // parent idx`
-        loop {
-            let PendingCallFrame { frame: mut call, .. } =
-                call_frames.pop().expect("call frames not empty");
-            let idx = call_frames.len();
-            // Children are appended in reverse call order because we walk the arena from the
-            // back, and the selfdestruct frame (if any) was pushed first. Reversing once per frame
-            // restores call order and moves the selfdestruct frame last.
-            call.calls.reverse();
-            let node = &self.nodes[idx];
+        // A batch of direct calls can write its leaf frames straight into the RPC response.
+        // Parent links determine the call order, including for externally constructed arenas.
+        if main_trace_node.children.len() == self.nodes.len() - 1
+            && self.nodes[1..].iter().all(|n| n.parent == Some(0))
+        {
+            root_call_frame.calls.reserve_exact(
+                main_trace_node.children.len() + usize::from(main_trace_node.is_selfdestruct()),
+            );
+            for node in &self.nodes[1..] {
+                let mut frame =
+                    node.geth_empty_call_frame(root_logs_visible && !node.trace.is_error());
+                if let Some(last) = node.geth_selfdestruct_call_trace() {
+                    frame.calls.push(last);
+                }
+                root_call_frame.calls.push(frame);
+            }
+            if let Some(last) = main_trace_node.geth_selfdestruct_call_trace() {
+                root_call_frame.calls.push(last);
+            }
+            return root_call_frame;
+        }
+
+        // Only child lists and inherited log visibility need staging. Build each full
+        // frame once its children are ready and move it directly into its parent's list.
+        // Parent links determine where frames are inserted, even when an external arena's
+        // child indexes disagree. Size the lists from those same links.
+        let mut child_counts = vec![0; self.nodes.len()];
+        for parent in self.nodes.iter().filter_map(|node| node.parent) {
+            child_counts[parent] += 1;
+        }
+        let mut children = Vec::<(bool, Vec<CallFrame>)>::with_capacity(self.nodes.len());
+        for (node, child_count) in self.nodes.iter().zip(child_counts) {
+            let visible = include_logs
+                && !node.trace.is_error()
+                && node.parent.is_none_or(|parent| children[parent].0);
+            let count = child_count + usize::from(node.is_selfdestruct());
+            children.push((visible, Vec::with_capacity(count)));
+        }
+        for node in self.nodes.iter().rev() {
+            let (visible, mut calls) = children.pop().expect("one child list per node");
+            calls.reverse();
+            if let Some(last) = node.geth_selfdestruct_call_trace() {
+                calls.push(last);
+            }
             if let Some(parent) = node.parent {
-                call_frames[parent].frame.calls.push(call);
+                let mut frame = node.geth_empty_call_frame(visible);
+                frame.calls = calls;
+                children[parent].1.push(frame);
             } else {
-                debug_assert!(call_frames.is_empty(), "only one root node has no parent");
-                return call;
+                debug_assert!(children.is_empty(), "only one root node has no parent");
+                if !children.is_empty() {
+                    // As before, a release build returns the second root with its own children.
+                    root_call_frame = node.geth_empty_call_frame(visible);
+                }
+                root_call_frame.calls = calls;
+                break;
             }
         }
+        root_call_frame
     }
 
     ///  Returns the accounts necessary for transaction execution.
@@ -419,6 +429,15 @@ impl<'a> GethTraceBuilder<'a> {
     /// * `db` - The database to fetch state pre-transaction execution.
     pub fn geth_prestate_traces<T: EvmTypesHost>(
         &self,
+        result: &TxResultWithState<T>,
+        prestate_config: &PreStateConfig,
+        db: &mut dyn DynDatabase,
+    ) -> DbResult<PreStateFrame> {
+        Self::prestate_from_state(result, prestate_config, db)
+    }
+
+    /// Builds prestate output directly from the execution state, without a call arena.
+    pub(crate) fn prestate_from_state<T: EvmTypesHost>(
         TxResultWithState { pending_state, .. }: &TxResultWithState<T>,
         prestate_config: &PreStateConfig,
         db: &mut dyn DynDatabase,
@@ -426,14 +445,13 @@ impl<'a> GethTraceBuilder<'a> {
         let code_enabled = prestate_config.code_enabled();
         let storage_enabled = prestate_config.storage_enabled();
         if prestate_config.is_diff_mode() {
-            self.geth_prestate_diff_traces(pending_state, db, code_enabled, storage_enabled)
+            Self::geth_prestate_diff_traces(pending_state, db, code_enabled, storage_enabled)
         } else {
-            self.geth_prestate_pre_traces(pending_state, db, code_enabled, storage_enabled)
+            Self::geth_prestate_pre_traces(pending_state, db, code_enabled, storage_enabled)
         }
     }
 
     fn geth_prestate_pre_traces(
-        &self,
         state: &PendingState,
         db: &mut dyn DynDatabase,
         code_enabled: bool,
@@ -451,7 +469,7 @@ impl<'a> GethTraceBuilder<'a> {
                 continue;
             }
             let code = if code_enabled { load_account_code(db, &db_acc)? } else { None };
-            let mut acc_state = AccountState::from_account_info(db_acc.nonce, db_acc.balance, code);
+            let mut acc_state = account_state(&db_acc, code);
 
             // insert the original value of all loaded storage slots
             if storage_enabled {
@@ -467,7 +485,6 @@ impl<'a> GethTraceBuilder<'a> {
     }
 
     fn geth_prestate_diff_traces(
-        &self,
         state: &PendingState,
         db: &mut dyn DynDatabase,
         code_enabled: bool,
@@ -484,9 +501,8 @@ impl<'a> GethTraceBuilder<'a> {
             // deleted accounts are treated as drained: the post info is empty
             let info = changed_acc.current.cloned().unwrap_or_default();
 
-            let mut post_state = AccountState::from_account_info(
-                info.nonce,
-                info.balance,
+            let mut post_state = account_state(
+                &info,
                 if code_enabled {
                     if info.code_hash == db_acc.code_hash {
                         pre_code.clone()
@@ -499,12 +515,16 @@ impl<'a> GethTraceBuilder<'a> {
                 },
             );
 
-            let mut pre_state =
-                AccountState::from_account_info(db_acc.nonce, db_acc.balance, pre_code);
+            let mut pre_state = account_state(&db_acc, pre_code);
 
             // Geth reports `"code":"0x"` when the transaction clears the code the account had.
             if pre_state.code.is_some() && post_state.code.is_none() {
                 post_state.code = Some(Bytes::new());
+            }
+            // An empty extension reports that the transaction cleared the one the account had.
+            #[cfg(feature = "account-ext")]
+            if pre_state.extension.is_some() && post_state.extension.is_none() {
+                post_state.extension = Some(Default::default());
             }
 
             // handle storage changes
@@ -546,7 +566,7 @@ impl<'a> GethTraceBuilder<'a> {
         // ensure we're only keeping changed entries
         state_diff.retain_changed();
 
-        self.diff_traces(&mut state_diff.pre, &mut state_diff.post, &empty_before);
+        Self::diff_traces(&mut state_diff.pre, &mut state_diff.post, &empty_before);
         Ok(PreStateFrame::Diff(state_diff))
     }
 
@@ -555,7 +575,6 @@ impl<'a> GethTraceBuilder<'a> {
     /// `empty_before` holds the accounts that were empty before the transaction. They are removed
     /// from `pre` after `post` is diffed against them.
     fn diff_traces(
-        &self,
         pre: &mut BTreeMap<Address, AccountState>,
         post: &mut BTreeMap<Address, AccountState>,
         empty_before: &AddressSet,
@@ -582,6 +601,17 @@ impl<'a> GethTraceBuilder<'a> {
             CallKind::AuthCall => CallFrameType::Call,
         }
     }
+}
+
+/// Builds the traced state of an account, with its extension when it has one.
+fn account_state(info: &AccountInfo, code: Option<Bytes>) -> AccountState {
+    let state = AccountState::from_account_info(info.nonce, info.balance, code);
+    #[cfg(feature = "account-ext")]
+    if !info.extension.is_empty() {
+        return state
+            .with_extension(AccountExtension::from_shared(info.extension.clone().into_shared()));
+    }
+    state
 }
 
 #[cfg(test)]
@@ -702,6 +732,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "only one root node has no parent"))]
+    fn second_root_keeps_its_own_frame_in_release() {
+        let second = CallTraceNode {
+            idx: 1,
+            trace: CallTrace { gas_used: 42, ..Default::default() },
+            ..Default::default()
+        };
+        let child = CallTraceNode { idx: 2, parent: Some(1), ..Default::default() };
+        let builder = GethTraceBuilder::new(vec![CallTraceNode::default(), second, child]);
+        let frame = builder.geth_call_traces(CallConfig::default(), 100);
+        assert_eq!(frame.gas_used, U256::from(42));
+        assert_eq!(frame.calls.len(), 1);
+    }
+
+    #[test]
     fn prestate_diff_keeps_prefunded_accounts() {
         let mut state = PendingState::default();
         let prefunded_addr = address!("1000000000000000000000000000000000000001");
@@ -720,8 +765,8 @@ mod tests {
             AccountInfo::default().with_balance(U256::from(10)),
         );
 
-        let builder = GethTraceBuilder::new(Vec::new());
-        let frame = builder.geth_prestate_diff_traces(&state, &mut db, false, false).unwrap();
+        let frame =
+            GethTraceBuilder::geth_prestate_diff_traces(&state, &mut db, false, false).unwrap();
 
         match frame {
             PreStateFrame::Diff(diff) => {
@@ -749,8 +794,8 @@ mod tests {
         state.insert_account(address, None, Some(account));
 
         let mut db = InMemoryDB::default();
-        let builder = GethTraceBuilder::new(Vec::new());
-        let frame = builder.geth_prestate_diff_traces(&state, &mut db, true, false).unwrap();
+        let frame =
+            GethTraceBuilder::geth_prestate_diff_traces(&state, &mut db, true, false).unwrap();
 
         match frame {
             PreStateFrame::Diff(diff) => {
@@ -764,6 +809,75 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "account-ext")]
+    #[test]
+    fn prestate_reports_account_extensions() {
+        let with_extension = |nonce: u64, extension: &[u8]| {
+            let mut info = AccountInfo::default().with_nonce(nonce);
+            info.extension = evm2::evm::AccountExtension::copy_from_slice(extension);
+            info
+        };
+        let updated = Address::with_last_byte(1);
+        let unchanged = Address::with_last_byte(2);
+        let cleared = Address::with_last_byte(3);
+        let plain = Address::with_last_byte(4);
+        let registered = Address::with_last_byte(5);
+        let read_only = Address::with_last_byte(6);
+
+        let mut db = InMemoryDB::default();
+        let mut state = PendingState::default();
+        for (address, before, after) in [
+            (updated, with_extension(0, &[0x11]), with_extension(0, &[0x22])),
+            (unchanged, with_extension(1, &[0x11]), with_extension(2, &[0x11])),
+            (cleared, with_extension(1, &[0x11]), with_extension(2, &[])),
+            (plain, with_extension(1, &[]), with_extension(2, &[])),
+            (read_only, with_extension(0, &[0x11]), with_extension(0, &[0x11])),
+        ] {
+            db.insert_account_info(&address, before.clone());
+            state.insert_account(address, Some(before), Some(after));
+        }
+        state.insert_account(registered, None, Some(with_extension(0, &[0x33])));
+        let extension = |bytes: &[u8]| Some(AccountExtension::copy_from_slice(bytes));
+
+        let PreStateFrame::Default(pre) =
+            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false).unwrap()
+        else {
+            panic!("expected default prestate frame")
+        };
+        assert_eq!(pre.0[&updated].extension, extension(&[0x11]));
+        assert_eq!(pre.0[&plain].extension, None);
+        assert_eq!(pre.0[&read_only].extension, extension(&[0x11]));
+        assert!(!pre.0.contains_key(&registered));
+
+        let PreStateFrame::Diff(diff) =
+            GethTraceBuilder::geth_prestate_diff_traces(&state, &mut db, false, false).unwrap()
+        else {
+            panic!("expected diff prestate frame")
+        };
+        assert_eq!(diff.pre[&updated].extension, extension(&[0x11]));
+        assert_eq!(diff.post[&updated].extension, extension(&[0x22]));
+        // Only the nonce changed.
+        assert_eq!(diff.pre[&unchanged].extension, extension(&[0x11]));
+        assert_eq!(diff.post[&unchanged].extension, None);
+        assert_eq!(diff.post[&cleared].extension, extension(&[]));
+        assert_eq!(diff.pre[&plain].extension, None);
+        assert_eq!(diff.post[&plain].extension, None);
+        assert!(!diff.pre.contains_key(&registered));
+        assert_eq!(diff.post[&registered].extension, extension(&[0x33]));
+        assert!(!diff.pre.contains_key(&read_only));
+        assert!(!diff.post.contains_key(&read_only));
+
+        assert_eq!(
+            serde_json::to_value(&diff.post[&updated]).unwrap(),
+            serde_json::json!({ "extension": "0x22" })
+        );
+        assert_eq!(serde_json::to_value(&diff.post[&cleared]).unwrap()["extension"], "0x");
+        assert_eq!(
+            serde_json::to_value(&diff.post[&plain]).unwrap(),
+            serde_json::json!({ "nonce": 2 })
+        );
+    }
+
     #[test]
     fn prestate_propagates_db_account_errors() {
         let mut state = PendingState::default();
@@ -772,10 +886,9 @@ mod tests {
 
         let error = DatabaseError::new(evm2::AnyError::from("test database error"), true);
         let mut db = FailingDb::new(error.clone());
-        let builder = GethTraceBuilder::new(Vec::new());
 
         assert!(matches!(
-            builder.geth_prestate_pre_traces(&state, &mut db, false, false),
+            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false),
             Err(err) if err == error
         ));
     }
@@ -810,10 +923,10 @@ mod tests {
             state.insert_account(address, None, None);
         }
 
-        let builder = GethTraceBuilder::new(Vec::new());
         for code_enabled in [false, true] {
             let frame =
-                builder.geth_prestate_pre_traces(&state, &mut db, code_enabled, false).unwrap();
+                GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, code_enabled, false)
+                    .unwrap();
             assert_eq!(
                 frame,
                 PreStateFrame::Default(PreStateMode(BTreeMap::from([

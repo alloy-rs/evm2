@@ -155,13 +155,15 @@ BigInt.prototype.minus = BigInt.prototype.subtract;
 /// Strings are rejected, as geth does when its `allowString` flag is false.
 pub(crate) fn bytes_from_value(val: JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
     if let Some(obj) = val.as_object() {
-        if obj.is::<TypedArray>() {
-            let array: JsTypedArray = JsTypedArray::from_object(obj)?;
-            if array.kind() == Some(TypedArrayKind::Uint8)
-                && let Some(bytes) = uint8_array_bytes(&array, context)?
+        if let Some(kind) = obj.downcast_ref::<TypedArray>().map(|array| array.kind()) {
+            if kind == TypedArrayKind::Uint8
+                && let Ok(bytes) = JsUint8Array::from_object(obj.clone())?.to_vec(context)
             {
                 return Ok(bytes);
             }
+            // Other element types need numeric conversion. Detached and out-of-bounds views
+            // retain the indexed path's empty result.
+            let array = JsTypedArray::from_object(obj)?;
             let len = array.length(context)?;
             let mut buf = Vec::with_capacity(len);
             for i in 0..len {
@@ -201,25 +203,6 @@ pub(crate) fn bytes_or_hex_from_value(val: JsValue, context: &mut Context) -> Js
         return hex_decode_js_string(js_string.borrow());
     }
     bytes_from_value(val, context)
-}
-
-/// Copies the viewed bytes of a `Uint8Array` directly out of its buffer.
-///
-/// Returns `None` if the buffer is not a plain, attached `ArrayBuffer`, in which case the caller
-/// falls back to reading the elements one by one.
-fn uint8_array_bytes(array: &JsTypedArray, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
-    let Some(buffer) = array.buffer(context)?.as_object() else {
-        return Ok(None);
-    };
-    let Ok(buffer) = JsArrayBuffer::from_object(buffer) else {
-        return Ok(None);
-    };
-    let offset = array.byte_offset(context)?;
-    let len = array.byte_length(context)?;
-    let Some(data) = buffer.data() else {
-        return Ok(None);
-    };
-    Ok(data.get(offset..offset + len).map(<[u8]>::to_vec))
 }
 
 /// Converts a buffer type value to an address, see [`bytes_from_value`] and [`bytes_to_address`].
@@ -595,6 +578,27 @@ mod tests {
         let value = ctx.eval(Source::from_bytes("[0xde, 0xad, 0xbe, 0xef]")).unwrap();
         let result = to_hex(&JsValue::undefined(), &[value], &mut ctx).unwrap();
         assert_eq!(result.to_string(&mut ctx).unwrap().to_std_string().unwrap(), "0xdeadbeef");
+    }
+
+    #[test]
+    fn uint8_reads_respect_the_view_and_buffer_state() {
+        let mut ctx = Context::default();
+        for constructor in ["ArrayBuffer", "SharedArrayBuffer"] {
+            let source = format!(
+                "{{ const a = new Uint8Array(new {constructor}(4)); a.set([1,2,3,4]); a.subarray(1,3) }}"
+            );
+            let value = ctx.eval(Source::from_bytes(&source)).unwrap();
+            assert_eq!(bytes_from_value(value, &mut ctx).unwrap(), [2, 3]);
+        }
+
+        let buffer = JsArrayBuffer::new(4, &mut ctx).unwrap();
+        let view = JsUint8Array::from_array_buffer(buffer.clone(), &mut ctx).unwrap();
+        buffer.detach(&JsValue::undefined()).unwrap();
+        assert!(bytes_from_value(view.into(), &mut ctx).unwrap().is_empty());
+
+        let source = "{ const b = new ArrayBuffer(4,{maxByteLength:8}); const a = new Uint8Array(b,2,2); b.resize(1); a }";
+        let value = ctx.eval(Source::from_bytes(source)).unwrap();
+        assert!(bytes_from_value(value, &mut ctx).unwrap().is_empty());
     }
 
     #[test]
