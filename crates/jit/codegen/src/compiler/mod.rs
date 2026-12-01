@@ -607,11 +607,17 @@ impl<B: Backend> EvmCompiler<B> {
     }
 
     /// (AOT) Writes the compiled object to the given file.
+    ///
+    /// The object is written to a new temporary file in the same directory, which is then renamed
+    /// to `path`. An existing entry at `path` is replaced, not written through.
     pub fn write_object_to_file(&mut self, path: &Path) -> Result<()> {
-        let file = fs::File::create(path)?;
-        let mut writer = io::BufWriter::new(file);
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        let mut writer = io::BufWriter::new(file.as_file_mut());
         self.write_object(&mut writer)?;
         writer.flush()?;
+        drop(writer);
+        file.persist(path).map_err(|err| err.error)?;
         Ok(())
     }
 
@@ -1147,4 +1153,28 @@ fn resolve_dbg_line<'a>(
     let idx = line_no.checked_sub(1)? as usize;
     let src_line = src_lines.get(idx)?.trim();
     (!src_line.is_empty()).then_some(src_line)
+}
+
+#[cfg(all(test, unix, feature = "llvm"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn write_object_to_file_replaces_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::write(&target, b"original").unwrap();
+        let obj = tmp.path().join("a.o");
+        symlink(&target, &obj).unwrap();
+
+        let mut compiler = EvmCompiler::new_llvm(true).unwrap();
+        compiler.translate("write_object_symlink", &[][..], SpecId::CANCUN).unwrap();
+        compiler.write_object_to_file(&obj).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let meta = fs::symlink_metadata(&obj).unwrap();
+        assert!(meta.file_type().is_file());
+        assert!(meta.len() > 0);
+    }
 }
