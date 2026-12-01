@@ -72,7 +72,7 @@ alloy-provider = { version = "2.0.4", default-features = false }
 alloy-rlp = { version = "0.3", default-features = false }
 alloy-rpc-client = { version = "2.0.4", default-features = false }
 alloy-rpc-types-eth = { version = "2.0.4", default-features = false }
-alloy-rpc-types-trace = { version = "2.0.4", default-features = false }
+alloy-rpc-types-trace = { version = "2.7.0", default-features = false }
 alloy-sol-types = { version = "1.5.7", default-features = false }
 alloy-trie = { version = "0.9.6", default-features = false }
 
