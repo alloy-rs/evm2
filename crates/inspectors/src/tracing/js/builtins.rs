@@ -38,16 +38,22 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
     let replacer = NativeFunction::from_copy_closure_with_captures(
         |this, args, path: &Gc<GcRefCell<Vec<JsObject>>>, _ctx| {
             let value = args.get_or_undefined(1).clone();
-            if let Some(obj) = value.as_object() {
+            // Only objects serialized as arrays or objects are a level; boxed primitives and
+            // functions are leaves.
+            if let Some(obj) = value.as_object()
+                && !obj.is_callable()
+                && !obj.is::<f64>()
+                && !obj.is::<JsString>()
+                && !obj.is::<bool>()
+                && !obj.is::<JsBigInt>()
+            {
                 let mut path = path.borrow_mut();
                 if let Some(holder) = this.as_object() {
                     while path.last().is_some_and(|top| !JsObject::equals(top, &holder)) {
                         path.pop();
                     }
                 }
-                // Check the holder rather than the value, so objects serialized as leaves (boxed
-                // primitives, functions) do not count as a level.
-                if path.len() > MAX_RESULT_DEPTH {
+                if path.len() >= MAX_RESULT_DEPTH {
                     return Err(JsNativeError::range()
                         .with_message(format!("result exceeds maximum depth of {MAX_RESULT_DEPTH}"))
                         .into());
@@ -926,13 +932,20 @@ mod tests {
                 }
                 assert_eq!(to_serde_value(val, &mut ctx).unwrap(), expected);
 
-                // One level deeper is rejected by the depth limit, not by the JSON parser.
-                let val = ctx.eval(Source::from_bytes(b"[p]")).unwrap();
-                let err = to_serde_value(val, &mut ctx).unwrap_err();
-                assert_eq!(
-                    err.to_string(),
-                    "RangeError: result exceeds maximum depth of 127 (native)"
-                );
+                // One level deeper is rejected by the depth limit, not by the JSON parser, even
+                // when the deepest container is empty or holds only primitives.
+                for code in [
+                    "[p]",
+                    "let q = []; for (let i = 0; i < 127; i++) { q = [q]; } q",
+                    "let r = {a: 1}; for (let i = 0; i < 127; i++) { r = [r]; } r",
+                ] {
+                    let val = ctx.eval(Source::from_bytes(code)).unwrap();
+                    let err = to_serde_value(val, &mut ctx).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        "RangeError: result exceeds maximum depth of 127 (native)"
+                    );
+                }
             })
             .unwrap()
             .join()
