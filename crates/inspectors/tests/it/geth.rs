@@ -1583,11 +1583,8 @@ fn test_geth_prestate_disable_code_in_diff_mode() {
         deploy_contract(&mut evm, code.into(), deployer, SpecId::LONDON).created_address().unwrap();
 
     // Test with diff_mode=true and disable_code=true
-    let prestate_config_no_code = PreStateConfig {
-        diff_mode: Some(true),
-        disable_code: Some(true),
-        disable_storage: Some(false),
-    };
+    let prestate_config_no_code =
+        PreStateConfig { diff_mode: Some(true), disable_code: Some(true), ..Default::default() };
 
     let mut insp = TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(
         &prestate_config_no_code,
@@ -1639,11 +1636,8 @@ fn test_geth_prestate_disable_code_in_diff_mode() {
 
     // Now test with diff_mode=true and disable_code=false (default)
     // To see code in the diff, we need to deploy during the traced transaction
-    let prestate_config_with_code = PreStateConfig {
-        diff_mode: Some(true),
-        disable_code: Some(false),
-        disable_storage: Some(false),
-    };
+    let prestate_config_with_code =
+        PreStateConfig { diff_mode: Some(true), disable_code: Some(false), ..Default::default() };
 
     let mut insp2 = TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(
         &prestate_config_with_code,
@@ -1863,11 +1857,8 @@ fn test_geth_prestate_diff_selfdestruct(spec_id: SpecId) {
     let addr = output.created_address().unwrap();
 
     // Create inspector with diff mode enabled
-    let prestate_config = PreStateConfig {
-        diff_mode: Some(true),
-        disable_code: Some(false),
-        disable_storage: Some(false),
-    };
+    let prestate_config =
+        PreStateConfig { diff_mode: Some(true), disable_code: Some(false), ..Default::default() };
     let insp =
         TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(&prestate_config));
 
