@@ -323,7 +323,9 @@ impl<W: Write> TraceWriter<W> {
         self.write_branch()?;
 
         let name = log.decoded_name();
-        if let (Some(name), Some(params)) = (name, log.decoded_params()) {
+        if let Some(name) = name
+            && let Some(params) = log.decoded_params()
+        {
             write!(self.writer, "emit {name}({log_style}")?;
             for (i, (param_name, value)) in params.iter().enumerate() {
                 if i > 0 {
