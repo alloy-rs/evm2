@@ -385,6 +385,7 @@ impl DebugInspector {
                     .geth_builder()
                     .geth_traces_inner(
                         gas.tx_gas_used(),
+                        !gas.is_success(),
                         Some((
                             gas.execution_gas_spent(),
                             gas.state_gas_spent(),

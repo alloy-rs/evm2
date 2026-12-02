@@ -1808,6 +1808,7 @@ fn test_geth_default_tracer_omits_empty_return_data() {
     let frame =
         insp.with_transaction_gas_used(res.result.tx_gas_used()).geth_builder().geth_traces(
             res.result.tx_gas_used(),
+            !res.result.is_success(),
             res.result.output().unwrap_or_default().clone(),
             GethDefaultTracingOptions::default().enable_return_data(),
         );
@@ -2265,7 +2266,7 @@ fn test_geth_struct_logs_follow_calls_to_precompiles() {
         .unwrap();
     assert!(res.result.is_success(), "{res:#?}");
 
-    let frame = inspector.geth_builder().geth_traces(0, Bytes::new(), Default::default());
+    let frame = inspector.geth_builder().geth_traces(0, false, Bytes::new(), Default::default());
     let ops: Vec<_> = frame.struct_logs.iter().map(|log| (&*log.op, log.depth)).collect();
     let mut expected = vec![("PUSH1", 1); 5];
     expected.extend([("PUSH2", 1), ("PUSH2", 1), ("CALL", 1), ("POP", 1)]);
@@ -2330,6 +2331,7 @@ fn test_geth_opcode_limit() {
                 .result;
             inspector.geth_builder().geth_traces(
                 result.tx_gas_used(),
+                !result.is_success(),
                 result.output().cloned().unwrap_or_default(),
                 opts,
             )
@@ -2392,7 +2394,12 @@ fn test_geth_opcode_limit() {
             }
             // Builder options also apply to already collected unlimited traces.
             assert_eq!(
-                unlimited.geth_builder().geth_traces(full.gas, full.return_value.clone(), opts),
+                unlimited.geth_builder().geth_traces(
+                    full.gas,
+                    full.failed,
+                    full.return_value.clone(),
+                    opts
+                ),
                 expected
             );
         }
