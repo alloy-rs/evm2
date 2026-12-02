@@ -198,8 +198,6 @@ impl RawStructLogInspector {
 
         let eip8037 = self.features.contains(EvmFeatures::EIP8037);
         RawDefaultFrame {
-            // Like geth, the transaction's outcome, which a top-level call above depth zero (such
-            // as a batch call) does not set.
             failed: !result.is_success(),
             gas: result.tx_gas_used(),
             execution_gas_used: eip8037.then(|| result.execution_gas_spent()),

@@ -227,8 +227,8 @@ impl<'a> GethTraceBuilder<'a> {
     /// Generate a geth-style trace e.g. for `debug_traceTransaction`
     ///
     /// This expects the gas used, whether the transaction failed, and the return value for the
-    /// executed transaction. The root call does not tell whether it failed: a top-level call above
-    /// depth zero, such as a batch call, hangs under an empty root.
+    /// executed transaction. The root call does not say whether the transaction failed when a
+    /// top-level call runs above depth zero, as in a batch call.
     pub fn geth_traces(
         &self,
         receipt_gas_used: u64,
