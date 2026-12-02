@@ -199,14 +199,3 @@ alloy-rpc-types-eth = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a
 alloy-rpc-types-trace = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
 alloy-serde = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
 alloy-tx-macros = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
-
-# faster compile times: https://github.com/arkworks-rs/algebra/issues/1104
-ark-ec = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-bls12-381 = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-bn254 = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-ff = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-ff-asm = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-ff-macros = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-poly = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-serialize = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
-ark-serialize-derive = { git = "https://github.com/DaniPopes/algebra", rev = "a71d9795e2e527cd0c80e6831bd957134de30d22" }
