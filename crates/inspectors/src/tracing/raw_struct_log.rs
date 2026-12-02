@@ -302,8 +302,16 @@ impl RawStructLogInspector {
         let memory = interp.memory();
         let memory = (self.opts.is_memory_enabled() && !memory.is_empty())
             .then(|| memory.slice(0, memory.len()));
-        // Charge fields known at entry before reserving scratch space or executing the opcode.
-        // Even a zero gas cost takes one digit. Outcome-dependent fields can only add bytes.
+        // The stack takes at most 1024 words of scratch space. Its length is charged from what
+        // `push_stack` writes, which only encodes the words that changed since the last step.
+        self.tail.clear();
+        if let Some(stack) = stack {
+            self.tail.push_stack(stack);
+        }
+        debug_assert_eq!(self.tail.len, stack.map_or(0, struct_log_stack_len));
+        // Charge fields known at entry before reserving scratch space for the buffers or
+        // executing the opcode. Even a zero gas cost takes one digit. Outcome-dependent fields can
+        // only add bytes.
         if self.budget.limits.max_recorded_bytes.is_some() {
             let op_len = op_naming
                 .name(op)
@@ -317,7 +325,7 @@ impl RawStructLogInspector {
                 step.reported_reservoir(),
                 step.refund,
             );
-            len += stack.map_or(0, struct_log_stack_len);
+            len += self.tail.len;
             len += return_data.map_or(0, Tail::return_data_len);
             len += memory.map_or(0, Tail::memory_len);
             if !self.budget.reserve(len) {
@@ -325,10 +333,6 @@ impl RawStructLogInspector {
                 return;
             }
             step.reserved = len;
-        }
-        self.tail.clear();
-        if let Some(stack) = stack {
-            self.tail.push_stack(stack);
         }
         if let Some(data) = return_data {
             self.tail.push_return_data(data);
@@ -822,7 +826,7 @@ impl Tail {
         const KEY: &[u8] = b",\"stack\":[";
         // The stack is the first field. Words below the operands usually survive the step.
         debug_assert_eq!(self.len, 0);
-        let common = self.stack.iter().zip(stack).take_while(|((old, _), new)| old == *new).count();
+        let common = common_prefix(&self.stack, stack);
         self.stack.truncate(common);
         let mut len = self.stack.last().map_or(KEY.len(), |&(_, end)| end);
         let capacity = len + (stack.len() - common) * (WORD_JSON_LEN + 1) + 1;
@@ -1098,6 +1102,28 @@ fn write_word(dst: &mut [u8], word: &U256) -> usize {
     len + 4
 }
 
+/// Returns how many words at the bottom of `stack` are those of `cached`.
+fn common_prefix(cached: &[(U256, usize)], stack: &[U256]) -> usize {
+    const CHUNK: usize = 4;
+    let len = cached.len().min(stack.len());
+    let (cached, stack) = (&cached[..len], &stack[..len]);
+    // Usually all but the top words match. Comparing a chunk without exiting early at each word
+    // compiles to vector instructions.
+    let chunks = cached.as_chunks::<CHUNK>().0.iter().zip(stack.as_chunks::<CHUNK>().0);
+    let chunks = chunks
+        .take_while(|(old, new)| {
+            let diff = old.iter().zip(*new).fold(0, |diff, ((old, _), new)| {
+                let limbs = old.as_limbs().iter().zip(new.as_limbs());
+                limbs.fold(diff, |diff, (old, new)| diff | (old ^ new))
+            });
+            diff == 0
+        })
+        .count();
+    let start = chunks * CHUNK;
+    let rest = cached[start..].iter().zip(&stack[start..]);
+    start + rest.take_while(|((old, _), new)| old == *new).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,6 +1226,74 @@ mod tests {
     }
 
     #[test]
+    fn stack_is_written_like_a_fresh_encoding_across_random_steps() {
+        let mut rng = Rng(1);
+        let mut tail = Tail::default();
+        let mut stack = Vec::new();
+        for _ in 0..20_000 {
+            let top = stack.len().wrapping_sub(1);
+            match rng.below(12) {
+                0 | 1 if stack.len() < 1024 => stack.push(rng.word()),
+                2 | 3 => {
+                    stack.pop();
+                }
+                // A binary operation.
+                4 if stack.len() >= 2 => {
+                    stack.pop();
+                    stack[top - 1] = rng.word();
+                }
+                5 if !stack.is_empty() && stack.len() < 1024 => {
+                    stack.push(stack[top - rng.below(stack.len().min(16))]);
+                }
+                6 if stack.len() >= 2 => stack.swap(top, top - 1 - rng.below(top.min(16))),
+                // A frame starts or returns.
+                7 if rng.below(8) == 0 => {
+                    let len = if rng.below(8) == 0 { rng.below(1025) } else { rng.below(40) };
+                    stack = (0..len).map(|_| rng.word()).collect();
+                }
+                // An inspector edits a word.
+                8 if !stack.is_empty() => {
+                    let index = rng.below(stack.len());
+                    stack[index] = rng.word();
+                }
+                // The stack is unchanged.
+                _ => {}
+            }
+            tail.clear();
+            tail.push_stack(&stack);
+            let json = serde_json::to_string(&stack).unwrap();
+            assert_eq!(tail.as_slice(), format!(",\"stack\":{json}").as_bytes());
+            assert_eq!(tail.len, struct_log_stack_len(&stack));
+            // The fields after the stack overwrite the bytes after it.
+            if rng.below(4) == 0 {
+                tail.push_return_data(&alloc::vec![0xab; rng.below(80)]);
+            }
+            if rng.below(4) == 0 {
+                tail.push_memory(&alloc::vec![0xcd; 1 + rng.below(80)]);
+            }
+        }
+    }
+
+    #[test]
+    fn common_prefix_is_that_of_a_word_by_word_comparison() {
+        let mut rng = Rng(2);
+        // Few distinct values in every limb, so that words match and differ anywhere.
+        let sparse = |rng: &mut Rng| U256::from(rng.below(2)) << (64 * rng.below(4));
+        for _ in 0..20_000 {
+            let stack = (0..rng.below(40)).map(|_| sparse(&mut rng)).collect::<Vec<_>>();
+            let cached = (0..rng.below(40))
+                .map(|index| match stack.get(index) {
+                    Some(&word) if rng.below(16) != 0 => (word, index),
+                    _ => (sparse(&mut rng), index),
+                })
+                .collect::<Vec<_>>();
+            let expected =
+                cached.iter().zip(&stack).take_while(|((old, _), new)| old == *new).count();
+            assert_eq!(common_prefix(&cached, &stack), expected);
+        }
+    }
+
+    #[test]
     fn fuse_discards_initialized_tail_bytes() {
         let mut inspector = RawStructLogInspector::new(Default::default());
         inspector.tail.push_stack(&[U256::MAX]);
@@ -1208,5 +1302,29 @@ mod tests {
         assert!(inspector.tail.buf.is_empty());
         assert!(inspector.tail.stack.is_empty());
         assert_eq!(inspector.tail.len, 0);
+    }
+
+    /// A deterministic source of the random stacks of the tests, `splitmix64`.
+    struct Rng(u64);
+
+    impl Rng {
+        const fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        const fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        /// Returns a word with a random number of significant bits, so that every hex length
+        /// occurs.
+        fn word(&mut self) -> U256 {
+            let word = U256::from_limbs([self.next(), self.next(), self.next(), self.next()]);
+            word >> self.below(257)
+        }
     }
 }
