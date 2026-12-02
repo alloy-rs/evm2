@@ -11,7 +11,7 @@ const PARTIAL_SELFDESTRUCT: &str = r#""selfdestruct_address":"0x3333333333333333
 
 fn trace_json(selfdestruct: &str) -> String {
     format!(
-        r#"{{"depth":3,"success":true,"caller":"0x1111111111111111111111111111111111111111","address":"0x2222222222222222222222222222222222222222","maybe_precompile":false,{selfdestruct},"kind":"DELEGATECALL","value":"0x5","data":"0x01","output":"0x02","bytecode":"0x6000","gas_used":1,"gas_limit":2,"gas_refund_counter":3,"status":"SelfDestruct","steps":[{FULL_STEP},{EMPTY_STEP}],"step_deltas":[{{"step":0,"memory":null,"store":null,"gas_remaining_after":8}}],"decoded":{{"label":"l","return_data":null,"call_data":null}}}}"#
+        r#"{{"depth":3,"success":true,"caller":"0x1111111111111111111111111111111111111111","address":"0x2222222222222222222222222222222222222222","maybe_precompile":false,{selfdestruct},"kind":"DELEGATECALL","value":"0x5","data":"0x01","output":"0x02","bytecode":"0x6000","gas_used":1,"gas_limit":2,"state_gas_reservoir":null,"gas_refund_counter":3,"status":"SelfDestruct","steps":[{FULL_STEP},{EMPTY_STEP}],"step_deltas":[{{"step":0,"memory":null,"store":null,"gas_remaining_after":8}}],"decoded":{{"label":"l","return_data":null,"call_data":null}}}}"#
     )
 }
 
@@ -29,5 +29,18 @@ fn call_trace_serializes_as_flat_structs() {
         let value = serde_json::from_str::<CallTrace>(&json).unwrap();
         assert_eq!(value.selfdestruct.is_some(), selfdestruct != NO_SELFDESTRUCT);
         assert_eq!(serde_json::to_string(&value).unwrap(), json);
+    }
+}
+
+#[test]
+fn call_trace_preserves_entry_reservoir() {
+    for reservoir in [None, Some(0), Some(97_920)] {
+        let mut trace: CallTrace = serde_json::from_str(&trace_json(NO_SELFDESTRUCT)).unwrap();
+        trace.state_gas_reservoir = reservoir;
+        let json = serde_json::to_value(&trace).unwrap();
+        assert_eq!(json["state_gas_reservoir"], serde_json::json!(reservoir));
+        assert_eq!(serde_json::from_value::<CallTrace>(json).unwrap(), trace);
+        let bytes = rmp_serde::to_vec_named(&trace).unwrap();
+        assert_eq!(rmp_serde::from_slice::<CallTrace>(&bytes).unwrap(), trace);
     }
 }

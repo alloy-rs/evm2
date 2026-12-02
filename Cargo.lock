@@ -52,8 +52,7 @@ dependencies = [
 [[package]]
 name = "alloy-consensus"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab52ed42291916c408cc77fd83400d3b71c906b75aae0728c3f55aa47ecbe6c"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -80,8 +79,7 @@ dependencies = [
 [[package]]
 name = "alloy-consensus-any"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d971602c0b784d55941f70ac2a4991731f959aeb00fd3c62b48f62f1223b78c"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -168,8 +166,7 @@ dependencies = [
 [[package]]
 name = "alloy-eips"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db131c562f39838fe25e22215c03c8431cca80d7d6780b8950d5d6290dbe3a4"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -261,8 +258,7 @@ dependencies = [
 [[package]]
 name = "alloy-network-primitives"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b958a7f212cf0c5e76ed3aa1766ce7e1dd6fb067ed4684b02b221e06b28d50ba"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -420,8 +416,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-eth"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86ad9ec4154507ab53704c81c94502feea58bf9ab665a8bf41028e679959ea7"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -442,8 +437,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-trace"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "600fd9020bab4a7ab82b645256e7f0f9cd3dae5569b4ba1ecde214b456ea3a98"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -457,8 +451,7 @@ dependencies = [
 [[package]]
 name = "alloy-serde"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91f8ede21a55491cdc0394efce1917f090db84638d52273546b4433970c76dc2"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -614,8 +607,7 @@ dependencies = [
 [[package]]
 name = "alloy-tx-macros"
 version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e937f4b8a5c54091d0f7b4d53a15e14cb6834989f695a91aaa92ad77c29752f"
+source = "git+https://github.com/alloy-rs/alloy?rev=658b5a180fc0f9ed188e14f903bef5d68125c0e6#658b5a180fc0f9ed188e14f903bef5d68125c0e6"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",

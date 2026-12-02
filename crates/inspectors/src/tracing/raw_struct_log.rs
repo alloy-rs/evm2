@@ -19,8 +19,6 @@ use evm2::{
 use serde_json::value::RawValue;
 
 #[cfg(feature = "serde")]
-use alloy_primitives::U64;
-#[cfg(feature = "serde")]
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 /// Records the struct logs of geth's default tracer as JSON, without retaining the steps.
@@ -672,7 +670,7 @@ pub struct RawDefaultFrame {
 impl Serialize for RawDefaultFrame {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let gas_fields = [
-            ("executionGasUsed", self.execution_gas_used),
+            ("regularGasUsed", self.execution_gas_used),
             ("stateGasUsed", self.state_gas_used),
             ("gasRefund", self.gas_refund),
         ];
@@ -682,7 +680,7 @@ impl Serialize for RawDefaultFrame {
         frame.serialize_field("gas", &self.gas)?;
         for (key, gas) in gas_fields {
             match gas {
-                Some(gas) => frame.serialize_field(key, &U64::from(gas))?,
+                Some(gas) => frame.serialize_field(key, &gas)?,
                 None => frame.skip_field(key)?,
             }
         }

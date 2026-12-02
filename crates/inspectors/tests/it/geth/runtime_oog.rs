@@ -91,6 +91,7 @@ fn runtime_oog_call_frames_and_reuse() {
                     execution_gas_used: Some(U256::from(result.execution_gas_spent())),
                     state_gas_used: Some(U256::from(result.state_gas_spent())),
                     gas_refund: Some(U256::from(result.final_refunded())),
+                    state_gas_reservoir: Some(U256::ZERO),
                     ..Default::default()
                 };
                 assert_eq!(frame, serde_json::to_value(expected).unwrap());
