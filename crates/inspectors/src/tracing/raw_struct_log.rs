@@ -1129,6 +1129,7 @@ mod tests {
     use super::*;
     use crate::tracing::utils::convert_memory;
     use alloc::string::ToString;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     #[test]
     fn patches_are_inserted_in_the_order_of_their_offsets() {
@@ -1227,34 +1228,40 @@ mod tests {
 
     #[test]
     fn stack_is_written_like_a_fresh_encoding_across_random_steps() {
-        let mut rng = Rng(1);
+        let mut rng = StdRng::seed_from_u64(1);
         let mut tail = Tail::default();
         let mut stack = Vec::new();
         for _ in 0..20_000 {
             let top = stack.len().wrapping_sub(1);
-            match rng.below(12) {
-                0 | 1 if stack.len() < 1024 => stack.push(rng.word()),
+            match rng.random_range(0..12) {
+                0 | 1 if stack.len() < 1024 => stack.push(random_word(&mut rng)),
                 2 | 3 => {
                     stack.pop();
                 }
                 // A binary operation.
                 4 if stack.len() >= 2 => {
                     stack.pop();
-                    stack[top - 1] = rng.word();
+                    stack[top - 1] = random_word(&mut rng);
                 }
                 5 if !stack.is_empty() && stack.len() < 1024 => {
-                    stack.push(stack[top - rng.below(stack.len().min(16))]);
+                    stack.push(stack[top - rng.random_range(0..stack.len().min(16))]);
                 }
-                6 if stack.len() >= 2 => stack.swap(top, top - 1 - rng.below(top.min(16))),
+                6 if stack.len() >= 2 => {
+                    stack.swap(top, top - 1 - rng.random_range(0..top.min(16)))
+                }
                 // A frame starts or returns.
-                7 if rng.below(8) == 0 => {
-                    let len = if rng.below(8) == 0 { rng.below(1025) } else { rng.below(40) };
-                    stack = (0..len).map(|_| rng.word()).collect();
+                7 if rng.random_range(0..8) == 0 => {
+                    let len = if rng.random_range(0..8) == 0 {
+                        rng.random_range(0..1025)
+                    } else {
+                        rng.random_range(0..40)
+                    };
+                    stack = (0..len).map(|_| random_word(&mut rng)).collect();
                 }
                 // An inspector edits a word.
                 8 if !stack.is_empty() => {
-                    let index = rng.below(stack.len());
-                    stack[index] = rng.word();
+                    let index = rng.random_range(0..stack.len());
+                    stack[index] = random_word(&mut rng);
                 }
                 // The stack is unchanged.
                 _ => {}
@@ -1265,25 +1272,26 @@ mod tests {
             assert_eq!(tail.as_slice(), format!(",\"stack\":{json}").as_bytes());
             assert_eq!(tail.len, struct_log_stack_len(&stack));
             // The fields after the stack overwrite the bytes after it.
-            if rng.below(4) == 0 {
-                tail.push_return_data(&alloc::vec![0xab; rng.below(80)]);
+            if rng.random_range(0..4) == 0 {
+                tail.push_return_data(&alloc::vec![0xab; rng.random_range(0..80)]);
             }
-            if rng.below(4) == 0 {
-                tail.push_memory(&alloc::vec![0xcd; 1 + rng.below(80)]);
+            if rng.random_range(0..4) == 0 {
+                tail.push_memory(&alloc::vec![0xcd; 1 + rng.random_range(0..80)]);
             }
         }
     }
 
     #[test]
     fn common_prefix_is_that_of_a_word_by_word_comparison() {
-        let mut rng = Rng(2);
+        let mut rng = StdRng::seed_from_u64(2);
         // Few distinct values in every limb, so that words match and differ anywhere.
-        let sparse = |rng: &mut Rng| U256::from(rng.below(2)) << (64 * rng.below(4));
+        let sparse =
+            |rng: &mut StdRng| U256::from(rng.random_range(0..2)) << (64 * rng.random_range(0..4));
         for _ in 0..20_000 {
-            let stack = (0..rng.below(40)).map(|_| sparse(&mut rng)).collect::<Vec<_>>();
-            let cached = (0..rng.below(40))
+            let stack = (0..rng.random_range(0..40)).map(|_| sparse(&mut rng)).collect::<Vec<_>>();
+            let cached = (0..rng.random_range(0..40))
                 .map(|index| match stack.get(index) {
-                    Some(&word) if rng.below(16) != 0 => (word, index),
+                    Some(&word) if rng.random_range(0..16) != 0 => (word, index),
                     _ => (sparse(&mut rng), index),
                 })
                 .collect::<Vec<_>>();
@@ -1304,27 +1312,8 @@ mod tests {
         assert_eq!(inspector.tail.len, 0);
     }
 
-    /// A deterministic source of the random stacks of the tests, `splitmix64`.
-    struct Rng(u64);
-
-    impl Rng {
-        const fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        }
-
-        const fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
-
-        /// Returns a word with a random number of significant bits, so that every hex length
-        /// occurs.
-        fn word(&mut self) -> U256 {
-            let word = U256::from_limbs([self.next(), self.next(), self.next(), self.next()]);
-            word >> self.below(257)
-        }
+    /// Returns a word with a random number of significant bits, so that every hex length occurs.
+    fn random_word(rng: &mut StdRng) -> U256 {
+        U256::from_limbs(rng.random()) >> rng.random_range(0..257)
     }
 }

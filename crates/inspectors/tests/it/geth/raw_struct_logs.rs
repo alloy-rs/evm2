@@ -9,6 +9,7 @@ use evm2::{
     precompiles::{Precompile, PrecompileId},
 };
 use evm2_inspectors::tracing::{DebugInspectorError, DebugTrace, RawDefaultFrame, StructLogMode};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const CALLER: Address = address!("1000000000000000000000000000000000000001");
 const CONTRACT: Address = address!("1000000000000000000000000000000000000002");
@@ -987,7 +988,7 @@ fn default_frame_failed_follows_the_transaction_above_depth_zero() {
 
 #[test]
 fn raw_stacks_match_typed_stacks_of_random_programs() {
-    let mut rng = Rng(7);
+    let mut rng = StdRng::seed_from_u64(7);
     let tx = call_contract();
     for max_depth in [4, 17, 40, 300] {
         // Each contract calls the next from the middle of its code, so that consecutive steps
@@ -1008,7 +1009,7 @@ fn raw_stacks_match_typed_stacks_of_random_programs() {
         assert!(deepest.is_some_and(|deepest| deepest >= max_depth), "{max_depth}");
 
         // The byte budget charges the stack the bytes it writes.
-        let full = raw_logs_within(&db, &tx, 1 << 40);
+        let full = raw_logs_within(&db, &tx, 1 << 30);
         let unlimited = trace(&db, SpecId::OSAKA, &tx, Default::default(), StructLogMode::Raw);
         let unlimited =
             serde_json::from_str::<BTreeMap<String, Box<serde_json::value::RawValue>>>(&unlimited);
@@ -1027,7 +1028,7 @@ fn raw_stacks_match_typed_stacks_of_random_programs() {
 
 /// Returns code that runs random stack operations on up to `max_depth` words, calls `child` in
 /// between if given, and stops.
-fn random_stack_code(rng: &mut Rng, max_depth: usize, child: Option<u8>) -> Vec<u8> {
+fn random_stack_code(rng: &mut StdRng, max_depth: usize, child: Option<u8>) -> Vec<u8> {
     let mut code = Vec::new();
     let mut depth = 0;
     for step in 0..400 {
@@ -1037,12 +1038,12 @@ fn random_stack_code(rng: &mut Rng, max_depth: usize, child: Option<u8>) -> Vec<
             // The call pushes seven words and pops the one it leaves.
             code.extend(call(op::CALL, child, ALL_GAS));
         }
-        match rng.below(8) {
+        match rng.random_range(0..8) {
             0 | 1 if depth < max_depth => {
                 // `PUSH0` to `PUSH32`, so that every hex length occurs.
-                let len = rng.below(33);
+                let len = rng.random_range(0..33);
                 code.push(op::PUSH0 + len as u8);
-                code.extend((0..len).map(|_| rng.next() as u8));
+                code.extend((0..len).map(|_| rng.random::<u8>()));
                 depth += 1;
             }
             2 if depth > 0 => {
@@ -1050,15 +1051,17 @@ fn random_stack_code(rng: &mut Rng, max_depth: usize, child: Option<u8>) -> Vec<
                 depth -= 1;
             }
             3 if depth >= 2 => {
-                code.push([op::ADD, op::MUL, op::SUB, op::XOR, op::LT][rng.below(5)]);
+                code.push([op::ADD, op::MUL, op::SUB, op::XOR, op::LT][rng.random_range(0..5)]);
                 depth -= 1;
             }
             4 if depth > 0 && depth < max_depth => {
-                code.push(op::DUP1 + rng.below(depth.min(16)) as u8);
+                code.push(op::DUP1 + rng.random_range(0..depth.min(16)) as u8);
                 depth += 1;
             }
-            5 if depth >= 2 => code.push(op::SWAP1 + rng.below((depth - 1).min(16)) as u8),
-            6 if depth > 0 => code.push([op::NOT, op::ISZERO][rng.below(2)]),
+            5 if depth >= 2 => {
+                code.push(op::SWAP1 + rng.random_range(0..(depth - 1).min(16)) as u8)
+            }
+            6 if depth > 0 => code.push([op::NOT, op::ISZERO][rng.random_range(0..2)]),
             _ => code.push(op::JUMPDEST),
         }
     }
@@ -1090,21 +1093,4 @@ fn raw_logs_within(db: &InMemoryDB, tx: &TxEnv, bytes: usize) -> Vec<String> {
     let logs =
         serde_json::from_str::<Vec<&serde_json::value::RawValue>>(frame.struct_logs.get()).unwrap();
     logs.iter().map(|log| log.get().to_owned()).collect()
-}
-
-/// A deterministic source of random programs, `splitmix64`.
-struct Rng(u64);
-
-impl Rng {
-    const fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    const fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
 }
