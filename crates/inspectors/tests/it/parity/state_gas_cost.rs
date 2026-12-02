@@ -185,7 +185,7 @@ fn opcode_gas_of_a_call_leaves_out_its_child_state_gas_spill() {
     // spills past the reservoir or not, and the child's SSTORE costs its 12,100.
     let code = hex!("5f5f5f5f5f60435af100");
     for child in [hex!("602a5f5500").as_slice(), &hex!("602a5f555f5ffd"), &hex!("602a5f55fe")] {
-        for gas_limit in [1_000_000, FULL_RESERVOIR_GAS_LIMIT] {
+        for gas_limit in [1_000_000, HALF_SLOT_RESERVOIR_GAS_LIMIT, FULL_RESERVOIR_GAS_LIMIT] {
             let mut counter = OpcodeGasInspector::default();
             drop(run_funded_code(&code, child, SpecId::AMSTERDAM, &mut counter, 0, gas_limit));
             let opcode_gas = counter.opcode_gas();
