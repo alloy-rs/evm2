@@ -436,25 +436,30 @@ fn test_named_log_without_params_shows_raw_data() {
         .unwrap();
     assert!(result.is_success(), "call reverted: {result:#?}");
 
-    let raw = write_traces(evm.inspector());
-    assert!(raw.contains("emit topic 0: 0xaaaa"), "{raw}");
+    let log_lines = |trace: &str, first: &str, len: usize| {
+        let lines = trace.lines().map(str::trim_end).map(str::to_string).collect::<Vec<_>>();
+        let start = lines.iter().position(|line| line.contains(first)).expect(trace);
+        lines[start..start + len].join("\n")
+    };
+    let topic = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let raw = log_lines(&write_traces(evm.inspector()), "emit topic 0: 0xaaaa", 2);
+    assert_data_eq!(
+        raw,
+        format!("    ├─  emit topic 0: {topic}\n    │           data: 0xdeadbeef")
+    );
 
     for node in evm.inspector().traces_mut().nodes_mut() {
         for log in &mut node.logs {
             log.decoded().name = Some("Exchange".to_string());
         }
     }
-    let named = write_traces(evm.inspector());
-    let lines = named.lines().map(str::trim_end).collect::<Vec<_>>();
-    let start = lines.iter().position(|line| line.ends_with("emit Exchange")).expect(&named);
-    assert_eq!(
-        lines[start..start + 3],
-        [
-            "    ├─ emit Exchange",
-            "    │        topic 0: 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "    │           data: 0xdeadbeef",
-        ],
-        "{named}"
+    let named = log_lines(&write_traces(evm.inspector()), "emit Exchange", 3);
+    assert_data_eq!(
+        named,
+        format!(
+            "    ├─ emit Exchange\n    │        topic 0: {topic}\n    │           data: 0xdeadbeef"
+        )
     );
 
     // An event without parameters decodes to an empty list and keeps its short form.
@@ -463,7 +468,6 @@ fn test_named_log_without_params_shows_raw_data() {
             log.decoded().params = Some(vec![]);
         }
     }
-    let decoded = write_traces(evm.inspector());
-    assert!(decoded.contains("emit Exchange()"), "{decoded}");
-    assert!(!decoded.contains("data: 0xdeadbeef"), "{decoded}");
+    let decoded = log_lines(&write_traces(evm.inspector()), "emit Exchange()", 2);
+    assert_data_eq!(decoded, "    ├─ emit Exchange()\n    └─ ← [Stop]");
 }
