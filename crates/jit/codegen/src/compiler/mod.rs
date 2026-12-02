@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
 mod translate;
 pub use translate::HostLayout;
 use translate::{FcxConfig, FunctionCx};
@@ -609,14 +612,19 @@ impl<B: Backend> EvmCompiler<B> {
     /// (AOT) Writes the compiled object to the given file.
     ///
     /// The object is written to a new temporary file in the same directory, which is then renamed
-    /// to `path`. An existing entry at `path` is replaced, not written through.
+    /// to `path`. An existing entry at `path` is replaced, not written through, and readers of the
+    /// old file keep seeing its old contents.
     pub fn write_object_to_file(&mut self, path: &Path) -> Result<()> {
+        let mut object = Vec::new();
+        self.write_object(&mut object)?;
+
         let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        let mut writer = io::BufWriter::new(file.as_file_mut());
-        self.write_object(&mut writer)?;
-        writer.flush()?;
-        drop(writer);
+        let mut builder = tempfile::Builder::new();
+        // The temporary file defaults to 0600; use the mode `File::create` would, subject to umask.
+        #[cfg(unix)]
+        builder.permissions(Permissions::from_mode(0o666));
+        let mut file = builder.tempfile_in(dir)?;
+        file.write_all(&object)?;
         file.persist(path).map_err(|err| err.error)?;
         Ok(())
     }
@@ -1176,5 +1184,28 @@ mod tests {
         let meta = fs::symlink_metadata(&obj).unwrap();
         assert!(meta.file_type().is_file());
         assert!(meta.len() > 0);
+    }
+
+    #[test]
+    fn write_object_to_file_replaces_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let obj = tmp.path().join("a.o");
+        fs::write(&obj, b"original").unwrap();
+        let old = fs::File::open(&obj).unwrap();
+        let reference = tmp.path().join("reference");
+        fs::File::create(&reference).unwrap();
+
+        let mut compiler = EvmCompiler::new_llvm(true).unwrap();
+        compiler.translate("write_object_replace", &[][..], SpecId::CANCUN).unwrap();
+        compiler.write_object_to_file(&obj).unwrap();
+
+        // Readers that already opened the old file keep its contents.
+        assert_eq!(io::read_to_string(&old).unwrap(), "original");
+        assert!(fs::read(&obj).unwrap().len() > 8);
+        // The mode follows `File::create` (0666 minus umask), not the temporary file's 0600.
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&obj), mode(&reference));
+        // No temporary file is left behind.
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 }
