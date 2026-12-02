@@ -70,26 +70,30 @@ pub(crate) fn json_stringify(val: JsValue, ctx: &mut Context) -> JsResult<JsStri
 /// Replaces the global `JSON.stringify` with one whose nesting is bounded to
 /// [`MAX_RESULT_DEPTH`], since Boa's serializer recurses natively.
 ///
-/// The original `JSON.stringify` and `JSON.isRawJSON` are captured before tracer code runs, so
-/// the tracer cannot bypass the bound by replacing them.
+/// The original `JSON.stringify`, `JSON.isRawJSON` and `Array.isArray` are captured before tracer
+/// code runs, so the tracer cannot bypass the bound by replacing them.
 fn install_bounded_stringify(ctx: &mut Context) -> JsResult<()> {
-    let json = ctx.global_object().get(js_string!("JSON"), ctx)?;
-    let json = json.as_object().ok_or_else(|| {
-        JsError::from_native(JsNativeError::typ().with_message("JSON is not an object"))
-    })?;
-    let native = |name, ctx: &mut Context| -> JsResult<JsObject> {
-        json.get(name, ctx)?.as_callable().ok_or_else(|| {
-            JsError::from_native(JsNativeError::typ().with_message("JSON builtin is not callable"))
+    let global_object = |name, ctx: &mut Context| -> JsResult<JsObject> {
+        ctx.global_object().get(name, ctx)?.as_object().ok_or_else(|| {
+            JsError::from_native(JsNativeError::typ().with_message("builtin is not an object"))
         })
     };
-    let stringify = native(js_string!("stringify"), ctx)?;
-    let is_raw_json = native(js_string!("isRawJSON"), ctx)?;
+    let native = |holder: &JsObject, name, ctx: &mut Context| -> JsResult<JsObject> {
+        holder.get(name, ctx)?.as_callable().ok_or_else(|| {
+            JsError::from_native(JsNativeError::typ().with_message("builtin is not callable"))
+        })
+    };
+    let json = global_object(js_string!("JSON"), ctx)?;
+    let stringify = native(&json, js_string!("stringify"), ctx)?;
+    let is_raw_json = native(&json, js_string!("isRawJSON"), ctx)?;
+    let array = global_object(js_string!("Array"), ctx)?;
+    let is_array = native(&array, js_string!("isArray"), ctx)?;
     // The current path of holders, shared by nested calls (e.g. from `toJSON`) so they share one
     // depth budget. Serialization is depth-first.
     let path = Gc::new(GcRefCell::new(Vec::<JsObject>::new()));
     let bounded = NativeFunction::from_copy_closure_with_captures(
         bounded_stringify,
-        (stringify, is_raw_json, path),
+        (stringify, is_raw_json, is_array, path),
     );
     let bounded = FunctionObjectBuilder::new(ctx.realm(), bounded)
         .name(js_string!("stringify"))
@@ -103,7 +107,12 @@ fn install_bounded_stringify(ctx: &mut Context) -> JsResult<()> {
 fn bounded_stringify(
     this: &JsValue,
     args: &[JsValue],
-    (stringify, is_raw_json, path): &(JsObject, JsObject, Gc<GcRefCell<Vec<JsObject>>>),
+    (stringify, is_raw_json, is_array, path): &(
+        JsObject,
+        JsObject,
+        JsObject,
+        Gc<GcRefCell<Vec<JsObject>>>,
+    ),
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let user = args.get_or_undefined(1);
@@ -112,7 +121,7 @@ fn bounded_stringify(
     if user.is_callable() {
         replacer = user.clone();
     } else if let Some(list) = user.as_object()
-        && list.is_array()
+        && test(is_array, user, ctx)?
     {
         // An array replacer is a property list; the depth-checking replacer applies it.
         let len = list.get(js_string!("length"), ctx)?.to_length(ctx)?;
@@ -135,7 +144,7 @@ fn bounded_stringify(
     let base = path.borrow_mut().len();
     let depth_replacer = NativeFunction::from_copy_closure_with_captures(
         depth_replacer,
-        (path.clone(), is_raw_json.clone(), replacer, keys, base),
+        (path.clone(), is_raw_json.clone(), is_array.clone(), replacer, keys, base),
     )
     .to_js_function(ctx.realm());
     let res = stringify.call(
@@ -156,8 +165,9 @@ fn bounded_stringify(
 fn depth_replacer(
     this: &JsValue,
     args: &[JsValue],
-    (path, is_raw_json, replacer, keys, base): &(
+    (path, is_raw_json, is_array, replacer, keys, base): &(
         Gc<GcRefCell<Vec<JsObject>>>,
+        JsObject,
         JsObject,
         JsValue,
         Option<Vec<JsString>>,
@@ -188,11 +198,7 @@ fn depth_replacer(
         let at_limit = path.borrow_mut().len() >= MAX_RESULT_DEPTH;
         // `JSON.rawJSON` values are leaves too; its marker slot is private to Boa, so only ask
         // `JSON.isRawJSON` when it matters.
-        if (at_limit || keys.is_some())
-            && is_raw_json
-                .call(&JsValue::undefined(), core::slice::from_ref(&value), ctx)?
-                .to_boolean()
-        {
+        if (at_limit || keys.is_some()) && test(is_raw_json, &value, ctx)? {
             return Ok(value);
         }
         if at_limit {
@@ -203,7 +209,7 @@ fn depth_replacer(
         // A property list picks, and orders, the keys of every non-array object, so serialize a
         // copy holding just those keys.
         if let Some(keys) = keys
-            && !obj.is_array()
+            && !test(is_array, &value, ctx)?
         {
             let picked = JsObject::with_object_proto(ctx.intrinsics());
             for key in keys {
@@ -216,6 +222,11 @@ fn depth_replacer(
         path.borrow_mut().push(obj);
     }
     Ok(value)
+}
+
+/// Calls a captured predicate such as `Array.isArray` on the value.
+fn test(predicate: &JsObject, val: &JsValue, ctx: &mut Context) -> JsResult<bool> {
+    Ok(predicate.call(&JsValue::undefined(), core::slice::from_ref(val), ctx)?.to_boolean())
 }
 
 /// Registers all the builtin functions.
@@ -1080,12 +1091,14 @@ mod tests {
                     .eval(Source::from_bytes(
                         b"[JSON.stringify({a: 1, b: 2, c: 3}, ['c', 'a', 'c']), \
                            JSON.stringify({a: {a: 1, b: 2}}, ['b', 'a']), \
-                           JSON.stringify(Object.create({x: 1}), ['x'])].join('|')",
+                           JSON.stringify(Object.create({x: 1}), ['x']), \
+                           JSON.stringify(new Proxy([1, {a: 1, b: 2}], {}), ['a']), \
+                           JSON.stringify({a: 1, b: 2}, new Proxy(['a'], {}))].join('|')",
                     ))
                     .unwrap();
                 assert_eq!(
                     res.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
-                    "{\"c\":3,\"a\":1}|{\"a\":{\"b\":2,\"a\":1}}|{\"x\":1}"
+                    "{\"c\":3,\"a\":1}|{\"a\":{\"b\":2,\"a\":1}}|{\"x\":1}|[1,{\"a\":1}]|{\"a\":1}"
                 );
             })
             .unwrap()

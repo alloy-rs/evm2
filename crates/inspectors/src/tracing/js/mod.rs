@@ -2166,6 +2166,7 @@ mod tests {
         let code = "{ fault: function() {}, result: function() { var a = []; \
                     for (var i = 0; i < 100000; i++) { a = [a]; } \
                     JSON.stringify = function() { return a; }; return 1; } }";
-        assert!(try_run_trace(code, None, true).is_err());
+        let err = try_run_trace(code, None, true).unwrap_err().to_string();
+        assert!(err.starts_with("Error: failed to parse JSON"), "{err}");
     }
 }
