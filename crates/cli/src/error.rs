@@ -36,7 +36,7 @@ pub(crate) enum Error {
         source: crate::capture::CaptureError,
     },
     #[error("t8n failed")]
-    T8n(#[source] evm2_cli::t8n::Error),
+    T8n(#[source] crate::t8n::Error),
     #[error("fuzzer failed: {0}")]
     Fuzzer(String),
     #[cfg(feature = "jit")]

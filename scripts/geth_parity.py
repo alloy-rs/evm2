@@ -688,8 +688,8 @@ def load_known(path):
         missing = [key for key in KNOWN_KEYS[:4] if key not in entry]
         if missing:
             sys.exit(f"known difference without {', '.join(missing)} (use \"*\" to match all): {json.dumps(entry)[:200]}")
-        if all(entry[key] == "*" for key in ("case", "tracer", "path")):
-            sys.exit(f"known difference that matches every case, tracer and path: {json.dumps(entry)[:200]}")
+        if all(as_list(entry[key]) == ["*"] for key in ("tracer", "path")):
+            sys.exit(f"known difference that matches every tracer and path: {json.dumps(entry)[:200]}")
     return [
         dict(zip(KNOWN_KEYS, combination), reason=entry.get("reason", ""), kind=entry.get("kind", ""))
         for entry in entries
@@ -722,6 +722,9 @@ def atom_selected(atom, ran):
 # --- EEST state tests
 
 
+EEST_DROPPED = {"unreadable fixtures": 0, "cases without a secretKey or on another chain": 0}
+
+
 def eest_cases(path, patterns, forks):
     path = Path(path)
     files = [path] if path.is_file() else sorted(path.rglob("*.json"))
@@ -729,7 +732,8 @@ def eest_cases(path, patterns, forks):
     for file in files:
         try:
             suite = json.loads(file.read_text())
-        except Exception:
+        except (OSError, ValueError):
+            EEST_DROPPED["unreadable fixtures"] += 1
             continue
         for test, unit in suite.items():
             if not isinstance(unit, dict) or "post" not in unit or "transaction" not in unit:
@@ -739,8 +743,12 @@ def eest_cases(path, patterns, forks):
                     continue
                 for post in posts:
                     name = f"{file.relative_to(root)}::{test}::{fork}::{post['indexes']['data']}-{post['indexes']['gas']}-{post['indexes']['value']}"
-                    if matches(name, patterns) and (case := eest_case(name, unit, fork, post["indexes"])):
+                    if not matches(name, patterns):
+                        continue
+                    if case := eest_case(name, unit, fork, post["indexes"]):
                         yield case
+                    else:
+                        EEST_DROPPED["cases without a secretKey or on another chain"] += 1
 
 
 def quantity(value):
@@ -833,6 +841,9 @@ def job_list(cases, args):
                 wanted = args.tracer or case.tracers is None or tracer in case.tracers or tracer == "result"
                 if wanted and (tracer in T8N_TRACERS or node_ok):
                     jobs.append((case, fork, tracer))
+    dropped = set(args.tracer or []) - {tracer for _, _, tracer in jobs}
+    if dropped:
+        log(f"warning: no run for tracer(s) {', '.join(sorted(dropped))}: not available in this mode")
     return jobs
 
 
@@ -841,20 +852,25 @@ def expected_path(case, fork):
 
 
 def stored_outputs(case, fork, tracer):
+    """Returns the blessed geth output of a tracer, or None and the reason there is none."""
     path = expected_path(case, fork)
     if not path.exists():
-        return None
+        return None, "no stored geth output; run with --bless"
     bundle = load_json(path)
+    if bundle.get("geth") != GETH_VERSION:
+        return None, f"stored geth output is from {bundle.get('geth')}, the pin is {GETH_VERSION}; run with --bless"
     if tracer == "result":
-        return {"result": bundle["result"], "alloc": bundle["alloc"]}
+        return {"result": bundle["result"], "alloc": bundle["alloc"]}, None
     if tracer not in bundle["traces"]:
-        return None
-    return {"traces": bundle["traces"][tracer], "files": bundle.get("files") if tracer == "jsonl" else None}
+        return None, "no stored geth output; run with --bless"
+    return {"traces": bundle["traces"][tracer], "files": bundle.get("files") if tracer == "jsonl" else None}, None
 
 
 def write_bundle(case, fork, geth_runs):
     path = expected_path(case, fork)
     bundle = load_json(path) if path.exists() else {"traces": {}}
+    if bundle.get("geth", GETH_VERSION) != GETH_VERSION:
+        bundle = {"traces": {}}
     if "result" not in bundle and "result" not in geth_runs:
         log(f"not blessed: {case.name} {fork}: a new bundle needs the result tracer")
         return
@@ -891,9 +907,9 @@ def process(args, tools, case, fork, jobs, workdir):
         evm2_out, evm2_err = run_tool(tools["evm2"], fork, inputs, workdir, tracer)
         geth_err = None
         if args.offline:
-            geth_out = stored_outputs(case, fork, tracer)
-            if geth_out is None:
-                errors.append((case.name, fork, tracer, "no stored geth output; run with --bless"))
+            geth_out, problem = stored_outputs(case, fork, tracer)
+            if problem:
+                errors.append((case.name, fork, tracer, problem))
                 continue
         elif tracer == "result" and geth_result:
             geth_out = geth_result
@@ -943,6 +959,8 @@ def main():
     for t in args.tracer or []:
         if t not in TRACER_SPECS:
             sys.exit(f"unknown tracer {t}; known: {', '.join(TRACER_SPECS)}")
+    if args.bless and args.geth_dir:
+        sys.exit("--bless records the pinned go-ethereum; it does not apply to --geth-dir binaries")
     if args.eest:
         if args.bless:
             sys.exit("--bless stores outputs next to committed cases; it does not apply to --eest")
@@ -1059,6 +1077,8 @@ def report(args, differences, errors, known, ran, pairs):
         f"({total - len(unknown) - sum(kinds.values())} known, {kinds[GETH_GAP]} geth gaps, {kinds[EXTENSION]} extensions, {len(unknown)} new), {len(errors)} errors, {len(stale)} stale known entries, "
         f"{len(rejected)} skipped because both tools reject the input"
     )
+    if any(EEST_DROPPED.values()):
+        print("not run: " + ", ".join(f"{count} {what}" for what, count in EEST_DROPPED.items() if count))
     if unknown:
         by_path = {}
         for d in unknown:

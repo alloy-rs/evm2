@@ -8,19 +8,19 @@ mod input;
 mod output;
 mod trace;
 
-pub use input::{Alloc, AllocAccount, Env, Inputs, TxJson, parse_fork};
-use output::ReceiptContext;
-pub use output::{Output, TxTrace};
-pub use trace::{TraceKind, Tracing};
+use input::{Env, Inputs};
+use output::{Output, ReceiptContext};
+use trace::Tracing;
 
 use alloy_consensus::{
     Eip658Value, Receipt, ReceiptEnvelope, Transaction, TxType, Typed2718,
     proofs::{calculate_receipt_root, calculate_transaction_root, calculate_withdrawals_root},
 };
-use alloy_eips::eip7685::Requests;
-use alloy_primitives::{Address, B256, Bloom, Bytes, Log, U256, address, b256, keccak256};
+use alloy_eips::{eip7685::Requests, eip7825::MAX_TX_GAS_LIMIT_OSAKA};
+use alloy_primitives::{Address, B256, Bytes, Log, U256, address, b256, keccak256, logs_bloom};
 use evm2::{
     BaseEvmTypes, Evm, Precompiles, SpecId, TxResultWithState,
+    bytecode::Bytecode,
     env::{BlockEnv, BlockEnvExt},
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
     evm::{
@@ -31,14 +31,11 @@ use evm2::{
     registry::HandlerError,
 };
 use evm2_eest::{
-    insert_account_with_storage, mainnet_blob_params, parse_bytecode, state_root_from_database,
+    insert_account_with_storage, mainnet_blob_params, state_root_from_database,
     system_contract_has_code,
 };
 use evm2_inspectors::tracing::DebugInspector;
 use std::path::PathBuf;
-
-/// Transaction gas limit cap of EIP-7825, the cap of the execution dimension per transaction.
-const MAX_TX_GAS: u64 = 1 << 24;
 
 /// The deposit contract and the topic of its `DepositEvent`.
 const DEPOSIT_CONTRACT: Address = address!("00000000219ab540356cBB839Cbe05303d7705Fa");
@@ -55,7 +52,7 @@ const BLOCK_HASH: B256 = B256::new({
 
 /// Failure while running `evm2 t8n`.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub(crate) enum Error {
     /// An input or output file could not be read.
     #[error("failed to read {path}")]
     Read {
@@ -99,64 +96,64 @@ pub enum Error {
 
 /// Command-line arguments, named like those of `evm t8n`.
 #[derive(Debug, clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     /// File with the pre-state alloc.
     #[arg(long = "input.alloc", default_value = "alloc.json", value_name = "FILE")]
-    pub input_alloc: PathBuf,
+    pub(crate) input_alloc: PathBuf,
     /// File with the block environment.
     #[arg(long = "input.env", default_value = "env.json", value_name = "FILE")]
-    pub input_env: PathBuf,
+    pub(crate) input_env: PathBuf,
     /// File with the unsigned transactions; each carries a `secretKey`.
     #[arg(long = "input.txs", default_value = "txs.json", value_name = "FILE")]
-    pub input_txs: PathBuf,
+    pub(crate) input_txs: PathBuf,
     /// Hardfork to execute under, by go-ethereum's name (for example `Cancun`).
     #[arg(long = "state.fork", default_value = "GrayGlacier", value_name = "NAME")]
-    pub fork: String,
+    pub(crate) fork: String,
     /// Block reward in wei for the coinbase, or -1 to leave it alone. A reward of 0 still creates
     /// the coinbase account before Spurious Dragon and deletes it when empty after.
     #[arg(long = "state.reward", default_value_t = 0, allow_hyphen_values = true)]
-    pub reward: i64,
+    pub(crate) reward: i64,
     /// Directory the output files go to.
     #[arg(long = "output.basedir", default_value = ".", value_name = "DIR")]
-    pub output_basedir: PathBuf,
+    pub(crate) output_basedir: PathBuf,
     /// Where the result goes: a file name, `stdout` or `stderr`.
     #[arg(long = "output.result", default_value = "result.json", value_name = "FILE")]
-    pub output_result: String,
+    pub(crate) output_result: String,
     /// Where the post-state alloc goes: a file name, `stdout` or `stderr`.
     #[arg(long = "output.alloc", default_value = "alloc.json", value_name = "FILE")]
-    pub output_alloc: String,
+    pub(crate) output_alloc: String,
     /// File for the RLP of the executed transactions.
     #[arg(long = "output.body", value_name = "FILE")]
-    pub output_body: Option<String>,
+    pub(crate) output_body: Option<String>,
     /// Write an EIP-3155 JSON trace per transaction to `trace-<index>-<hash>.jsonl`.
     #[arg(long, conflicts_with_all = ["tracer", "structlog"])]
-    pub trace: bool,
+    pub(crate) trace: bool,
     /// Write the result of a geth tracer per transaction to `trace-<index>-<hash>.json`.
     ///
     /// A tracer name (`callTracer`, `prestateTracer`, `4byteTracer`, `flatCallTracer`,
     /// `muxTracer`, `noopTracer`, `erc7562Tracer`) or JavaScript tracer source.
     #[arg(long = "trace.tracer", value_name = "NAME_OR_SOURCE", conflicts_with = "structlog")]
-    pub tracer: Option<String>,
+    pub(crate) tracer: Option<String>,
     /// JSON configuration of the tracer.
     #[arg(long = "trace.jsonconfig", value_name = "JSON", requires = "tracer")]
-    pub jsonconfig: Option<String>,
+    pub(crate) jsonconfig: Option<String>,
     /// Write the default struct logger frame, as `debug_traceTransaction` returns it, per
     /// transaction to `trace-<index>-<hash>.json`. Specific to evm2.
     #[arg(long = "trace.structlog")]
-    pub structlog: bool,
+    pub(crate) structlog: bool,
     /// Include the memory in `--trace` and `--trace.structlog` output.
     #[arg(long = "trace.memory")]
-    pub memory: bool,
+    pub(crate) memory: bool,
     /// Leave the stack out of `--trace` and `--trace.structlog` output.
     #[arg(long = "trace.nostack")]
-    pub nostack: bool,
+    pub(crate) nostack: bool,
     /// Include the return data in `--trace` and `--trace.structlog` output.
     #[arg(long = "trace.returndata")]
-    pub returndata: bool,
+    pub(crate) returndata: bool,
 }
 
 /// Runs the command: reads the inputs, executes and writes the output files.
-pub fn run(args: &Args) -> Result<(), Error> {
+pub(crate) fn run(args: &Args) -> Result<(), Error> {
     let inputs =
         Inputs::read(&args.input_alloc, &args.input_env, &args.input_txs, &args.fork, args.reward)?;
     let tracing = Tracing::from_args(args)?;
@@ -165,15 +162,15 @@ pub fn run(args: &Args) -> Result<(), Error> {
 }
 
 /// Applies the transactions to the pre-state and collects the result, post-state and traces.
-pub fn execute(inputs: &Inputs, tracing: &Tracing) -> Result<Output, Error> {
+pub(crate) fn execute(inputs: &Inputs, tracing: &Tracing) -> Result<Output, Error> {
     let Inputs { alloc, env, txs, spec, reward } = inputs;
     let spec = *spec;
     let mut inspector = tracing.inspector()?;
 
     let mut post = InMemoryDB::default();
     for (address, account) in alloc {
-        let mut info =
-            evm2::evm::AccountInfo::default().with_code(parse_bytecode(account.code.clone()));
+        let mut info = evm2::evm::AccountInfo::default()
+            .with_code(Bytecode::from_stored(account.code.clone()));
         info.nonce = u64::try_from(account.nonce)
             .map_err(|_| Error::Execution(format!("nonce of {address} overflows u64")))?;
         info.balance = account.balance;
@@ -189,6 +186,9 @@ pub fn execute(inputs: &Inputs, tracing: &Tracing) -> Result<Output, Error> {
         post.insert_block_hash(&U256::from(*number), hash);
     }
     check_env(env, spec)?;
+    if !env.ommers.is_empty() {
+        return Err(Error::Unsupported("`ommers` are not supported".into()));
+    }
     if env.current_base_fee.is_none() && env.parent_base_fee.is_some() {
         return Err(Error::Unsupported(
             "set `currentBaseFee`: deriving it from the parent is not supported".into(),
@@ -279,7 +279,7 @@ pub fn execute(inputs: &Inputs, tracing: &Tracing) -> Result<Output, Error> {
         let gas_limit = signed.recovered.inner().gas_limit();
         let fits = if spec.enables(SpecId::AMSTERDAM) {
             // EIP-8037: the block has an execution and a state dimension, each of the block limit.
-            gas_limit.min(MAX_TX_GAS) <= block_gas_limit - execution_used
+            gas_limit.min(MAX_TX_GAS_LIMIT_OSAKA) <= block_gas_limit - execution_used
                 && gas_limit <= block_gas_limit - state_used
         } else {
             gas_limit <= block_gas_limit - gas_used
@@ -425,13 +425,7 @@ pub fn execute(inputs: &Inputs, tracing: &Tracing) -> Result<Output, Error> {
         if spec.enables(SpecId::AMSTERDAM) { execution_used.max(state_used) } else { gas_used },
         calculate_transaction_root(&included),
         calculate_receipt_root(&receipts),
-        receipts.iter().map(|receipt| receipt.logs_bloom()).fold(
-            Bloom::ZERO,
-            |mut bloom, other| {
-                bloom |= *other;
-                bloom
-            },
-        ),
+        logs_bloom(&all_logs),
         keccak256(alloy_rlp::encode(&all_logs)),
         env.withdrawals.as_deref().map(calculate_withdrawals_root),
         requests,

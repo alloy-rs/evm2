@@ -1,7 +1,9 @@
 //! Result, post-state and trace output in the format of `evm t8n`.
 
 use super::{Args, BLOCK_HASH, Error, Inputs};
-use alloy_consensus::{ReceiptEnvelope, Transaction, TxEnvelope, TxReceipt, Typed2718};
+use alloy_consensus::{
+    Eip658Value, ReceiptEnvelope, Transaction, TxEnvelope, TxReceipt, Typed2718,
+};
 use alloy_eips::eip7685::Requests;
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use evm2::evm::InMemoryDB;
@@ -10,20 +12,20 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 /// The trace of one executed transaction.
 #[derive(Clone, Debug)]
-pub struct TxTrace {
+pub(crate) struct TxTrace {
     /// Index among the transactions that reached the state transition, rejected ones included.
-    pub index: usize,
+    pub(crate) index: usize,
     /// Transaction hash.
-    pub hash: B256,
+    pub(crate) hash: B256,
     /// File extension: `jsonl` for EIP-3155 lines, `json` for a tracer result.
-    pub extension: &'static str,
+    pub(crate) extension: &'static str,
     /// File contents.
-    pub content: String,
+    pub(crate) content: String,
 }
 
 impl TxTrace {
     /// Returns the file name `evm t8n` gives the trace.
-    pub fn file_name(&self) -> String {
+    pub(crate) fn file_name(&self) -> String {
         format!("trace-{}-{}.{}", self.index, self.hash, self.extension)
     }
 }
@@ -44,15 +46,15 @@ pub(super) struct ReceiptContext {
 
 /// What `evm2 t8n` produces.
 #[derive(Debug, Default)]
-pub struct Output {
+pub(crate) struct Output {
     /// Contents of `result.json`.
-    pub result: Value,
+    pub(crate) result: Value,
     /// Contents of the post-state `alloc.json`.
-    pub alloc: Value,
+    pub(crate) alloc: Value,
     /// RLP list of the executed transactions, as `--output.body` writes it.
-    pub body: Bytes,
+    pub(crate) body: Bytes,
     /// One trace per executed transaction, when tracing is enabled.
-    pub traces: Vec<TxTrace>,
+    pub(crate) traces: Vec<TxTrace>,
     rejected: Vec<Value>,
     receipts: Vec<Value>,
 }
@@ -100,8 +102,8 @@ impl Output {
             .collect::<Vec<_>>();
         // Before Byzantium a receipt carries the post-state root and still reports the status.
         let root = match receipt.status_or_post_state() {
-            alloy_consensus::Eip658Value::Eip658(_) => json!("0x"),
-            alloy_consensus::Eip658Value::PostState(root) => json!(root),
+            Eip658Value::Eip658(_) => json!("0x"),
+            Eip658Value::PostState(root) => json!(root),
         };
         let status = quantity(success.into());
         let mut value = json!({

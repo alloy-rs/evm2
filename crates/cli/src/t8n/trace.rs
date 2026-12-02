@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 /// How the execution is traced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TraceKind {
+pub(crate) enum TraceKind {
     /// EIP-3155 JSON lines, written to `trace-<index>-<hash>.jsonl`.
     Jsonl,
     /// The default struct logger frame, as `debug_traceTransaction` returns it.
@@ -30,7 +30,7 @@ pub enum TraceKind {
 
 /// The tracing configuration for a run.
 #[derive(Clone, Debug, Default)]
-pub struct Tracing {
+pub(crate) struct Tracing {
     kind: Option<TraceKind>,
     options: GethDebugTracingOptions,
     /// Whether the JSON lines carry the memory; the logger always records it for `memSize`.
@@ -39,12 +39,17 @@ pub struct Tracing {
 
 impl Tracing {
     /// No tracing.
-    pub fn none() -> Self {
+    pub(crate) fn none() -> Self {
         Self::default()
     }
 
     /// EIP-3155 lines, or the default struct logger frame when `structlog` is set.
-    pub fn struct_logger(kind: TraceKind, memory: bool, no_stack: bool, return_data: bool) -> Self {
+    pub(crate) fn struct_logger(
+        kind: TraceKind,
+        memory: bool,
+        no_stack: bool,
+        return_data: bool,
+    ) -> Self {
         let config = GethDefaultTracingOptions {
             enable_memory: Some(memory || kind == TraceKind::Jsonl),
             disable_stack: Some(no_stack),
@@ -57,7 +62,7 @@ impl Tracing {
     }
 
     /// A geth tracer by name or JavaScript source, with its JSON configuration.
-    pub fn tracer(tracer: &str, config: Option<&str>) -> Result<Self, Error> {
+    pub(crate) fn tracer(tracer: &str, config: Option<&str>) -> Result<Self, Error> {
         let mut options = json!({ "tracer": tracer });
         if let Some(config) = config {
             options["tracerConfig"] = serde_json::from_str(config)

@@ -31,9 +31,9 @@ pub use blockchaintest::{
     BlockFailed as BlockchainTestBlockFailed, BlockFinished as BlockchainTestBlockFinished,
     BlockStarted as BlockchainTestBlockStarted, CaseStarted as BlockchainTestCaseStarted,
     ExecuteConfig as BlockchainTestExecuteConfig, ExecuteSummary as BlockchainTestExecuteSummary,
-    ExecutionMode as BlockchainTestExecutionMode, Hook as BlockchainTestHook,
-    NoopHook as BlockchainTestNoopHook, TestError as BlockchainTestError,
-    TransactionFailed as BlockchainTestTransactionFailed,
+    ExecutionMode as BlockchainTestExecutionMode, ForkSpec as BlockchainTestForkSpec,
+    Hook as BlockchainTestHook, NoopHook as BlockchainTestNoopHook,
+    TestError as BlockchainTestError, TransactionFailed as BlockchainTestTransactionFailed,
     TransactionFinished as BlockchainTestTransactionFinished,
     TransactionStarted as BlockchainTestTransactionStarted,
     execute_case_on as execute_blockchain_test_case_on,
@@ -53,9 +53,7 @@ pub use fixture_io::{
 };
 pub use fixture_kind::FixtureKind;
 pub use runner::run as run_statetests;
-pub use state::{
-    insert_account_with_storage, parse_bytecode, storage_for_root, system_contract_has_code,
-};
+pub use state::{insert_account_with_storage, storage_for_root, system_contract_has_code};
 pub use tx::{
     AccessListItem, TestAuthorization, TxBuildError, TxFields, consensus_tx, recover_address,
     recovered_envelope, signed_authorizations,

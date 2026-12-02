@@ -5,7 +5,7 @@ use evm2::{
 };
 
 /// Parses fixture bytecode into evm2 bytecode.
-pub fn parse_bytecode(code: alloy_primitives::Bytes) -> Bytecode {
+pub(crate) fn parse_bytecode(code: alloy_primitives::Bytes) -> Bytecode {
     Bytecode::from_stored(code)
 }
 

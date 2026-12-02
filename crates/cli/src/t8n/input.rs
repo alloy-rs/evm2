@@ -8,8 +8,8 @@ use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
 use alloy_rpc_types_eth::AccessList;
 use evm2::{SpecId, ethereum::RecoveredTxEnvelope};
 use evm2_eest::{
-    TestAuthorization, TxFields, consensus_tx, recover_address, recovered_envelope,
-    signed_authorizations,
+    BlockchainTestForkSpec, TestAuthorization, TxFields, consensus_tx, recover_address,
+    recovered_envelope, signed_authorizations,
 };
 use secp256k1::{Message, SecretKey, ecdsa::RecoverableSignature};
 use serde::Deserialize;
@@ -23,63 +23,66 @@ const CHAIN_ID: u64 = 1;
 
 /// One account of the pre-state.
 #[derive(Debug, Default, Deserialize)]
-pub struct AllocAccount {
+pub(crate) struct AllocAccount {
     /// Balance in wei.
     #[serde(default)]
-    pub balance: U256,
+    pub(crate) balance: U256,
     /// Account code.
     #[serde(default)]
-    pub code: Bytes,
+    pub(crate) code: Bytes,
     /// Account nonce.
     #[serde(default)]
-    pub nonce: U256,
+    pub(crate) nonce: U256,
     /// Account storage.
     #[serde(default)]
-    pub storage: BTreeMap<U256, U256>,
+    pub(crate) storage: BTreeMap<U256, U256>,
 }
 
 /// Pre-state accounts by address.
-pub type Alloc = BTreeMap<Address, AllocAccount>;
+pub(crate) type Alloc = BTreeMap<Address, AllocAccount>;
 
 /// Block environment, in the field names of `evm t8n`'s `env.json`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Env {
+pub(crate) struct Env {
     /// Block beneficiary.
-    pub current_coinbase: Address,
+    pub(crate) current_coinbase: Address,
     /// Pre-merge difficulty.
-    pub current_difficulty: Option<U256>,
+    pub(crate) current_difficulty: Option<U256>,
     /// Post-merge randomness.
-    pub current_random: Option<U256>,
+    pub(crate) current_random: Option<U256>,
     /// Block gas limit.
-    pub current_gas_limit: U256,
+    pub(crate) current_gas_limit: U256,
     /// Block number.
-    pub current_number: U256,
+    pub(crate) current_number: U256,
     /// Block timestamp.
-    pub current_timestamp: U256,
+    pub(crate) current_timestamp: U256,
     /// EIP-1559 base fee.
-    pub current_base_fee: Option<U256>,
+    pub(crate) current_base_fee: Option<U256>,
     /// EIP-4844 excess blob gas.
-    pub current_excess_blob_gas: Option<U256>,
+    pub(crate) current_excess_blob_gas: Option<U256>,
     /// Beacon slot number.
-    pub slot_number: Option<U256>,
+    pub(crate) slot_number: Option<U256>,
     /// Parent base fee; only to detect a missing `currentBaseFee`.
-    pub parent_base_fee: Option<U256>,
+    pub(crate) parent_base_fee: Option<U256>,
     /// Parent excess blob gas; only to detect a missing `currentExcessBlobGas`.
-    pub parent_excess_blob_gas: Option<U256>,
+    pub(crate) parent_excess_blob_gas: Option<U256>,
     /// EIP-4788 parent beacon block root.
-    pub parent_beacon_block_root: Option<B256>,
+    pub(crate) parent_beacon_block_root: Option<B256>,
     /// Block hashes by block number, for `BLOCKHASH` and EIP-2935.
     #[serde(default, deserialize_with = "block_hashes")]
-    pub block_hashes: Option<HashMap<u64, B256>>,
+    pub(crate) block_hashes: Option<HashMap<u64, B256>>,
     /// Withdrawals applied after the transactions.
-    pub withdrawals: Option<Vec<Withdrawal>>,
+    pub(crate) withdrawals: Option<Vec<Withdrawal>>,
+    /// Ommers, which `evm t8n` rewards; they are only detected, not applied.
+    #[serde(default)]
+    pub(crate) ommers: Vec<serde_json::Value>,
 }
 
 /// A transaction in the JSON form that `evm t8n` signs with `secretKey`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TxJson {
+pub(crate) struct TxJson {
     #[serde(rename = "type")]
     tx_type: Option<U256>,
     #[serde(default)]
@@ -140,7 +143,8 @@ impl TxJson {
                     .to_string(),
             );
         }
-        self.chain_id.filter(|id| *id != U256::from(CHAIN_ID)).map(|id| {
+        let legacy = matches!(ty, None | Some(Ok(0)));
+        self.chain_id.filter(|id| !legacy && *id != U256::from(CHAIN_ID)).map(|id| {
             format!("tx {index}: failed to sign tx: invalid chain id for signer: have {id} want {CHAIN_ID}")
         })
     }
@@ -156,10 +160,10 @@ impl TxJson {
             Some(ty) => u8::try_from(ty).map_err(|_| "invalid transaction type")?,
             None => 0,
         };
+        // go-ethereum ignores `chainId` of a legacy transaction: `protected` alone picks the
+        // signer.
         let chain_id = match tx_type {
-            0 => self
-                .chain_id
-                .or_else(|| self.protected.unwrap_or(true).then_some(U256::from(CHAIN_ID))),
+            0 => self.protected.unwrap_or(true).then_some(U256::from(CHAIN_ID)),
             _ => Some(self.chain_id.unwrap_or(U256::from(CHAIN_ID))),
         };
         let nonce = u64::try_from(self.nonce).map_err(|_| "nonce overflows u64")?;
@@ -206,22 +210,22 @@ impl TxJson {
 
 /// Everything `evm2 t8n` reads before executing.
 #[derive(Debug)]
-pub struct Inputs {
+pub(crate) struct Inputs {
     /// Pre-state.
-    pub alloc: Alloc,
+    pub(crate) alloc: Alloc,
     /// Block environment.
-    pub env: Env,
+    pub(crate) env: Env,
     /// Unsigned transactions.
-    pub txs: Vec<TxJson>,
+    pub(crate) txs: Vec<TxJson>,
     /// Hardfork to execute under.
-    pub spec: SpecId,
+    pub(crate) spec: SpecId,
     /// Block reward in wei, or negative to leave the coinbase untouched.
-    pub reward: i64,
+    pub(crate) reward: i64,
 }
 
 impl Inputs {
     /// Reads the three input files and resolves the fork name.
-    pub fn read(
+    pub(crate) fn read(
         alloc: &Path,
         env: &Path,
         txs: &Path,
@@ -267,17 +271,17 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     serde_json::from_slice(&data).map_err(|source| Error::Json { path: path.to_path_buf(), source })
 }
 
-/// Resolves a go-ethereum fork name to the matching evm2 specification: its own names for the forks
-/// evm2 names the same way, and an alias for each other go-ethereum name. An unknown name fails.
-pub fn parse_fork(name: &str) -> Result<SpecId, Error> {
+/// Resolves a go-ethereum fork name to the matching evm2 specification, through the fork names of
+/// the block tests plus go-ethereum's Glacier names. The BPO forks only change the blob
+/// parameters of Osaka, which this tool does not model, so they fail like an unknown name.
+pub(crate) fn parse_fork(name: &str) -> Result<SpecId, Error> {
     let spec = match name {
-        "EIP150" => Some(SpecId::TANGERINE),
-        "EIP158" => Some(SpecId::SPURIOUS_DRAGON),
-        "ConstantinopleFix" => Some(SpecId::PETERSBURG),
         "MuirGlacier" => Some(SpecId::ISTANBUL),
         "ArrowGlacier" | "GrayGlacier" => Some(SpecId::LONDON),
-        "Paris" => Some(SpecId::MERGE),
-        _ => name.parse::<SpecId>().ok(),
+        _ => match serde_json::from_value::<BlockchainTestForkSpec>(name.into()) {
+            Ok(BlockchainTestForkSpec::BPO1 | BlockchainTestForkSpec::BPO2) | Err(_) => None,
+            Ok(fork) => fork.to_spec_id(),
+        },
     };
     spec.ok_or_else(|| Error::UnsupportedFork(name.to_string()))
 }
