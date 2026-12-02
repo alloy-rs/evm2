@@ -722,7 +722,7 @@ fn a_second_root_replaces_the_first_roots_steps_and_storage() {
         drop(evm);
         match tracer {
             DebugInspector::Default(inspector, _) => serde_json::to_value(
-                inspector.geth_builder().geth_traces(0, Bytes::new(), config).struct_logs,
+                inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs,
             )
             .unwrap(),
             DebugInspector::RawDefault(mut inspector) => serde_json::from_str::<Value>(
@@ -932,9 +932,11 @@ fn default_frame_failed_follows_the_transaction_above_depth_zero() {
     // empty root, so whether it failed comes from the transaction's outcome.
     let returns = hex!("602a60005260206000f3");
     let reverts = hex!("602a60005260206000fd");
+    let halts = hex!("fe");
     for depth in [0, 1] {
         for mode in [StructLogMode::Typed, StructLogMode::Raw] {
-            for (code, failed) in [(&returns, false), (&reverts, true)] {
+            for (code, failed) in [(&returns[..], false), (&reverts[..], true), (&halts[..], true)]
+            {
                 let trace = trace_with_hooks(
                     code,
                     depth,

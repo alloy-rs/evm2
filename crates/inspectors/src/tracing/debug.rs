@@ -381,17 +381,21 @@ impl DebugInspector {
                         .collect::<Vec<_>>()
                 });
                 let gas = &res.result;
-                let mut frame = inspector.geth_builder().geth_traces_inner(
-                    gas.tx_gas_used(),
-                    Some((gas.execution_gas_spent(), gas.state_gas_spent(), gas.final_refunded())),
-                    res.result.output.clone(),
-                    *config,
-                    stacks.as_deref_mut(),
-                );
-                // Like geth, the transaction's outcome, which a top-level call above depth zero
-                // (such as a batch call) does not set.
-                frame.failed = !res.result.is_success();
-                frame.into()
+                inspector
+                    .geth_builder()
+                    .geth_traces_inner(
+                        gas.tx_gas_used(),
+                        !gas.is_success(),
+                        Some((
+                            gas.execution_gas_spent(),
+                            gas.state_gas_spent(),
+                            gas.final_refunded(),
+                        )),
+                        res.result.output.clone(),
+                        *config,
+                        stacks.as_deref_mut(),
+                    )
+                    .into()
             }
             Self::RawDefault(_) => return Err(DebugInspectorError::RawStructLogs),
             #[cfg(feature = "js-tracer")]

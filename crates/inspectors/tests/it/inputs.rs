@@ -423,7 +423,8 @@ fn nested_roots_match_revm_inspectors() {
             // A zero budget records no steps, so the struct logs come from an unlimited run.
             let mut tracer = TracingInspector::new(TracingInspectorConfig::default_geth());
             run(&mut tracer);
-            let geth = tracer.geth_builder().geth_traces(0, Bytes::new(), Default::default());
+            let geth =
+                tracer.geth_builder().geth_traces(0, false, Bytes::new(), Default::default());
             if root == 1 {
                 // As with revm-inspectors, struct logs only follow the root's own steps.
                 assert!(geth.struct_logs.is_empty());
