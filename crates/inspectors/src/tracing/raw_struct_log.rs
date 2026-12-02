@@ -72,8 +72,6 @@ pub struct RawStructLogInspector {
     patches: Patches,
     /// The storage slots each contract has loaded and stored so far.
     storage: AddressMap<BTreeMap<B256, B256>>,
-    /// Whether the top-level message failed.
-    failed: bool,
     /// The active EVM features.
     ///
     /// This is filled during execution.
@@ -101,7 +99,6 @@ impl RawStructLogInspector {
             open_steps: Vec::new(),
             patches: Patches::default(),
             storage: AddressMap::default(),
-            failed: true,
             features: EvmFeatures::empty(),
         }
     }
@@ -150,7 +147,6 @@ impl RawStructLogInspector {
             open_steps,
             patches,
             storage,
-            failed,
             features,
             // kept
             opts,
@@ -170,7 +166,6 @@ impl RawStructLogInspector {
         open_steps.clear();
         patches.clear();
         storage.clear();
-        *failed = true;
         *features = EvmFeatures::empty();
         budget.recorded = 0;
         budget.exceeded = false;
@@ -203,7 +198,7 @@ impl RawStructLogInspector {
 
         let eip8037 = self.features.contains(EvmFeatures::EIP8037);
         RawDefaultFrame {
-            failed: self.failed,
+            failed: !result.is_success(),
             gas: result.tx_gas_used(),
             execution_gas_used: eip8037.then(|| result.execution_gas_spent()),
             state_gas_used: eip8037.then(|| result.state_gas_spent()),
@@ -423,7 +418,6 @@ impl RawStructLogInspector {
             self.storage.clear();
             self.json_len = 0;
             self.root_start_bytes = self.budget.recorded;
-            self.failed = true;
             self.frames.push(Some(message.depth));
             return;
         }
@@ -455,7 +449,7 @@ impl RawStructLogInspector {
     }
 
     /// Finalizes a frame, including a step that a composed inspector stopped before execution.
-    fn end_message<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>, success: bool) {
+    fn end_message<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         // A later inspector may edit the message, including its depth, before it returns.
         if !matches!(self.frames.pop(), Some(Some(_))) {
             return;
@@ -465,7 +459,6 @@ impl RawStructLogInspector {
             self.check_budget(interp, false);
         }
         if self.frames.is_empty() {
-            self.failed = !success;
             // Only the completed geth prefix counts against the budget of subsequent roots.
             if !self.budget.exceeded()
                 && self.opts.limit.is_some_and(|limit| self.json_len > limit)
@@ -623,9 +616,9 @@ impl<T: EvmTypes> Inspector<T> for RawStructLogInspector {
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
         _message: &Message<T>,
-        result: &mut MessageResult<T>,
+        _result: &mut MessageResult<T>,
     ) {
-        self.end_message(interp, result.is_success());
+        self.end_message(interp);
     }
 
     fn create(
@@ -642,9 +635,9 @@ impl<T: EvmTypes> Inspector<T> for RawStructLogInspector {
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
         _message: &Message<T>,
-        result: &mut MessageResult<T>,
+        _result: &mut MessageResult<T>,
     ) {
-        self.end_message(interp, result.is_success());
+        self.end_message(interp);
     }
 }
 
