@@ -4,6 +4,7 @@
 //!
 //! - `js-tracer`: Enables a JavaScript tracer implementation. This pulls in extra dependencies
 //!   (such as `boa` and `serde_json`).
+//! - `account-ext`: Includes chain-specific account extensions in Geth prestate traces.
 #![doc = include_str!("../README.md")]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",
