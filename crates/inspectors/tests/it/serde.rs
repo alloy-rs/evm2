@@ -41,6 +41,7 @@ fn call_trace_preserves_an_omitted_parent_step() {
     let json = serde_json::to_string(&trace).unwrap();
     assert_eq!(serde_json::from_str::<CallTrace>(&json).unwrap(), trace);
 }
+
 /// An opcode that no fork defines keeps its byte when a step is deserialized.
 #[test]
 fn undefined_opcode_survives_a_round_trip() {
