@@ -348,6 +348,40 @@ fn raw_struct_logs_omit_an_empty_state_gas_reservoir() {
 }
 
 #[test]
+fn struct_logs_name_opcodes_by_fork() {
+    let specs = (0..).map_while(SpecId::try_from_u32).collect::<Vec<_>>();
+    // An opcode, the fork that defines it and its name there.
+    for (opcode, since, name) in [
+        (op::DELEGATECALL, SpecId::HOMESTEAD, "DELEGATECALL"),
+        (op::SHL, SpecId::PETERSBURG, "SHL"),
+        (op::CHAINID, SpecId::ISTANBUL, "CHAINID"),
+        (op::PUSH0, SpecId::SHANGHAI, "PUSH0"),
+        (op::CLZ, SpecId::OSAKA, "CLZ"),
+        (op::SLOTNUM, SpecId::AMSTERDAM, "SLOTNUM"),
+        (op::DUPN, SpecId::AMSTERDAM, "DUPN"),
+        (op::SWAPN, SpecId::AMSTERDAM, "SWAPN"),
+        (op::EXCHANGE, SpecId::AMSTERDAM, "EXCHANGE"),
+    ] {
+        for &spec in &specs {
+            let trace = assert_modes_match(&db_with(vec![opcode]), spec, &call_contract(), true);
+            let expected = if spec.enables(since) {
+                name.into()
+            } else {
+                format!("opcode {opcode:#x} not defined")
+            };
+            assert_eq!(trace["structLogs"][0]["op"], expected, "{spec:?} {opcode:#x}");
+        }
+    }
+    // `PREVRANDAO` replaces `DIFFICULTY` at Paris.
+    for spec in specs {
+        let trace =
+            assert_modes_match(&db_with(vec![op::DIFFICULTY]), spec, &call_contract(), true);
+        let expected = if spec.enables(SpecId::MERGE) { "PREVRANDAO" } else { "DIFFICULTY" };
+        assert_eq!(trace["structLogs"][0]["op"], expected, "{spec:?}");
+    }
+}
+
+#[test]
 fn raw_struct_logs_are_reset_by_fuse() {
     let db = db_with(busy_code());
     let opts = GethDebugTracingOptions::default();
@@ -722,7 +756,7 @@ fn a_second_root_replaces_the_first_roots_steps_and_storage() {
         drop(evm);
         match tracer {
             DebugInspector::Default(inspector, _) => serde_json::to_value(
-                inspector.geth_builder().geth_traces(0, Bytes::new(), config).struct_logs,
+                inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs,
             )
             .unwrap(),
             DebugInspector::RawDefault(mut inspector) => serde_json::from_str::<Value>(
@@ -924,4 +958,29 @@ fn raw_struct_logs_count_their_json_bytes() {
     assert_eq!(inspector.recorded_bytes(), json);
     inspector.fuse().unwrap();
     assert_eq!(inspector.recorded_bytes(), 0);
+}
+
+#[test]
+fn default_frame_failed_follows_the_transaction_above_depth_zero() {
+    // A top-level call above depth zero, such as a call of a batch transaction, hangs under an
+    // empty root, so whether it failed comes from the transaction's outcome.
+    let returns = hex!("602a60005260206000f3");
+    let reverts = hex!("602a60005260206000fd");
+    let halts = hex!("fe");
+    for depth in [0, 1] {
+        for mode in [StructLogMode::Typed, StructLogMode::Raw] {
+            for (code, failed) in [(&returns[..], false), (&reverts[..], true), (&halts[..], true)]
+            {
+                let trace = trace_with_hooks(
+                    code,
+                    depth,
+                    mode,
+                    None,
+                    (NoopInspector::default(), NoopInspector::default()),
+                    Precompiles::base(SpecId::OSAKA),
+                );
+                assert_eq!(trace["failed"], failed, "depth {depth}, {mode:?}");
+            }
+        }
+    }
 }
