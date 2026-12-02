@@ -925,3 +925,26 @@ fn raw_struct_logs_count_their_json_bytes() {
     inspector.fuse().unwrap();
     assert_eq!(inspector.recorded_bytes(), 0);
 }
+
+#[test]
+fn default_frame_failed_follows_the_transaction_above_depth_zero() {
+    // A top-level call above depth zero, such as a call of a batch transaction, hangs under an
+    // empty root, so whether it failed comes from the transaction's outcome.
+    let returns = hex!("602a60005260206000f3");
+    let reverts = hex!("602a60005260206000fd");
+    for depth in [0, 1] {
+        for mode in [StructLogMode::Typed, StructLogMode::Raw] {
+            for (code, failed) in [(&returns, false), (&reverts, true)] {
+                let trace = trace_with_hooks(
+                    code,
+                    depth,
+                    mode,
+                    None,
+                    (NoopInspector::default(), NoopInspector::default()),
+                    Precompiles::base(SpecId::OSAKA),
+                );
+                assert_eq!(trace["failed"], failed, "depth {depth}, {mode:?}");
+            }
+        }
+    }
+}
