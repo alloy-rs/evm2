@@ -43,6 +43,7 @@ alloy-trie = { workspace = true, features = ["account-ext"], optional = true }
 alloy-consensus = { workspace = true, features = ["k256"] }
 alloy-hardforks.workspace = true
 evm2 = { workspace = true, features = ["block"] }
+rand = { workspace = true, features = ["std"] }
 rmp-serde.workspace = true
 snapbox = { workspace = true, features = ["term-svg"] }
 
