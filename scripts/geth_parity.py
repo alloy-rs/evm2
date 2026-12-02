@@ -648,7 +648,7 @@ def compare(case, fork, tracer, geth, evm2, strict_errors):
     """Compares normalised outputs of one (case, fork, tracer); returns Differences."""
     found = []
     if tracer == "result":
-        for name in ("result", "alloc"):
+        for name in ("result", "alloc", "body"):
             norm = (lambda value: normalize_result(value, strict_errors)) if name == "result" else lower_hex
             diffs = diff(norm(geth[name]), norm(evm2[name]))
             found += [Difference(case, fork, tracer, None, (name, *path), x, y) for path, x, y in diffs]
@@ -860,7 +860,7 @@ def stored_outputs(case, fork, tracer):
     if bundle.get("geth") != GETH_VERSION:
         return None, f"stored geth output is from {bundle.get('geth')}, the pin is {GETH_VERSION}; run with --bless"
     if tracer == "result":
-        return {"result": bundle["result"], "alloc": bundle["alloc"]}, None
+        return {"result": bundle["result"], "alloc": bundle["alloc"], "body": bundle["body"]}, None
     if tracer not in bundle["traces"]:
         return None, "no stored geth output; run with --bless"
     return {"traces": bundle["traces"][tracer], "files": bundle.get("files") if tracer == "jsonl" else None}, None
@@ -878,6 +878,7 @@ def write_bundle(case, fork, geth_runs):
     for tracer, outputs in geth_runs.items():
         if tracer == "result":
             bundle["result"], bundle["alloc"] = lower_hex(outputs["result"]), lower_hex(outputs["alloc"])
+            bundle["body"] = lower_hex(outputs["body"])
         else:
             bundle["traces"][tracer] = [normalize_trace(tracer, t) for t in outputs["traces"]]
             if tracer == "jsonl":
@@ -885,7 +886,7 @@ def write_bundle(case, fork, geth_runs):
     path.parent.mkdir(exist_ok=True)
     dump = lambda value: json.dumps(value, separators=(",", ":"), sort_keys=True)
     traces = ",\n".join(f"  {json.dumps(t)}: {dump(v)}" for t, v in sorted(bundle["traces"].items()))
-    fields = [f'"{key}": {dump(bundle[key])}' for key in ("alloc", "files", "geth", "result") if key in bundle]
+    fields = [f'"{key}": {dump(bundle[key])}' for key in ("alloc", "body", "files", "geth", "result") if key in bundle]
     path.write_text("{\n" + ",\n".join([*fields, f'"traces": {{\n{traces}\n}}']) + "\n}\n")
 
 
