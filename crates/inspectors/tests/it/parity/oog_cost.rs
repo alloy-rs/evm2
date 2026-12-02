@@ -42,6 +42,7 @@ fn out_of_gas_step_costs_the_consumed_gas() {
 
         let geth = inspector.geth_builder().geth_traces(
             0,
+            false,
             Bytes::new(),
             GethDefaultTracingOptions::default(),
         );

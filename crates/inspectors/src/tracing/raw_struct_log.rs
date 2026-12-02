@@ -6,7 +6,7 @@ use crate::tracing::{
     config::geth_step_limit,
     limits::TraceBudget,
     step_refund_counter, storage_change,
-    types::is_call_like,
+    types::{OpNaming, is_call_like},
 };
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
@@ -72,8 +72,6 @@ pub struct RawStructLogInspector {
     patches: Patches,
     /// The storage slots each contract has loaded and stored so far.
     storage: AddressMap<BTreeMap<B256, B256>>,
-    /// Whether the top-level message failed.
-    failed: bool,
     /// The active EVM features.
     ///
     /// This is filled during execution.
@@ -101,7 +99,6 @@ impl RawStructLogInspector {
             open_steps: Vec::new(),
             patches: Patches::default(),
             storage: AddressMap::default(),
-            failed: true,
             features: EvmFeatures::empty(),
         }
     }
@@ -150,7 +147,6 @@ impl RawStructLogInspector {
             open_steps,
             patches,
             storage,
-            failed,
             features,
             // kept
             opts,
@@ -170,7 +166,6 @@ impl RawStructLogInspector {
         open_steps.clear();
         patches.clear();
         storage.clear();
-        *failed = true;
         *features = EvmFeatures::empty();
         budget.recorded = 0;
         budget.exceeded = false;
@@ -203,7 +198,7 @@ impl RawStructLogInspector {
 
         let eip8037 = self.features.contains(EvmFeatures::EIP8037);
         RawDefaultFrame {
-            failed: self.failed,
+            failed: !result.is_success(),
             gas: result.tx_gas_used(),
             execution_gas_used: eip8037.then(|| result.execution_gas_spent()),
             state_gas_used: eip8037.then(|| result.state_gas_spent()),
@@ -280,11 +275,13 @@ impl RawStructLogInspector {
         }
 
         let op = OpCode::new_or_unknown(interp.opcode());
+        let op_naming = OpNaming::new(interp, op);
         let refund = step_refund_counter(interp);
         let gas = interp.gas();
         let mut step = RecordingStep {
             pc: interp.pc() as u64,
             op,
+            op_naming,
             gas: gas.remaining(),
             gas_before: gas.remaining_excluding_state_spill(),
             message_charge: None,
@@ -308,11 +305,9 @@ impl RawStructLogInspector {
         // Charge fields known at entry before reserving scratch space or executing the opcode.
         // Even a zero gas cost takes one digit. Outcome-dependent fields can only add bytes.
         if self.budget.limits.max_recorded_bytes.is_some() {
-            let op_len = if op.is_valid() {
-                op.as_str().len()
-            } else {
-                format!("opcode {:#x} not defined", op.get()).len()
-            };
+            let op_len = op_naming
+                .name(op)
+                .map_or_else(|| format!("opcode {:#x} not defined", op.get()).len(), str::len);
             let mut len = struct_log_header_len(
                 step.pc,
                 op_len,
@@ -423,7 +418,6 @@ impl RawStructLogInspector {
             self.storage.clear();
             self.json_len = 0;
             self.root_start_bytes = self.budget.recorded;
-            self.failed = true;
             self.frames.push(Some(message.depth));
             return;
         }
@@ -455,7 +449,7 @@ impl RawStructLogInspector {
     }
 
     /// Finalizes a frame, including a step that a composed inspector stopped before execution.
-    fn end_message<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>, success: bool) {
+    fn end_message<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         // A later inspector may edit the message, including its depth, before it returns.
         if !matches!(self.frames.pop(), Some(Some(_))) {
             return;
@@ -465,7 +459,6 @@ impl RawStructLogInspector {
             self.check_budget(interp, false);
         }
         if self.frames.is_empty() {
-            self.failed = !success;
             // Only the completed geth prefix counts against the budget of subsequent roots.
             if !self.budget.exceeded()
                 && self.opts.limit.is_some_and(|limit| self.json_len > limit)
@@ -493,11 +486,13 @@ impl RawStructLogInspector {
         head.bytes(b"{\"pc\":");
         head.u64(step.pc);
         head.bytes(b",\"op\":\"");
-        if step.op.is_valid() {
-            let (name, len) = &OPCODE_NAMES[usize::from(step.op.get())];
-            head.padded(name, usize::from(*len));
-        } else {
-            head.bytes(format!("opcode {:#x} not defined", step.op.get()).as_bytes());
+        match step.op_naming {
+            OpNaming::Table if step.op.is_valid() => {
+                let (name, len) = &OPCODE_NAMES[usize::from(step.op.get())];
+                head.padded(name, usize::from(*len));
+            }
+            OpNaming::PrevRandao => head.bytes(b"PREVRANDAO"),
+            _ => head.bytes(format!("opcode {:#x} not defined", step.op.get()).as_bytes()),
         }
         head.bytes(b"\",\"gas\":");
         head.u64(step.gas);
@@ -621,9 +616,9 @@ impl<T: EvmTypes> Inspector<T> for RawStructLogInspector {
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
         _message: &Message<T>,
-        result: &mut MessageResult<T>,
+        _result: &mut MessageResult<T>,
     ) {
-        self.end_message(interp, result.is_success());
+        self.end_message(interp);
     }
 
     fn create(
@@ -640,9 +635,9 @@ impl<T: EvmTypes> Inspector<T> for RawStructLogInspector {
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
         _message: &Message<T>,
-        result: &mut MessageResult<T>,
+        _result: &mut MessageResult<T>,
     ) {
-        self.end_message(interp, result.is_success());
+        self.end_message(interp);
     }
 }
 
@@ -709,6 +704,7 @@ enum StepState {
 struct RecordingStep {
     pc: u64,
     op: OpCode,
+    op_naming: OpNaming,
     /// The remaining gas.
     gas: u64,
     /// The remaining gas plus spilled state gas.
