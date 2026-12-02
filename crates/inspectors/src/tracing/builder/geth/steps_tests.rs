@@ -1,6 +1,6 @@
 use super::*;
 use crate::tracing::types::{
-    CallTrace, CallTraceStep, CallTraceStepExtra, RecordedMemory, StorageChange,
+    CallTrace, CallTraceStep, CallTraceStepExtra, OpNaming, RecordedMemory, StorageChange,
     StorageChangeReason, TraceMemberOrder,
 };
 use alloc::string::String;
@@ -10,6 +10,7 @@ fn test_step(pc: u32, op: u8) -> CallTraceStep {
     CallTraceStep {
         pc,
         op: OpCode::new_or_unknown(op),
+        op_naming: OpNaming::Table,
         stack: Some(vec![U256::from(pc)].into_boxed_slice()),
         push_stack: None,
         memory: None,
@@ -173,7 +174,7 @@ fn opcode_trace_resumes_parents_after_nested_and_empty_calls() {
             enable_return_data: Some(true),
             ..Default::default()
         };
-        let frame = builder.geth_traces(123, Bytes::new(), opts);
+        let frame = builder.geth_traces(123, false, Bytes::new(), opts);
         assert_eq!(frame.gas, 123);
         assert_eq!(
             frame.struct_logs.iter().map(|log| (log.pc, log.depth)).collect::<Vec<_>>(),
@@ -203,6 +204,7 @@ fn opcode_trace_resumes_parents_after_nested_and_empty_calls() {
         {
             let limited = builder.geth_traces(
                 123,
+                false,
                 Bytes::new(),
                 GethDefaultTracingOptions {
                     limit: Some(limit as u64),
@@ -229,16 +231,21 @@ fn opcode_trace_resumes_parents_after_nested_and_empty_calls() {
     }
     assert!(
         GethTraceBuilder::new(vec![])
-            .geth_traces(0, Bytes::new(), Default::default())
+            .geth_traces(0, false, Bytes::new(), Default::default())
             .struct_logs
             .is_empty()
     );
     assert!(
         GethTraceBuilder::new(vec![CallTraceNode::default()])
-            .geth_traces(0, Bytes::new(), Default::default())
+            .geth_traces(0, false, Bytes::new(), Default::default())
             .struct_logs
             .is_empty()
     );
+    // The failure comes from the caller, not from the root node, which is a success by default.
+    for nodes in [vec![], vec![CallTraceNode::default()]] {
+        let builder = GethTraceBuilder::new(nodes);
+        assert!(builder.geth_traces(0, true, Bytes::new(), Default::default()).failed);
+    }
 }
 
 #[test]
@@ -265,6 +272,7 @@ fn storage_snapshots_accumulate_and_skip_failed_steps() {
     for disable_storage in [false, true] {
         let frame = builder.geth_traces(
             0,
+            false,
             Bytes::new(),
             GethDefaultTracingOptions {
                 disable_storage: Some(disable_storage),
@@ -351,7 +359,7 @@ fn struct_log_limit_counts_json_bytes() {
         trace: CallTrace { steps, ..Default::default() },
         ..Default::default()
     }]);
-    let unlimited = builder.geth_traces(0, Bytes::new(), Default::default()).struct_logs;
+    let unlimited = builder.geth_traces(0, false, Bytes::new(), Default::default()).struct_logs;
     let sizes: Vec<_> = unlimited.iter().map(struct_log_json_len).collect();
     assert_eq!(unlimited.len(), 4);
     // geth logs a step while the bytes written so far do not exceed the limit, so the step that
@@ -368,6 +376,7 @@ fn struct_log_limit_counts_json_bytes() {
             .count();
         let frame = builder.geth_traces(
             0,
+            false,
             Bytes::new(),
             GethDefaultTracingOptions { limit: Some(limit as u64), ..Default::default() },
         );
