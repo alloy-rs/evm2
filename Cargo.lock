@@ -432,7 +432,7 @@ dependencies = [
  "alloy-serde",
  "alloy-sol-types",
  "alloy-trie",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "serde",
  "serde_json",
  "serde_with",
@@ -582,7 +582,7 @@ checksum = "df948f2f9530ed0325d789ad98aa08403aaeaf55ddd6eeaf0cda143e02afab39"
 dependencies = [
  "alloy-json-rpc",
  "alloy-transport",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "reqwest",
  "serde_json",
  "tower",
@@ -737,7 +737,8 @@ dependencies = [
 [[package]]
 name = "ark-bls12-381"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be2ede2c0c96fa37d5d3484e8a59fec566c4a52b8c84bf993eaa6c67d7225a4c"
 dependencies = [
  "ark-ec",
  "ark-ff 0.6.0",
@@ -748,7 +749,8 @@ dependencies = [
 [[package]]
 name = "ark-bn254"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bc66f96ebe2a17a499475b4f94791d379817592ef494171586967ffdc6f95db"
 dependencies = [
  "ark-ec",
  "ark-ff 0.6.0",
@@ -759,7 +761,8 @@ dependencies = [
 [[package]]
 name = "ark-ec"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8352a2b2aedf6ba2cc38f7520fc51191d518dde96175c729af19f2d059f191c4"
 dependencies = [
  "ahash",
  "ark-ff 0.6.0",
@@ -837,7 +840,8 @@ dependencies = [
 [[package]]
 name = "ark-ff"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7a806ac6c8307b929df4645776290a50ee2aac754ad09d8bdf73391309e43af"
 dependencies = [
  "ark-ff-asm 0.6.0",
  "ark-ff-macros 0.6.0",
@@ -883,7 +887,8 @@ dependencies = [
 [[package]]
 name = "ark-ff-asm"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1479009684adc073dff49a1025d3a7065b317a9ead25aaaca38cdc70058ba8a2"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -930,7 +935,8 @@ dependencies = [
 [[package]]
 name = "ark-ff-macros"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a0691ed21ef00ef89c1e9bda832eba493dda3ec2f8d892fb25b705f73f06bb8"
 dependencies = [
  "num-bigint 0.4.8",
  "num-traits",
@@ -942,7 +948,8 @@ dependencies = [
 [[package]]
 name = "ark-poly"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75f55af10b672002b8d953e230282c51206842e20e5791a94432219b4201de5c"
 dependencies = [
  "ahash",
  "ark-ff 0.6.0",
@@ -1023,7 +1030,8 @@ dependencies = [
 [[package]]
 name = "ark-serialize"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a74dd304fd536fb95d0a328e72be759209cc496a9da094c5bc56e5fea4f9e86b"
 dependencies = [
  "ark-serialize-derive",
  "ark-std 0.6.0",
@@ -1037,7 +1045,8 @@ dependencies = [
 [[package]]
 name = "ark-serialize-derive"
 version = "0.6.0"
-source = "git+https://github.com/DaniPopes/algebra?rev=a71d9795e2e527cd0c80e6831bd957134de30d22#a71d9795e2e527cd0c80e6831bd957134de30d22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f153690697a2b91e5e1251ff98411ee5371500a111a0fd317a70e588eb300f9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2548,7 +2557,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3622,7 +3631,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4088,7 +4097,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4773,7 +4782,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5457,7 +5466,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5514,7 +5523,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6223,10 +6232,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6886,7 +6895,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
