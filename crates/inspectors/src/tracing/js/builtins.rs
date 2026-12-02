@@ -36,7 +36,7 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
     // current path of holders (serialization is depth-first).
     let path = Gc::new(GcRefCell::new(Vec::<JsObject>::new()));
     let replacer = NativeFunction::from_copy_closure_with_captures(
-        |this, args, path: &Gc<GcRefCell<Vec<JsObject>>>, _ctx| {
+        |this, args, path: &Gc<GcRefCell<Vec<JsObject>>>, ctx| {
             let value = args.get_or_undefined(1).clone();
             // Only objects serialized as arrays or objects are a level; boxed primitives and
             // functions are leaves.
@@ -53,7 +53,9 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
                         path.pop();
                     }
                 }
-                if path.len() >= MAX_RESULT_DEPTH {
+                // `JSON.rawJSON` values are leaves too; its marker slot is private to Boa, so
+                // only ask `JSON.isRawJSON` at the limit.
+                if path.len() >= MAX_RESULT_DEPTH && !is_raw_json(&value, ctx)? {
                     return Err(JsNativeError::range()
                         .with_message(format!("result exceeds maximum depth of {MAX_RESULT_DEPTH}"))
                         .into());
@@ -76,6 +78,15 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
             JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
         )
     })
+}
+
+/// Returns whether the given value is a `JSON.rawJSON` object.
+fn is_raw_json(val: &JsValue, ctx: &mut Context) -> JsResult<bool> {
+    let json = ctx.global_object().get(js_string!("JSON"), ctx)?;
+    let Some(json_obj) = json.as_object() else { return Ok(false) };
+    let is_raw_json = json_obj.get(js_string!("isRawJSON"), ctx)?;
+    let Some(is_raw_json) = is_raw_json.as_callable() else { return Ok(false) };
+    Ok(is_raw_json.call(&json, &[val.clone()], ctx)?.to_boolean())
 }
 
 /// Attempts to use the global `JSON` object to stringify the given value.
@@ -923,10 +934,10 @@ mod tests {
 
                 let val = ctx
                     .eval(Source::from_bytes(
-                        b"let p = [1n, new Number(2), () => 0]; for (let i = 1; i < 127; i++) { p = {a: p, b: [i]}; } p",
+                        b"let p = [1n, new Number(2), () => 0, JSON.rawJSON(\"3\")]; for (let i = 1; i < 127; i++) { p = {a: p, b: [i]}; } p",
                     ))
                     .unwrap();
-                let mut expected = serde_json::json!(["1", 2, null]);
+                let mut expected = serde_json::json!(["1", 2, null, 3]);
                 for i in 1..127 {
                     expected = serde_json::json!({"a": expected, "b": [i]});
                 }
