@@ -206,6 +206,7 @@ fn opcode_gas_call_excludes_forwarded_gas_and_stipend() {
                 evm.inspect_tx(tx.clone()).unwrap();
                 let geth = evm.inspector().geth_builder().geth_traces(
                     0,
+                    false,
                     Default::default(),
                     Default::default(),
                 );
