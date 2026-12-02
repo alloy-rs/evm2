@@ -401,3 +401,69 @@ fn test_fallback_short_calldata() {
         "Short calldata call should NOT show 'receive' in trace, got:\n{trace_output}"
     );
 }
+
+/// A log whose first topic matches a known event but whose data does not decode has a name and no
+/// params. It keeps the name and shows the raw topics and data.
+///
+/// <https://github.com/foundry-rs/foundry/issues/10451>
+#[test]
+fn test_named_log_without_params_shows_raw_data() {
+    // Runtime: `mstore(0, 0xdeadbeef)`, `log1(28, 4, 0xaa..aa)`, `stop`.
+    let initcode = bytes!(
+        "602e600c600039602e6000f3"
+        "63deadbeef5f52"
+        "7faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "6004601ca100"
+    );
+
+    let mut evm = Context::mainnet()
+        .with_db(InMemoryDB::default())
+        .build_mainnet_with_inspector(TracingInspector::new(TracingInspectorConfig::all()));
+
+    let address = inspect_deploy_contract(&mut evm, initcode, Address::default(), SpecId::CANCUN)
+        .created_address()
+        .unwrap();
+
+    evm.set_inspector(TracingInspector::new(TracingInspectorConfig::all()));
+    let result = evm
+        .inspect_tx_commit(
+            TxEnv::builder()
+                .kind(TransactTo::Call(address))
+                .gas_priority_fee(None)
+                .nonce(1)
+                .build_fill(),
+        )
+        .unwrap();
+    assert!(result.is_success(), "call reverted: {result:#?}");
+
+    let raw = write_traces(evm.inspector());
+    assert!(raw.contains("emit topic 0: 0xaaaa"), "{raw}");
+
+    for node in evm.inspector().traces_mut().nodes_mut() {
+        for log in &mut node.logs {
+            log.decoded().name = Some("Exchange".to_string());
+        }
+    }
+    let named = write_traces(evm.inspector());
+    let lines = named.lines().map(str::trim_end).collect::<Vec<_>>();
+    let start = lines.iter().position(|line| line.ends_with("emit Exchange")).expect(&named);
+    assert_eq!(
+        lines[start..start + 3],
+        [
+            "    ├─ emit Exchange",
+            "    │        topic 0: 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "    │           data: 0xdeadbeef",
+        ],
+        "{named}"
+    );
+
+    // An event without parameters decodes to an empty list and keeps its short form.
+    for node in evm.inspector().traces_mut().nodes_mut() {
+        for log in &mut node.logs {
+            log.decoded().params = Some(vec![]);
+        }
+    }
+    let decoded = write_traces(evm.inspector());
+    assert!(decoded.contains("emit Exchange()"), "{decoded}");
+    assert!(!decoded.contains("data: 0xdeadbeef"), "{decoded}");
+}
