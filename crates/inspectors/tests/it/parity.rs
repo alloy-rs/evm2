@@ -1265,7 +1265,7 @@ fn call_step_funded(
         gas_limit,
     )
     .geth_builder()
-    .geth_traces(0, Default::default(), Default::default());
+    .geth_traces(0, false, Default::default(), Default::default());
     let log = geth.struct_logs.iter().rev().find(|log| log.gas == step.0).unwrap();
     assert_eq!(cost_without_deltas, cost);
     CallStep { gas_remaining: step.0, child_gas_limit: step.1, cost, geth_cost: log.gas_cost, used }
