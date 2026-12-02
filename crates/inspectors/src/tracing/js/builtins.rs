@@ -14,8 +14,10 @@ use boa_engine::{
         typed_array::{TypedArray, TypedArrayKind},
     },
     js_string,
-    object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
-    object::FunctionObjectBuilder,
+    object::{
+        FunctionObjectBuilder,
+        builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
+    },
     property::{Attribute, PropertyDescriptor},
 };
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
@@ -118,16 +120,19 @@ fn bounded_stringify(
     } else if let Some(list) = user.as_object()
         && list.is_array()
     {
-        // An array replacer is a property list; apply it in the depth-checking replacer.
+        // An array replacer is a property list; the depth-checking replacer applies it.
         let len = list.get(js_string!("length"), ctx)?.to_length(ctx)?;
-        let mut list_keys = Vec::new();
+        let mut list_keys = Vec::<JsString>::new();
         for i in 0..len {
             let v = list.get(i, ctx)?;
             if v.is_string()
                 || v.is_number()
                 || v.as_object().is_some_and(|o| o.is::<f64>() || o.is::<JsString>())
             {
-                list_keys.push(v.to_string(ctx)?);
+                let key = v.to_string(ctx)?;
+                if !list_keys.contains(&key) {
+                    list_keys.push(key);
+                }
             }
         }
         keys = Some(list_keys);
@@ -140,7 +145,11 @@ fn bounded_stringify(
     .to_js_function(ctx.realm());
     let res = stringify.call(
         this,
-        &[args.get_or_undefined(0).clone(), depth_replacer.into(), args.get_or_undefined(2).clone()],
+        &[
+            args.get_or_undefined(0).clone(),
+            depth_replacer.into(),
+            args.get_or_undefined(2).clone(),
+        ],
         ctx,
     );
     path.borrow_mut().truncate(base);
@@ -163,39 +172,51 @@ fn depth_replacer(
 ) -> JsResult<JsValue> {
     let key = args.get_or_undefined(0);
     let mut value = args.get_or_undefined(1).clone();
-    let mut in_object = false;
     if let Some(holder) = this.as_object() {
         let mut path = path.borrow_mut();
         while path.len() > *base && !path.last().is_some_and(|top| JsObject::equals(top, &holder)) {
             path.pop();
         }
-        // The root wrapper object is not on the path.
-        in_object = path.len() > *base && !holder.is_array();
     }
-    if let Some(keys) = keys {
-        if in_object && !key.as_string().is_some_and(|key| keys.contains(&key)) {
-            return Ok(JsValue::undefined());
-        }
-    } else if let Some(replacer) = replacer.as_callable() {
+    if let Some(replacer) = replacer.as_callable() {
         value = replacer.call(this, &[key.clone(), value], ctx)?;
     }
     // Only objects serialized as arrays or objects are a level; boxed primitives and functions are
     // leaves.
-    if let Some(obj) = value.as_object()
+    if let Some(mut obj) = value.as_object()
         && !obj.is_callable()
         && !obj.is::<f64>()
         && !obj.is::<JsString>()
         && !obj.is::<bool>()
         && !obj.is::<JsBigInt>()
     {
+        let at_limit = path.borrow_mut().len() >= MAX_RESULT_DEPTH;
         // `JSON.rawJSON` values are leaves too; its marker slot is private to Boa, so only ask
-        // `JSON.isRawJSON` at the limit.
-        if path.borrow_mut().len() >= MAX_RESULT_DEPTH
-            && !is_raw_json.call(&JsValue::undefined(), core::slice::from_ref(&value), ctx)?.to_boolean()
+        // `JSON.isRawJSON` when it matters.
+        if (at_limit || keys.is_some())
+            && is_raw_json
+                .call(&JsValue::undefined(), core::slice::from_ref(&value), ctx)?
+                .to_boolean()
         {
+            return Ok(value);
+        }
+        if at_limit {
             return Err(JsNativeError::range()
                 .with_message(format!("JSON exceeds maximum depth of {MAX_RESULT_DEPTH}"))
                 .into());
+        }
+        // A property list picks, and orders, the keys of every non-array object, so serialize a
+        // copy holding just those keys.
+        if let Some(keys) = keys
+            && !obj.is_array()
+        {
+            let picked = JsObject::with_object_proto(ctx.intrinsics());
+            for key in keys {
+                let v = obj.get(key.clone(), ctx)?;
+                picked.create_data_property_or_throw(key.clone(), v, ctx)?;
+            }
+            value = picked.clone().into();
+            obj = picked;
         }
         path.borrow_mut().push(obj);
     }
@@ -1076,6 +1097,19 @@ mod tests {
                 assert_eq!(
                     res.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
                     "{\"a\":1,\"b\":{\"a\":2}}|{\n \"a\": 2,\n \"b\": [\n  4\n ]\n}"
+                );
+
+                // A property list orders the keys of every object and reads inherited keys.
+                let res = ctx
+                    .eval(Source::from_bytes(
+                        b"[s({a: 1, b: 2, c: 3}, ['c', 'a', 'c']), \
+                           s({a: {a: 1, b: 2}}, ['b', 'a']), \
+                           s(Object.create({x: 1}), ['x'])].join('|')",
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    res.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
+                    "{\"c\":3,\"a\":1}|{\"a\":{\"b\":2,\"a\":1}}|{\"x\":1}"
                 );
             })
             .unwrap()
