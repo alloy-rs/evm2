@@ -202,7 +202,8 @@ fn opcode_gas_of_a_call_leaves_out_its_child_state_gas_spill() {
 fn opcode_gas_of_a_create_leaves_out_its_child_state_gas_spill() {
     // A CREATE whose initcode writes a new slot, then stops, reverts or halts. The CREATE's own
     // gas is what the struct logger gives it, whether the child's state gas spills past the
-    // reservoir or not.
+    // reservoir or not, and so is the JavaScript tracer's `getCost`, which leaves out the gas the
+    // CREATE forwards as well.
     for initcode in [hex!("602a5f5500").as_slice(), &hex!("602a5f555f5ffd"), &hex!("602a5f55fe")] {
         // PUSHn initcode, PUSH0, MSTORE, then CREATE(0, 32 - len, len).
         let len = initcode.len() as u8;
@@ -226,6 +227,26 @@ fn opcode_gas_of_a_create_leaves_out_its_child_state_gas_spill() {
             let case = format!("initcode {initcode:02x?}, gas limit {gas_limit}");
             assert_eq!(opcode_gas[&OpCode::new(op::CREATE).unwrap()], create.gas_cost, "{case}");
             assert_eq!(opcode_gas[&OpCode::new(op::SSTORE).unwrap()], 12_100, "{case}");
+
+            #[cfg(feature = "js-tracer")]
+            {
+                let tracer = r#"{
+                    costs: [],
+                    step: function(log) {
+                        if (log.op.toString() == "CREATE") this.costs.push(log.getCost());
+                    },
+                    fault: function() {},
+                    result: function() { return this.costs; }
+                }"#;
+                let js = JsInspector::new(tracer.to_string(), serde_json::Value::Null).unwrap();
+                let (mut evm, res) =
+                    run_funded_code(&code, &[], SpecId::AMSTERDAM, js, 0, gas_limit);
+                let (context, js) = evm.ctx_inspector();
+                let (tx, block) = (context.tx().envelope(), *context.block());
+                let js_costs =
+                    js.json_result(&res.tx_result, &tx, &block, context.db_mut()).unwrap();
+                assert_eq!(js_costs, serde_json::json!([create.gas_cost]), "{case}");
+            }
         }
     }
 }

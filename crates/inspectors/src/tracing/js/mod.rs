@@ -656,7 +656,7 @@ impl JsInspector {
         if let Some(pending) = self.pending_steps.get_mut(index)
             && core::mem::take(&mut pending.active)
         {
-            pending.gas_spent_before = pending.gas_spent_before.saturating_add(forwarded);
+            pending.gas_before = pending.gas_before.saturating_sub(forwarded);
             self.invoke_step_hook(interp, false, None);
         }
     }
