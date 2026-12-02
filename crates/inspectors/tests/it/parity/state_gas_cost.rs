@@ -135,15 +135,16 @@ fn step_tracers_agree_on_a_spilled_sstore() {
     // The struct logger and the VM trace (which `step_costs` holds equal), the opcode gas
     // inspector and the JavaScript tracer's `getCost` cost each step alike, leaving out the new
     // slot's state gas whether it spills past the reservoir in full, in part or not at all. The
-    // spill shows in the gas the next step starts with.
-    let code = hex!("602a5f5500");
+    // spill shows in the gas the next step starts with, and the SLOAD that follows it costs its
+    // own 100 gas from there.
+    let code = hex!("602a5f555f5400");
     for (gas_limit, spilled) in [
         (1_000_000, NEW_SLOT_STATE_GAS),
         (HALF_SLOT_RESERVOIR_GAS_LIMIT, NEW_SLOT_STATE_GAS - 50_000),
         (FULL_RESERVOIR_GAS_LIMIT, 0),
     ] {
         let (costs, state_costs) = step_costs(&code, 0, gas_limit);
-        assert_eq!(costs, [3, 2, 12_100, 0], "gas limit {gas_limit}");
+        assert_eq!(costs, [3, 2, 12_100, 2, 100, 0], "gas limit {gas_limit}");
         assert_eq!(state_costs[2], Some(NEW_SLOT_STATE_GAS as i64));
         let config = TracingInspectorConfig::default_geth();
         let inspector = inspect_funded_code(&code, &[], SpecId::AMSTERDAM, config, 0, gas_limit);
@@ -153,7 +154,9 @@ fn step_tracers_agree_on_a_spilled_sstore() {
         let mut counter = OpcodeGasInspector::default();
         drop(run_funded_code(&code, &[], SpecId::AMSTERDAM, &mut counter, 0, gas_limit));
         let opcode_gas = counter.opcode_gas();
-        for (opcode, cost) in [(op::PUSH1, 3), (op::PUSH0, 2), (op::SSTORE, 12_100)] {
+        for (opcode, cost) in
+            [(op::PUSH1, 3), (op::PUSH0, 4), (op::SSTORE, 12_100), (op::SLOAD, 100)]
+        {
             assert_eq!(opcode_gas[&OpCode::new(opcode).unwrap()], cost, "gas limit {gas_limit}");
         }
 
