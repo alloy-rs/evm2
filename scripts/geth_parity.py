@@ -860,6 +860,8 @@ def stored_outputs(case, fork, tracer):
     if bundle.get("geth") != GETH_VERSION:
         return None, f"stored geth output is from {bundle.get('geth')}, the pin is {GETH_VERSION}; run with --bless"
     if tracer == "result":
+        if "body" not in bundle:
+            return None, "stored geth output has no body; run with --bless"
         return {"result": bundle["result"], "alloc": bundle["alloc"], "body": bundle["body"]}, None
     if tracer not in bundle["traces"]:
         return None, "no stored geth output; run with --bless"
