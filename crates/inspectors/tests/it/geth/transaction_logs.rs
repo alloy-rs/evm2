@@ -95,12 +95,13 @@ fn frame_logs(frame: &CallFrame) -> Vec<(Address, u64, u64)> {
 fn handler_logs_around_atomic_batch() {
     for collect in [false, true] {
         for only_top in [false, true] {
-            for rollback in [false, true] {
+            for (rollback, restore) in [(false, false), (true, false), (false, true)] {
                 for settlement in [false, true] {
                     let config = CallConfig { with_log: Some(true), only_top_call: Some(only_top) };
                     let (frame, receipt) = trace_handler(config, collect, move |host| {
                         emit(host, REGISTRY);
                         let checkpoint = host.state().checkpoint();
+                        let snapshot = restore.then(|| host.state().snapshot());
                         assert_eq!(
                             call(host, 1, &[op::PUSH0, op::PUSH0, op::LOG0, op::STOP]),
                             InstrStop::Stop
@@ -112,6 +113,19 @@ fn handler_logs_around_atomic_batch() {
                             host.state_mut().rollback(checkpoint, features);
                             stop
                         } else {
+                            // A restore that keeps the logs emitted since discards none of them.
+                            if let Some(snapshot) = snapshot {
+                                let state = host.state_mut();
+                                let count = state.observed_log_count();
+                                let logs = core::mem::take(state.logs_mut());
+                                let db = core::mem::replace(
+                                    &mut state.overlay_db_mut().db,
+                                    Box::new(InMemoryDB::default()),
+                                );
+                                *state = snapshot.into_state(db);
+                                *state.logs_mut() = logs;
+                                state.set_observed_log_count(count);
+                            }
                             InstrStop::Stop
                         };
                         // Deliberately identical to the child log, including its emitter.

@@ -407,7 +407,9 @@ impl<'a> State<'a> {
 
     /// Returns the transaction logs mutably, without notifying the inspector.
     ///
-    /// This allows restoring state while retaining the current logs.
+    /// This allows restoring state while retaining the current logs. To also retain the logs that
+    /// an inspector observed while receipt log collection was disabled, carry
+    /// [`Self::observed_log_count`] over with [`Self::set_observed_log_count`].
     #[inline]
     pub const fn logs_mut(&mut self) -> &mut Vec<Log> {
         &mut self.inner.logs
@@ -530,6 +532,16 @@ impl<'a> State<'a> {
     #[inline]
     pub fn observed_log_count(&self) -> usize {
         self.logs.len() + self.uncollected_logs
+    }
+
+    /// Sets the number of surviving logs observed in this transaction, including inspector-only
+    /// logs. The count does not drop below the retained logs.
+    ///
+    /// Call it after [`Self::logs_mut`] puts back the retained logs, for example to restore an
+    /// older state while keeping the logs emitted since.
+    #[inline]
+    pub fn set_observed_log_count(&mut self, count: usize) {
+        self.uncollected_logs = count.saturating_sub(self.logs.len());
     }
 
     /// Records the position of an inspected log without retaining its payload for the receipt.
@@ -1675,6 +1687,22 @@ mod tests {
             assert_eq!(state.tload(&Address::ZERO, &Word::ZERO), Word::ZERO);
             assert!(state.logs().is_empty());
         }
+
+        // A restore that keeps the logs emitted since also keeps the logs that an inspector
+        // counted without collecting them. Active checkpoints still bound that count.
+        let mut state = State::new(EmptyDB::default());
+        let parent = state.checkpoint();
+        state.count_uncollected_log();
+        let snapshot = state.snapshot();
+        state.count_uncollected_log();
+        let count = state.observed_log_count();
+        let logs = mem::take(state.logs_mut());
+        state = snapshot.into_state(EmptyDB::default());
+        *state.logs_mut() = logs;
+        state.set_observed_log_count(count);
+        assert_eq!(state.observed_log_count(), 2);
+        state.rollback(parent, EvmFeatures::empty());
+        assert_eq!(state.observed_log_count(), 0);
     }
 
     #[test]
