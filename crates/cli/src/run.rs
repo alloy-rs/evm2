@@ -173,10 +173,8 @@ impl RunArgs {
         };
 
         let name = bench_entry.name.as_ref();
-        let default_aot_dir = || {
-            Ok::<_, eyre::Report>(
-                default_out_dir(&std::env::temp_dir())?.join(relative_path(&bench_name)?),
-            )
+        let default_aot_dir = || -> eyre::Result<_> {
+            Ok(default_out_dir(&std::env::temp_dir())?.join(relative_path(&bench_name)?))
         };
         let mut aot_dir = None;
         let mut pending_jit = None;
@@ -889,7 +887,7 @@ fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&dir)
             .map_err(|err| {
-                eyre::eyre!("{} must be a real directory, not a symlink: {err}", dir.display())
+                eyre::eyre!("cannot open {}, which must be a real directory: {err}", dir.display())
             })?;
         let metadata = handle.metadata()?;
         // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -911,9 +909,11 @@ fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
 
 /// Returns the normal components of `path`, so that joining it to a directory stays inside it.
 ///
-/// Fails on `..`, which would make distinct paths share a directory.
+/// An existing path is resolved first, so that different spellings of one path share a directory.
+/// Fails on a `..` that remains, which would make distinct paths share a directory.
 fn relative_path(path: &str) -> eyre::Result<PathBuf> {
     let path = Path::new(path);
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     eyre::ensure!(
         !path.components().any(|c| c == Component::ParentDir),
         "{} must not contain `..`",
@@ -965,10 +965,22 @@ mod tests {
 
     #[test]
     fn relative_path_drops_root_and_rejects_parent_components() {
-        assert_eq!(relative_path("/tmp/a/./b").unwrap(), Path::new("tmp/a/b"));
+        assert_eq!(relative_path("/no/such/./b").unwrap(), Path::new("no/such/b"));
         assert_eq!(relative_path("0x6000").unwrap(), Path::new("0x6000"));
-        assert!(relative_path("/tmp/a/../b").is_err());
-        assert!(relative_path("../b").is_err());
+        assert!(relative_path("/no/such/../b").is_err());
+        assert!(relative_path("../no/such").is_err());
+    }
+
+    #[test]
+    fn relative_path_resolves_existing_paths() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let bench = temp_dir.path().join("bench");
+        std::fs::create_dir(&bench).unwrap();
+        let spelled = bench.join("..").join("bench");
+        assert_eq!(
+            relative_path(spelled.to_str().unwrap()).unwrap(),
+            relative_path(bench.to_str().unwrap()).unwrap(),
+        );
     }
 
     #[cfg(unix)]
