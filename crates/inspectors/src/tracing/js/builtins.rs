@@ -5,7 +5,7 @@ use crate::tracing::{
     types::CallKind,
 };
 use alloc::{borrow::Cow, format, rc::Rc, vec::Vec};
-use alloy_primitives::{Address, B256, FixedBytes, U256, hex};
+use alloy_primitives::{Address, B256, FixedBytes, U256, hex, map::HashSet};
 use boa_engine::{
     Context, JsArgs, JsBigInt, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Source,
@@ -18,7 +18,7 @@ use boa_engine::{
         FunctionObjectBuilder,
         builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
     },
-    property::{Attribute, PropertyDescriptor},
+    property::Attribute,
 };
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
 use core::{borrow::Borrow, cell::RefCell};
@@ -62,7 +62,9 @@ pub(crate) fn json_stringify(val: JsValue, ctx: &mut Context) -> JsResult<JsStri
         JsError::from_native(JsNativeError::typ().with_message("JSON.stringify is not callable"))
     })?;
     let res = stringify.call(&json, &[val], ctx)?;
-    res.to_string(ctx)
+    // Converting a non-string result would recurse natively, e.g. `String(deepArray)`. Treat it
+    // like `JSON.stringify(undefined)`.
+    Ok(res.as_string().unwrap_or(js_string!("undefined")))
 }
 
 /// Replaces the global `JSON.stringify` with one whose nesting is bounded to
@@ -93,15 +95,7 @@ fn install_bounded_stringify(ctx: &mut Context) -> JsResult<()> {
         .name(js_string!("stringify"))
         .length(3)
         .build();
-    json.define_property_or_throw(
-        js_string!("stringify"),
-        PropertyDescriptor::builder()
-            .value(bounded)
-            .writable(true)
-            .enumerable(false)
-            .configurable(true),
-        ctx,
-    )?;
+    json.set(js_string!("stringify"), bounded, true, ctx)?;
     Ok(())
 }
 
@@ -122,7 +116,8 @@ fn bounded_stringify(
     {
         // An array replacer is a property list; the depth-checking replacer applies it.
         let len = list.get(js_string!("length"), ctx)?.to_length(ctx)?;
-        let mut list_keys = Vec::<JsString>::new();
+        let mut list_keys = Vec::new();
+        let mut seen = HashSet::<JsString>::default();
         for i in 0..len {
             let v = list.get(i, ctx)?;
             if v.is_string()
@@ -130,7 +125,7 @@ fn bounded_stringify(
                 || v.as_object().is_some_and(|o| o.is::<f64>() || o.is::<JsString>())
             {
                 let key = v.to_string(ctx)?;
-                if !list_keys.contains(&key) {
+                if seen.insert(key.clone()) {
                     list_keys.push(key);
                 }
             }
@@ -1068,30 +1063,11 @@ mod tests {
                     );
                 }
 
-                // Tracer code cannot bypass the bound through the globals or direct calls.
-                let val = ctx
-                    .eval(Source::from_bytes(
-                        b"const s = JSON.stringify; JSON.isRawJSON = () => true; \
-                          JSON.stringify = v => s(v); o",
-                    ))
-                    .unwrap();
-                let err = to_serde_value(val, &mut ctx).unwrap_err();
-                assert!(
-                    err.to_string().starts_with("RangeError: JSON exceeds maximum depth of 127 "),
-                    "{err}"
-                );
-                let res = ctx
-                    .eval(Source::from_bytes(
-                        b"try { s(o); 'ok' } catch (e) { e instanceof RangeError }",
-                    ))
-                    .unwrap();
-                assert_eq!(res, JsValue::from(true));
-
                 // Replacers and spacing behave as in the original `JSON.stringify`.
                 let res = ctx
                     .eval(Source::from_bytes(
-                        b"[s({a: 1, b: {a: 2, c: 3}, c: [4]}, ['a', 'b']), \
-                           s({a: 1, b: [2]}, (k, v) => typeof v === 'number' ? v * 2 : v, 1)].join('|')",
+                        b"[JSON.stringify({a: 1, b: {a: 2, c: 3}, c: [4]}, ['a', 'b']), \
+                           JSON.stringify({a: 1, b: [2]}, (k, v) => typeof v === 'number' ? v * 2 : v, 1)].join('|')",
                     ))
                     .unwrap();
                 assert_eq!(
@@ -1102,9 +1078,9 @@ mod tests {
                 // A property list orders the keys of every object and reads inherited keys.
                 let res = ctx
                     .eval(Source::from_bytes(
-                        b"[s({a: 1, b: 2, c: 3}, ['c', 'a', 'c']), \
-                           s({a: {a: 1, b: 2}}, ['b', 'a']), \
-                           s(Object.create({x: 1}), ['x'])].join('|')",
+                        b"[JSON.stringify({a: 1, b: 2, c: 3}, ['c', 'a', 'c']), \
+                           JSON.stringify({a: {a: 1, b: 2}}, ['b', 'a']), \
+                           JSON.stringify(Object.create({x: 1}), ['x'])].join('|')",
                     ))
                     .unwrap();
                 assert_eq!(

@@ -2162,5 +2162,10 @@ mod tests {
                 "{body}: {err}"
             );
         }
+        // A replaced `JSON.stringify` must not make the conversion stringify a deep array.
+        let code = "{ fault: function() {}, result: function() { var a = []; \
+                    for (var i = 0; i < 100000; i++) { a = [a]; } \
+                    JSON.stringify = function() { return a; }; return 1; } }";
+        assert!(try_run_trace(code, None, true).is_err());
     }
 }
