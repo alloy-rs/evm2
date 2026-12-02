@@ -86,7 +86,7 @@ fn is_raw_json(val: &JsValue, ctx: &mut Context) -> JsResult<bool> {
     let Some(json_obj) = json.as_object() else { return Ok(false) };
     let is_raw_json = json_obj.get(js_string!("isRawJSON"), ctx)?;
     let Some(is_raw_json) = is_raw_json.as_callable() else { return Ok(false) };
-    Ok(is_raw_json.call(&json, &[val.clone()], ctx)?.to_boolean())
+    Ok(is_raw_json.call(&json, core::slice::from_ref(val), ctx)?.to_boolean())
 }
 
 /// Attempts to use the global `JSON` object to stringify the given value.
