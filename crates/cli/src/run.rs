@@ -25,7 +25,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const BENCH_CALLER: Address = Address::repeat_byte(0x11);
 const BENCH_TARGET: Address = Address::repeat_byte(0xcc);
@@ -174,7 +174,9 @@ impl RunArgs {
 
         let name = bench_entry.name.as_ref();
         let default_aot_dir = || {
-            default_out_dir(&std::env::temp_dir()).map(|dir| dir.join(relative_path(&bench_name)))
+            Ok::<_, eyre::Report>(
+                default_out_dir(&std::env::temp_dir())?.join(relative_path(&bench_name)?),
+            )
         };
         let mut aot_dir = None;
         let mut pending_jit = None;
@@ -872,22 +874,35 @@ fn read_code_string(contents: &[u8], ext: Option<&str>) -> eyre::Result<Vec<u8>>
 
 /// Returns the `evm2-cli` directory in `temp_dir`, creating it if needed.
 ///
-/// A bare `--load` runs the library found here, so on Unix the directory must belong to the
-/// current user and must not be writable by anyone else.
+/// A bare `--load` runs the library found here, so on Unix the directory must be a real directory
+/// owned by the current user and not writable by anyone else. An existing directory that others
+/// can still read is restricted to `0700`, which also covers the directories beneath it. The
+/// checks run on the opened directory, so a swapped path cannot change what they see; later uses
+/// rely on `temp_dir` being sticky or private, as `/tmp` is.
 fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
     let dir = temp_dir.join("evm2-cli");
     #[cfg(unix)]
     {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        let metadata = std::fs::symlink_metadata(&dir)?;
+        let handle = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)
+            .map_err(|err| {
+                eyre::eyre!("{} must be a real directory, not a symlink: {err}", dir.display())
+            })?;
+        let metadata = handle.metadata()?;
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::geteuid() };
         eyre::ensure!(
-            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
-            "{} must be a directory owned by the current user and not writable by others; \
-             remove it or pass `--out-dir`",
+            metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+            "{} must be owned by the current user and not writable by others; \
+             remove it, set `TMPDIR`, or pass `--load=<path>`",
             dir.display(),
         );
+        if metadata.mode() & 0o077 != 0 {
+            handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(&dir)?;
@@ -895,8 +910,24 @@ fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
 }
 
 /// Returns the normal components of `path`, so that joining it to a directory stays inside it.
-fn relative_path(path: &str) -> PathBuf {
-    Path::new(path).components().filter(|c| matches!(c, Component::Normal(_))).collect()
+///
+/// Fails on `..`, which would make distinct paths share a directory.
+fn relative_path(path: &str) -> eyre::Result<PathBuf> {
+    let path = Path::new(path);
+    eyre::ensure!(
+        !path.components().any(|c| c == Component::ParentDir),
+        "{} must not contain `..`",
+        path.display(),
+    );
+    let relative =
+        path.components().filter(|c| matches!(c, Component::Normal(_))).collect::<PathBuf>();
+    // On Windows, an interior component such as `C:x` re-parses as a drive prefix.
+    eyre::ensure!(
+        relative.components().all(|c| matches!(c, Component::Normal(_))),
+        "{} must not contain a drive prefix",
+        path.display(),
+    );
+    Ok(relative)
 }
 
 #[cfg(test)]
@@ -906,7 +937,7 @@ mod tests {
     use clap::Parser;
 
     #[cfg(unix)]
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn read_code_string_accepts_prefixed_hex() {
@@ -933,9 +964,11 @@ mod tests {
     }
 
     #[test]
-    fn relative_path_drops_root_and_parent_components() {
-        assert_eq!(relative_path("/tmp/a/../b"), Path::new("tmp/a/b"));
-        assert_eq!(relative_path("0x6000"), Path::new("0x6000"));
+    fn relative_path_drops_root_and_rejects_parent_components() {
+        assert_eq!(relative_path("/tmp/a/./b").unwrap(), Path::new("tmp/a/b"));
+        assert_eq!(relative_path("0x6000").unwrap(), Path::new("0x6000"));
+        assert!(relative_path("/tmp/a/../b").is_err());
+        assert!(relative_path("../b").is_err());
     }
 
     #[cfg(unix)]
@@ -949,6 +982,17 @@ mod tests {
 
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(default_out_dir(temp_dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_out_dir_restricts_readable_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("evm2-cli");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(default_out_dir(temp_dir.path()).unwrap(), dir);
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
     }
 
     #[cfg(unix)]
