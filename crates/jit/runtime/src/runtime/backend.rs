@@ -246,6 +246,8 @@ struct BackendState {
     pending_jobs: usize,
     /// The keys whose compile failed, oldest first, which bound the records of failures.
     failed: VecDeque<RuntimeCacheKey>,
+    /// Whether the helper process is stopped.
+    paused: bool,
     /// Monotonically increasing generation counter, bumped on clear/invalidation.
     generation: u64,
     /// Last time an eviction sweep was run.
@@ -264,15 +266,34 @@ impl BackendState {
             Command::ClearPersisted => self.handle_clear_persisted(),
             #[cfg(test)]
             Command::ClearAll => self.handle_clear_all(),
-            Command::Pause => self.workers.pause(),
-            Command::Resume => self.workers.resume(),
+            Command::Pause | Command::Resume => self.apply_pause(),
             Command::Shutdown => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())
     }
 
     fn tick(&mut self) {
+        // A pause or resume signal may have been dropped on a full channel, so the pause depth,
+        // which counts the guards, is what decides.
+        self.apply_pause();
         self.run_eviction_sweep();
+    }
+
+    /// Stops or continues the helper process to match the pause depth.
+    ///
+    /// A caller that waits on compilation, as in blocking mode, never pauses the helper.
+    fn apply_pause(&mut self) {
+        let paused =
+            !self.tier.is_blocking() && self.inner.pause_depth.load(Ordering::Relaxed) != 0;
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.workers.pause();
+        } else {
+            self.workers.resume();
+        }
     }
 
     fn handle_compile_jit(&mut self, req: CompileJitRequest) {
@@ -887,12 +908,14 @@ pub(crate) fn run(
         aot: config.aot,
         pending_jobs: 0,
         failed: VecDeque::new(),
+        paused: false,
         generation: 0,
         last_sweep: now,
     };
 
-    // Sleep no longer than a sweep interval, which a sweep is due after.
-    let tick = sweep_interval.max(Duration::from_millis(1));
+    // Sleep no longer than a sweep interval, which a sweep is due after, nor a second, which a
+    // dropped pause signal waits for.
+    let tick = sweep_interval.min(Duration::from_secs(1)).max(Duration::from_millis(1));
     let shutdown_reason;
 
     loop {
@@ -929,7 +952,7 @@ pub(crate) fn run(
 mod notifier_tests {
     use super::*;
     use crate::runtime::{BackendShared, stats::RuntimeStats};
-    use evm2::SpecId;
+    use evm2::{SpecId, tier::Tier2Compile};
     use std::sync::atomic::{AtomicU32, AtomicUsize};
 
     /// Creates backend state without starting compiler workers.
@@ -957,6 +980,7 @@ mod notifier_tests {
             aot: false,
             pending_jobs: 0,
             failed: VecDeque::new(),
+            paused: false,
             generation: 0,
             last_sweep: Instant::now(),
         }
@@ -1065,6 +1089,27 @@ mod notifier_tests {
         assert_eq!(state.inner.jobs.get(&key).as_deref(), Some(&JobPhase::Working));
         assert_eq!(stale_rx.try_recv(), Ok(()));
         assert_eq!(waiter_rx.try_recv(), Err(chan::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn the_pause_depth_decides_when_a_signal_is_lost() {
+        let mut state = new_state(TierConfig::reth());
+        assert!(!state.paused);
+        // A guard exists, and its pause signal never arrived.
+        state.inner.pause_depth.store(1, Ordering::Relaxed);
+        state.tick();
+        assert!(state.paused);
+        // The last guard dropped, and its resume signal never arrived.
+        state.inner.pause_depth.store(0, Ordering::Relaxed);
+        state.tick();
+        assert!(!state.paused);
+
+        // A caller that waits on compilation never pauses the helper.
+        let mut blocking =
+            new_state(TierConfig { tier2_compile: Tier2Compile::Blocking, ..TierConfig::reth() });
+        blocking.inner.pause_depth.store(1, Ordering::Relaxed);
+        blocking.tick();
+        assert!(!blocking.paused);
     }
 
     #[test]
