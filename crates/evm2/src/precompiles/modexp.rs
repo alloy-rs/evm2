@@ -88,16 +88,16 @@ fn modexp_big(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Vec<u8> {
                 }
 
                 let limbs = slice::from_raw_parts_mut(
-                    gmp::mpz_limbs_write(self.as_mut_ptr(), len as _),
+                    gmp::mpz_limbs_write(self.as_mut_ptr(), len as _).cast::<MaybeUninit<_>>(),
                     len,
                 );
                 for (limb, chunk) in limbs.iter_mut().zip(chunks.iter().rev()) {
-                    *limb = gmp::limb_t::from_be_bytes(*chunk);
+                    limb.write(gmp::limb_t::from_be_bytes(*chunk));
                 }
                 if !head.is_empty() {
                     let mut chunk = [0; LIMB_BYTES];
                     chunk[LIMB_BYTES - head.len()..].copy_from_slice(head);
-                    limbs[len - 1] = gmp::limb_t::from_be_bytes(chunk);
+                    limbs[len - 1].write(gmp::limb_t::from_be_bytes(chunk));
                 }
                 gmp::mpz_limbs_finish(self.as_mut_ptr(), len as _);
             }
