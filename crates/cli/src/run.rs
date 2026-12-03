@@ -901,7 +901,7 @@ fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
         eyre::ensure!(
             metadata.uid() == uid && metadata.mode() & 0o022 == 0,
             "{} must be owned by the current user and not writable by others; \
-             remove it, set `TMPDIR`, or pass `--load=<path>`",
+             remove it or set `TMPDIR`",
             dir.display(),
         );
         if metadata.mode() & 0o077 != 0 {
@@ -960,8 +960,10 @@ mod tests {
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
         assert_eq!(default_out_dir(temp_dir.path()).unwrap(), dir);
 
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(default_out_dir(temp_dir.path()).is_err());
+        for mode in [0o777, 0o770, 0o707] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(default_out_dir(temp_dir.path()).is_err(), "{mode:o}");
+        }
     }
 
     #[cfg(unix)]
