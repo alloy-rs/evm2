@@ -11,6 +11,10 @@ use crate::{
 use crate::interpreter::sx::{self, SxConfig};
 
 core::cfg_select! {
+    all(tco, feature = "tos") => {
+        mod tco_tos;
+        use tco_tos as imp;
+    }
     tco => {
         mod tco;
         use tco as imp;
