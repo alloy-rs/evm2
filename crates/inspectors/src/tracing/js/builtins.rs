@@ -1,6 +1,9 @@
 //! Builtin functions
 
-use crate::tracing::{js::bindings::type_error, types::CallKind};
+use crate::tracing::{
+    js::bindings::{to_int64, type_error},
+    types::CallKind,
+};
 use alloc::{borrow::Cow, format, rc::Rc, vec::Vec};
 use alloy_primitives::{Address, B256, FixedBytes, U256, hex};
 use boa_engine::{
@@ -147,16 +150,20 @@ BigInt.prototype.minus = BigInt.prototype.subtract;
     Ok(())
 }
 
-/// Converts an array, hex string or Uint8Array to a byte array.
+/// Converts an array or Uint8Array to a byte array.
+///
+/// Strings are rejected, as geth does when its `allowString` flag is false.
 pub(crate) fn bytes_from_value(val: JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
     if let Some(obj) = val.as_object() {
-        if obj.is::<TypedArray>() {
-            let array: JsTypedArray = JsTypedArray::from_object(obj)?;
-            if array.kind() == Some(TypedArrayKind::Uint8)
-                && let Some(bytes) = uint8_array_bytes(&array, context)?
+        if let Some(kind) = obj.downcast_ref::<TypedArray>().map(|array| array.kind()) {
+            if kind == TypedArrayKind::Uint8
+                && let Ok(bytes) = JsUint8Array::from_object(obj.clone())?.to_vec(context)
             {
                 return Ok(bytes);
             }
+            // Other element types need numeric conversion. Detached and out-of-bounds views
+            // retain the indexed path's empty result.
+            let array = JsTypedArray::from_object(obj)?;
             let len = array.length(context)?;
             let mut buf = Vec::with_capacity(len);
             for i in 0..len {
@@ -170,9 +177,6 @@ pub(crate) fn bytes_from_value(val: JsValue, context: &mut Context) -> JsResult<
                 JsNativeError::typ().with_message("ArrayBuffer was already detached")
             })?;
             return Ok(buf);
-        } else if obj.is::<JsString>() {
-            let js_string = obj.downcast_ref::<JsString>().unwrap();
-            return hex_decode_js_string(js_string.borrow());
         } else if obj.is_array() {
             let array = JsArray::from_object(obj)?;
             let len = array.length(context)?;
@@ -185,30 +189,20 @@ pub(crate) fn bytes_from_value(val: JsValue, context: &mut Context) -> JsResult<
         }
     }
 
+    Err(type_error("invalid buffer type".into()))
+}
+
+/// Converts a hex string, or any value [`bytes_from_value`] accepts, to a byte array.
+pub(crate) fn bytes_or_hex_from_value(val: JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
     if let Some(js_string) = val.as_string() {
         return hex_decode_js_string(&js_string);
     }
-
-    Err(type_error(format!("invalid buffer type: {}", val.type_of())))
-}
-
-/// Copies the viewed bytes of a `Uint8Array` directly out of its buffer.
-///
-/// Returns `None` if the buffer is not a plain, attached `ArrayBuffer`, in which case the caller
-/// falls back to reading the elements one by one.
-fn uint8_array_bytes(array: &JsTypedArray, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
-    let Some(buffer) = array.buffer(context)?.as_object() else {
-        return Ok(None);
-    };
-    let Ok(buffer) = JsArrayBuffer::from_object(buffer) else {
-        return Ok(None);
-    };
-    let offset = array.byte_offset(context)?;
-    let len = array.byte_length(context)?;
-    let Some(data) = buffer.data() else {
-        return Ok(None);
-    };
-    Ok(data.get(offset..offset + len).map(<[u8]>::to_vec))
+    if let Some(obj) = val.as_object()
+        && let Some(js_string) = obj.downcast_ref::<JsString>()
+    {
+        return hex_decode_js_string(js_string.borrow());
+    }
+    bytes_from_value(val, context)
 }
 
 /// Converts a buffer type value to an address, see [`bytes_from_value`] and [`bytes_to_address`].
@@ -292,11 +286,8 @@ pub(crate) fn bytes_to_b256(bytes: &[u8]) -> B256 {
 /// Converts a slice of bytes to a fixed-size array.
 ///
 /// If the slice is larger than the array size, it will be trimmed from the left.
-pub(crate) fn bytes_to_fb<const N: usize>(mut bytes: &[u8]) -> FixedBytes<N> {
-    if bytes.len() > N {
-        bytes = &bytes[bytes.len() - N..];
-    }
-    FixedBytes::left_padding_from(bytes)
+pub(crate) fn bytes_to_fb<const N: usize>(bytes: &[u8]) -> FixedBytes<N> {
+    FixedBytes::left_padding_from(&bytes[bytes.len().saturating_sub(N)..])
 }
 
 /// Converts a U256 to a Boa bigint value.
@@ -340,11 +331,11 @@ pub(crate) fn to_contract2(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
     let initcode = args.get_or_undefined(2).clone();
 
     // Convert the sender's address to a byte buffer and then to an Address
-    let buf = bytes_from_value(from, ctx)?;
+    let buf = bytes_or_hex_from_value(from, ctx)?;
     let addr = bytes_to_address(&buf);
 
     // Convert the initcode to a byte buffer
-    let code_buf = bytes_from_value(initcode, ctx)?;
+    let code_buf = bytes_or_hex_from_value(initcode, ctx)?;
 
     // Compute the contract address
     let contract_addr = addr.create2_from_code(salt, code_buf);
@@ -363,10 +354,10 @@ pub(crate) fn to_contract2(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
 pub(crate) fn to_contract(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     // Extract the sender's address and nonce from the arguments
     let from = args.get_or_undefined(0).clone();
-    let nonce = args.get_or_undefined(1).to_number(ctx)? as u64;
+    let nonce = to_int64(args.get_or_undefined(1), ctx)? as u64;
 
     // Convert the sender's address to a byte buffer and then to an Address
-    let buf = bytes_from_value(from, ctx)?;
+    let buf = bytes_or_hex_from_value(from, ctx)?;
     let addr = bytes_to_address(&buf);
 
     // Compute the contract address
@@ -379,7 +370,7 @@ pub(crate) fn to_contract(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
 /// Converts a buffer type to an address
 pub(crate) fn to_address(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let val = args.get_or_undefined(0).clone();
-    let buf = bytes_from_value(val, ctx)?;
+    let buf = bytes_or_hex_from_value(val, ctx)?;
     let address = bytes_to_address(&buf);
     address_to_uint8_array_value(address, ctx)
 }
@@ -387,7 +378,7 @@ pub(crate) fn to_address(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
 /// Converts a buffer type to a word
 pub(crate) fn to_word(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let val = args.get_or_undefined(0).clone();
-    let buf = bytes_from_value(val, ctx)?;
+    let buf = bytes_or_hex_from_value(val, ctx)?;
     let hash = bytes_to_b256(&buf);
     to_uint8_array_value(hash, ctx)
 }
@@ -459,7 +450,7 @@ impl PrecompileList {
         let is_precompiled = NativeFunction::from_copy_closure_with_captures(
             move |_this, args, precompiles, ctx| {
                 let val = args.get_or_undefined(0).clone();
-                let buf = bytes_from_value(val, ctx)?;
+                let buf = bytes_or_hex_from_value(val, ctx)?;
                 let addr = bytes_to_address(&buf);
                 let precompiles = RefCell::borrow(&precompiles.0);
                 Ok(precompiles.as_ref().is_some_and(|list| list.is_warm(&addr)).into())
@@ -584,9 +575,30 @@ mod tests {
     #[test]
     fn test_to_hex() {
         let mut ctx = Context::default();
-        let value = JsValue::from(js_string!("0xdeadbeef"));
+        let value = ctx.eval(Source::from_bytes("[0xde, 0xad, 0xbe, 0xef]")).unwrap();
         let result = to_hex(&JsValue::undefined(), &[value], &mut ctx).unwrap();
         assert_eq!(result.to_string(&mut ctx).unwrap().to_std_string().unwrap(), "0xdeadbeef");
+    }
+
+    #[test]
+    fn uint8_reads_respect_the_view_and_buffer_state() {
+        let mut ctx = Context::default();
+        for constructor in ["ArrayBuffer", "SharedArrayBuffer"] {
+            let source = format!(
+                "{{ const a = new Uint8Array(new {constructor}(4)); a.set([1,2,3,4]); a.subarray(1,3) }}"
+            );
+            let value = ctx.eval(Source::from_bytes(&source)).unwrap();
+            assert_eq!(bytes_from_value(value, &mut ctx).unwrap(), [2, 3]);
+        }
+
+        let buffer = JsArrayBuffer::new(4, &mut ctx).unwrap();
+        let view = JsUint8Array::from_array_buffer(buffer.clone(), &mut ctx).unwrap();
+        buffer.detach(&JsValue::undefined()).unwrap();
+        assert!(bytes_from_value(view.into(), &mut ctx).unwrap().is_empty());
+
+        let source = "{ const b = new ArrayBuffer(4,{maxByteLength:8}); const a = new Uint8Array(b,2,2); b.resize(1); a }";
+        let value = ctx.eval(Source::from_bytes(source)).unwrap();
+        assert!(bytes_from_value(value, &mut ctx).unwrap().is_empty());
     }
 
     #[test]
@@ -659,6 +671,67 @@ mod tests {
             addr.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
             "0x8a0d8a428b30200a296dfbe693310e5d6d2c64c5"
         );
+    }
+
+    #[test]
+    fn test_string_arguments_follow_geth() {
+        let mut ctx = Context::default();
+        register_builtins(&mut ctx).unwrap();
+
+        // Geth's `toHex` and `slice` read their buffer with `allowString` false.
+        for script in [
+            "toHex('0xdeadbeef')",
+            "toHex(new String('0xdeadbeef'))",
+            "slice('0xdeadbeef', 0, 2)",
+            "slice(new String('0xdeadbeef'), 0, 2)",
+            "toHex(1)",
+        ] {
+            let err = ctx.eval(Source::from_bytes(script)).unwrap_err();
+            assert_eq!(err.as_native().unwrap().message(), "invalid buffer type", "{script}");
+        }
+
+        // The other builtins read theirs with `allowString` true.
+        let salt = "'0xdead4a17'";
+        for (script, expected) in [
+            ("toHex(toWord('0xdeadbeef')).slice(-8)", "deadbeef"),
+            ("toHex(toWord(new String('0xdeadbeef'))).slice(-8)", "deadbeef"),
+            ("toHex(toAddress('0xdeadbeef')).slice(-8)", "deadbeef"),
+            ("toHex(toContract('0xdeadbeef', 0))", "0xe8279be14e9fe2ad2d8e52e42ca96fb33a813bbe"),
+            (
+                &format!("toHex(toContract2('0xdeadbeef', {salt}, '0xdeadbeef'))"),
+                "0x8a0d8a428b30200a296dfbe693310e5d6d2c64c5",
+            ),
+        ] {
+            let result = ctx.eval(Source::from_bytes(script)).unwrap();
+            let result = result.to_string(&mut ctx).unwrap().to_std_string().unwrap();
+            assert!(result.ends_with(expected), "{script}: {result}");
+        }
+    }
+
+    #[test]
+    fn test_to_contract_nonce_wraps_like_geth() {
+        let mut ctx = Context::default();
+        register_builtins(&mut ctx).unwrap();
+        let from = Address::from(hex!("00000000000000000000000000000000deadbeef"));
+
+        // Goja converts a `uint` argument through `int64`: negatives wrap, fractions truncate and
+        // values outside the `int64` range become `i64::MIN`.
+        for (nonce, expected) in [
+            ("-1", u64::MAX),
+            ("-2.9", u64::MAX - 1),
+            ("2.9", 2),
+            ("3n", 3),
+            ("NaN", 0),
+            ("Infinity", 0),
+            ("1e30", 1 << 63),
+            ("-1e30", 1 << 63),
+            ("2 ** 63", 1 << 63),
+        ] {
+            let script = format!("toHex(toContract('0xdeadbeef', {nonce}))");
+            let result = ctx.eval(Source::from_bytes(script.as_str())).unwrap();
+            let result = result.to_string(&mut ctx).unwrap().to_std_string().unwrap();
+            assert_eq!(result, from.create(expected).to_string().to_lowercase(), "{nonce}");
+        }
     }
 
     #[test]

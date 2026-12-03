@@ -4,8 +4,8 @@ use crate::{
     opcode::immediate_size,
     tracing::{
         types::{
-            CallKind, CallTraceNode, CallTraceStepExtra, RecordedMemory, SelfdestructTrace,
-            StepDelta, StorageChange, StorageChangeReason, TraceMemberOrder,
+            CallKind, CallTraceNode, CallTraceStepExtra, OpNaming, RecordedMemory,
+            SelfdestructTrace, StepDelta, StorageChange, StorageChangeReason, TraceMemberOrder,
         },
         utils::step_cost,
     },
@@ -69,11 +69,32 @@ pub use writer::{TraceWriter, TraceWriterConfig};
 #[allow(dead_code)]
 pub mod js;
 
+mod top_call;
+
+// Keep selection of the RPC-only recorder out of the general inspector's call and step hooks.
+macro_rules! call_tracer_hook {
+    ($insp:ident, $only_root:expr, $ty:ty, inspector_config()) => {{
+        // Both paths select the same step hooks, including when a byte limit can halt execution.
+        let _ = $only_root;
+        evm2::Inspector::<$ty>::inspector_config($insp)
+    }};
+    ($insp:ident, $only_root:expr, $ty:ty, $hook:ident($($arg:expr),*)) => {
+        if $insp.rpc_only && $only_root {
+            evm2::Inspector::<$ty>::$hook(&mut crate::tracing::top_call::TopCall($insp), $($arg),*)
+        } else {
+            evm2::Inspector::<$ty>::$hook($insp, $($arg),*)
+        }
+    };
+}
+
 mod mux;
 pub use mux::{Error as MuxError, MuxInspector};
 
 mod debug;
-pub use debug::{DebugInspector, DebugInspectorError};
+pub use debug::{DebugInspector, DebugInspectorError, DebugTrace, StructLogMode};
+
+mod raw_struct_log;
+pub use raw_struct_log::{RawDefaultFrame, RawStructLogInspector};
 
 /// An inspector that collects call traces.
 ///
@@ -83,10 +104,12 @@ pub use debug::{DebugInspector, DebugInspectorError};
 /// The [TracingInspector] keeps track of everything by:
 ///   1. start tracking steps/calls on [Inspector::step] and [Inspector::call]
 ///   2. complete steps/calls on [Inspector::step_end] and [Inspector::call_end]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TracingInspector {
     /// Configures what and how the inspector records traces.
     config: TracingInspectorConfig,
+    /// Debug-only recorder that can skip frames outside the requested RPC result.
+    rpc_only: bool,
     /// Tracks retained and copied trace bytes.
     budget: TraceBudget,
     /// Records all call traces
@@ -121,10 +144,38 @@ pub struct TracingInspector {
     precompiles: Option<PrewarmSet>,
 }
 
+impl Default for TracingInspector {
+    fn default() -> Self {
+        Self::new(TracingInspectorConfig::default())
+    }
+}
+
 impl TracingInspector {
-    /// Returns a new instance for the given config
+    /// Returns a new instance for the given config.
     pub fn new(config: TracingInspectorConfig) -> Self {
-        Self { config, ..Default::default() }
+        Self::with_arena(config, false, CallTraceArena::default())
+    }
+
+    fn for_rpc_root(config: TracingInspectorConfig) -> Self {
+        let traces = CallTraceArena { arena: alloc::vec![CallTraceNode::default()] };
+        Self::with_arena(config, true, traces)
+    }
+
+    fn with_arena(config: TracingInspectorConfig, rpc_only: bool, traces: CallTraceArena) -> Self {
+        Self {
+            config,
+            rpc_only,
+            traces,
+            budget: TraceBudget::default(),
+            trace_stack: Vec::new(),
+            log_count: 0,
+            step_stack: Vec::new(),
+            recorded_steps: 0,
+            spec_id: None,
+            features: EvmFeatures::default(),
+            reusable_step_vecs: Vec::new(),
+            precompiles: None,
+        }
     }
 
     /// Configures the byte budget for recorded trace data.
@@ -165,6 +216,7 @@ impl TracingInspector {
             features,
             precompiles,
             // kept
+            rpc_only: _,
             config,
             budget,
             reusable_step_vecs,
@@ -172,7 +224,8 @@ impl TracingInspector {
 
         // if we record steps we can reuse the individual calltracestep vecs
         if config.record_steps {
-            for node in traces.nodes_mut() {
+            // Pop buffers in call order next time, so the root gets its own capacity back.
+            for node in traces.nodes_mut().iter_mut().rev() {
                 // move out and store the reusable steps vec
                 let mut steps = mem::take(&mut node.trace.steps);
                 // ensure steps are cleared
@@ -207,6 +260,7 @@ impl TracingInspector {
 
     /// Returns a mutable reference to the config of the inspector.
     pub const fn config_mut(&mut self) -> &mut TracingInspectorConfig {
+        self.rpc_only = false;
         &mut self.config
     }
 
@@ -215,6 +269,7 @@ impl TracingInspector {
         &mut self,
         f: impl FnOnce(TracingInspectorConfig) -> TracingInspectorConfig,
     ) {
+        self.rpc_only = false;
         self.config = f(self.config);
     }
 
@@ -308,12 +363,7 @@ impl TracingInspector {
     /// tracer's `includePrecompiles` option says.
     #[inline]
     pub fn into_flat_call_builder(self, config: &FlatCallConfig) -> ParityTraceBuilder {
-        let exclusion = if config.include_precompiles.unwrap_or_default() {
-            PrecompileExclusion::None
-        } else {
-            PrecompileExclusion::CallAndStaticCall
-        };
-        ParityTraceBuilder::new(self.traces.arena, exclusion)
+        ParityTraceBuilder::new(self.traces.arena, PrecompileExclusion::for_flat_call(config))
     }
 
     /// Consumes the Inspector and returns a [GethTraceBuilder].
@@ -410,9 +460,10 @@ impl TracingInspector {
     /// # Panics
     ///
     /// This expects an existing trace [Self::start_trace_on_call]
-    fn fill_trace_on_call_end<E>(&mut self, result: &MessageResultExt<E>) {
+    fn fill_trace_on_call_end<E>(&mut self, destination: Address, result: &MessageResultExt<E>) {
         let TraceStackEntry { trace_idx, log_count } = self.pop_trace();
-        let trace = &mut self.traces.arena[trace_idx].trace;
+        let node = &mut self.traces.arena[trace_idx];
+        let trace = &mut node.trace;
 
         trace.gas_used = result.gas.spent();
         trace.gas_refund_counter = result.gas.refunded().max(0) as u64;
@@ -429,6 +480,16 @@ impl TracingInspector {
         if let Some(address) = result.created_address {
             trace.address = address;
         }
+        // The exit hook sees the destination after every inspector's entry hook has run.
+        if node.execution_address() != destination {
+            node.execution_address_override = Some(destination);
+        }
+    }
+
+    /// Whether the byte budget and step limit allow recording another step.
+    fn within_step_limits(&self) -> bool {
+        !self.budget.exceeded()
+            && self.config.step_limit.is_none_or(|limit| self.recorded_steps < limit.get())
     }
 
     /// Starts tracking a step
@@ -450,9 +511,8 @@ impl TracingInspector {
         // The step record is charged before any of its byte buffers, so the budget bounds the
         // number of steps even when they copy no memory, as with a parity `vmTrace` of a tight
         // loop.
-        let record = !self.budget.exceeded()
+        let record = self.within_step_limits()
             && self.config.should_record_opcode(op)
-            && self.config.step_limit.is_none_or(|limit| self.recorded_steps < limit.get())
             && self.budget.reserve(self.step_record_size(op, interp));
         if !record {
             // Push a sentinel so that the upcoming `step_end` stays paired with this step.
@@ -499,8 +559,7 @@ impl TracingInspector {
             Bytes::new()
         };
 
-        let frame_refunded = interp.gas().refunded();
-        let refunded = interp.host().tx_refunded(frame_refunded).max(0) as u64;
+        let refunded = step_refund_counter(interp);
 
         let mut immediate_bytes = None;
         if self.config.record_immediate_bytes {
@@ -516,7 +575,7 @@ impl TracingInspector {
 
         // A step that halts on the budget never runs, so it records no access.
         let storage_change = if self.config.record_state_diff && !self.budget.halts() {
-            storage_change(interp, op.get())
+            storage_change(interp, op.get()).map(Box::new)
         } else {
             None
         };
@@ -526,6 +585,7 @@ impl TracingInspector {
             // A larger `pc` needs more than 4 GiB of bytecode.
             pc: u32::try_from(interp.pc()).unwrap_or(u32::MAX),
             op,
+            op_naming: OpNaming::new(interp, op),
             stack,
             memory,
             gas_remaining: interp.gas().remaining(),
@@ -603,7 +663,7 @@ impl TracingInspector {
             + (stack_words + push_words) * size_of::<U256>()
     }
 
-    /// Records the gas a call or create step has charged, when its message starts.
+    /// Records the gas and state gas a call or create step has charged, when its message starts.
     ///
     /// Invoked on [Inspector::call] and [Inspector::create], where the parent has charged the step,
     /// including the gas forwarded to the child, and the child has not returned any gas yet. A
@@ -612,10 +672,13 @@ impl TracingInspector {
     fn finish_step_charge<T: EvmTypes>(&mut self, interp: &Interpreter<'_, '_, T>, forwarded: u64) {
         // The step's own message is the first one it starts; a precompile may start more.
         if let Some(pending) = self.step_stack.last_mut()
-            && pending.gas_after_charge.is_none()
+            && pending.after_charge.is_none()
         {
-            pending.gas_after_charge =
-                Some(interp.gas().remaining_excluding_state_spill().saturating_add(forwarded));
+            let gas = interp.gas();
+            pending.after_charge = Some(ChargedGas {
+                gas: gas.remaining_excluding_state_spill().saturating_add(forwarded),
+                state_gas_spent: gas.state_gas_spent(),
+            });
         }
     }
 
@@ -624,13 +687,8 @@ impl TracingInspector {
     /// Invoked on [Inspector::step_end].
     #[cold]
     fn fill_step_on_step_end<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>) {
-        let Some(PendingStep {
-            trace_idx,
-            step_idx,
-            gas_before,
-            state_gas_spent,
-            gas_after_charge,
-        }) = self.step_stack.pop()
+        let Some(PendingStep { trace_idx, step_idx, gas_before, state_gas_spent, after_charge }) =
+            self.step_stack.pop()
         else {
             return;
         };
@@ -667,9 +725,9 @@ impl TracingInspector {
         // forwarded by a call and excludes it for a create. Any other step is charged when it
         // ends. State gas that spills into the remaining gas is not part of the cost.
         let result = interp.result();
-        step.gas_cost = match gas_after_charge {
+        step.gas_cost = match after_charge {
             Some(after) if result != Err(InstrStop::ReentrancySentryOOG) => {
-                gas_before.saturating_sub(after)
+                gas_before.saturating_sub(after.gas)
             }
             _ => step_cost(
                 result,
@@ -677,7 +735,12 @@ impl TracingInspector {
                 gas_before.saturating_sub(interp.gas().remaining_excluding_state_spill()),
             ),
         };
-        let state_gas_delta = interp.gas().state_gas_spent().saturating_sub(state_gas_spent);
+        // The state gas cost of a call or create step leaves out the state gas of its child and
+        // the refill of its own charge when the child fails, like geth and
+        // ethereum/execution-apis#852.
+        let state_gas_after = after_charge
+            .map_or_else(|| interp.gas().state_gas_spent(), |after| after.state_gas_spent);
+        let state_gas_delta = state_gas_after.saturating_sub(state_gas_spent);
         if step.state_gas_reservoir.is_some() && state_gas_delta != 0 {
             step.extra.get_or_insert_default().state_gas_cost = Some(state_gas_delta);
         }
@@ -738,7 +801,7 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
         // exceeded, which any hook can cause.
         let steps = if self.budget.can_halt() {
             OpcodeSet::ALL
-        } else if self.config.record_steps {
+        } else if self.config.record_steps && self.within_step_limits() {
             self.config.record_opcodes_filter.unwrap_or(OpcodeSet::ALL)
         } else {
             OpcodeSet::EMPTY
@@ -837,10 +900,10 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
     fn call_end(
         &mut self,
         _interp: &mut Interpreter<'_, '_, T>,
-        _message: &Message<T>,
+        message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        self.fill_trace_on_call_end(result);
+        self.fill_trace_on_call_end(message.destination, result);
     }
 
     fn create(
@@ -878,10 +941,10 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
     fn create_end(
         &mut self,
         _interp: &mut Interpreter<'_, '_, T>,
-        _message: &Message<T>,
+        message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        self.fill_trace_on_call_end(result);
+        self.fill_trace_on_call_end(message.destination, result);
     }
 
     fn selfdestruct(
@@ -950,11 +1013,17 @@ impl From<alloy_rpc_types_eth::TransactionInfo> for TransactionContext {
     }
 }
 
+/// The transaction-wide refund visible at the start of an opcode.
+fn step_refund_counter<T: EvmTypes>(interp: &mut Interpreter<'_, '_, T>) -> u64 {
+    let frame_refunded = interp.gas().refunded();
+    interp.host().tx_refunded(frame_refunded).max(0) as u64
+}
+
 /// Returns the storage access an SLOAD or SSTORE is about to make, read before the opcode runs.
 fn storage_change<T: EvmTypes>(
     interp: &mut Interpreter<'_, '_, T>,
     op: u8,
-) -> Option<Box<StorageChange>> {
+) -> Option<StorageChange> {
     let (key, value, reason) = match (op, interp.stack().as_slice()) {
         (op::SLOAD, [.., key]) => (*key, None, StorageChangeReason::SLOAD),
         (op::SSTORE, [.., value, key]) => (*key, Some(*value), StorageChangeReason::SSTORE),
@@ -963,10 +1032,10 @@ fn storage_change<T: EvmTypes>(
     let address = interp.message().destination;
     // A database error leaves the record empty: an opcode that reads the slot fails on it too.
     let current = interp.host().state_mut().storage_slot_untracked(&address, &key).ok()?;
-    Some(Box::new(match value {
+    Some(match value {
         Some(value) => StorageChange { key, value, had_value: Some(current), reason },
         None => StorageChange { key, value: current, had_value: None, reason },
-    }))
+    })
 }
 
 /// Returns the memory range whose contents after execution the opcode reports, derived from its
@@ -1006,6 +1075,11 @@ struct TraceStackEntry {
     log_count: usize,
 }
 
+impl TraceStackEntry {
+    /// Checkpoint for a hidden descendant with no entry in the arena.
+    const HIDDEN: usize = usize::MAX;
+}
+
 /// A step waiting for `step_end`.
 #[derive(Clone, Copy, Debug)]
 struct PendingStep {
@@ -1015,15 +1089,25 @@ struct PendingStep {
     gas_before: u64,
     /// The state gas spent when the step started.
     state_gas_spent: i64,
-    /// The same measure once a call or create step charged everything it charges before its
+    /// The same measures once a call or create step charged everything it charges before its
     /// message starts.
-    gas_after_charge: Option<u64>,
+    after_charge: Option<ChargedGas>,
 }
 
 impl PendingStep {
     const fn new(trace_idx: usize, step_idx: usize, gas_before: u64, state_gas_spent: i64) -> Self {
-        Self { trace_idx, step_idx, gas_before, state_gas_spent, gas_after_charge: None }
+        Self { trace_idx, step_idx, gas_before, state_gas_spent, after_charge: None }
     }
+}
+
+/// The gas measures of a [`PendingStep`] once a call or create step charged everything it
+/// charges before its message starts.
+#[derive(Clone, Copy, Debug)]
+struct ChargedGas {
+    /// The remaining gas plus spilled state gas, with the gas forwarded to a call given back.
+    gas: u64,
+    /// The state gas spent.
+    state_gas_spent: i64,
 }
 
 #[cfg(test)]
