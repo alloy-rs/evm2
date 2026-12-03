@@ -489,21 +489,29 @@ impl<'a, 'db> AccountHandle<'a, 'db> {
     /// Loads the account's bytecode, reading it from the backing database by code hash when it is
     /// not already cached in the overlay.
     ///
+    /// The code read from the database is cached in the overlay, so later loads in the
+    /// transaction skip the database. The cache is keyed by the unchanged code hash, so it records
+    /// no change.
+    ///
     /// Returns empty bytecode when the account is absent or has the empty code hash.
     #[inline]
     pub fn load_code(&mut self) -> DbResult<Bytecode> {
-        let Some(account) = self.tracked.present.as_ref() else {
+        let Some(account) = self.tracked.present.as_mut() else {
             return Ok(Bytecode::default());
         };
         if account.is_empty_code_hash() {
             return Ok(Bytecode::default());
         }
         let code_hash = account.code_hash;
-        let code = match account.code.as_ref() {
-            Some(code) if !code.is_empty() => code.clone(),
-            _ => self.inner.database.get_code_by_hash(&code_hash)?,
-        };
+        if let Some(code) = account.code.as_ref()
+            && !code.is_empty()
+        {
+            code.seed_hash(code_hash);
+            return Ok(code.clone());
+        }
+        let code = self.inner.database.get_code_by_hash(&code_hash)?;
         code.seed_hash(code_hash);
+        account.code = Some(code.clone());
         Ok(code)
     }
 
