@@ -1094,3 +1094,104 @@ fn raw_logs_within(db: &InMemoryDB, tx: &TxEnv, bytes: usize) -> Vec<String> {
         serde_json::from_str::<Vec<&serde_json::value::RawValue>>(frame.struct_logs.get()).unwrap();
     logs.iter().map(|log| log.get().to_owned()).collect()
 }
+
+/// Counts the callbacks requested by the tracer without requesting any itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StepHookCounter {
+    steps: u64,
+    step_ends: u64,
+}
+
+impl Inspector<BaseEvmTypes> for StepHookCounter {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps()
+    }
+
+    fn step(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.steps += 1;
+    }
+
+    fn step_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.step_ends += 1;
+    }
+}
+
+/// Traces a cheap loop, optionally reached through a call after the recording limit.
+fn trace_loop_with_step_count(
+    mode: StructLogMode,
+    config: GethDefaultTracingOptions,
+    limits: TraceLimits,
+    nested: bool,
+) -> (Value, StepHookCounter, OpcodeSet) {
+    let looping = hex!("5b5f56").to_vec();
+    let code = if nested { call(op::CALL, LOOPER, ALL_GAS) } else { looping.clone() };
+    let mut db = db_with(code);
+    db.insert_account_info(
+        &Address::with_last_byte(LOOPER),
+        AccountInfo::default().with_code(Bytecode::new_raw(looping.into())),
+    );
+    let opts = GethDebugTracingOptions { config, ..Default::default() };
+    let inspector =
+        DebugInspector::new_with_struct_log_mode(opts, mode).unwrap().with_limits(limits);
+    let mut inspectors = (inspector, StepHookCounter::default());
+    let mut evm = Context::mainnet()
+        .with_db(db)
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::OSAKA)
+        .build_mainnet_with_inspector(&mut inspectors);
+    let tx = call_contract();
+    let result = evm.inspect_tx(tx.clone()).unwrap();
+    let (ctx, (inspector, counter)) = evm.ctx_inspector();
+    let block = *ctx.block();
+    let trace =
+        inspector.get_trace(None, &tx.envelope(), &block, &result.tx_result, ctx.db_mut()).unwrap();
+    let trace = serde_json::to_value(trace).unwrap();
+    let steps = Inspector::<BaseEvmTypes>::inspector_config(inspector).steps();
+    eprintln!(
+        "{mode:?}, nested={nested}: hooks={counter:?}, requested={steps:?}, recorded_logs={}",
+        trace["structLogs"].as_array().unwrap().len()
+    );
+    (trace, *counter, steps)
+}
+
+#[test]
+fn raw_struct_logs_stop_requesting_steps_after_geth_limit() {
+    let config = GethDefaultTracingOptions { limit: Some(1), ..Default::default() };
+    let (typed, typed_hooks, typed_steps) =
+        trace_loop_with_step_count(StructLogMode::Typed, config, TraceLimits::default(), true);
+    let (raw, raw_hooks, raw_steps) =
+        trace_loop_with_step_count(StructLogMode::Raw, config, TraceLimits::default(), true);
+
+    assert_eq!(raw, typed);
+    assert_eq!(typed_steps, OpcodeSet::EMPTY);
+    assert_eq!(raw_hooks, typed_hooks);
+    assert_eq!(raw_steps, OpcodeSet::EMPTY);
+}
+
+#[test]
+fn raw_struct_logs_stop_requesting_steps_after_skip_budget() {
+    let limits = TraceLimits::default()
+        .set_max_recorded_bytes(Some(0))
+        .set_behavior(TraceLimitBehavior::Skip);
+    let (typed, typed_hooks, typed_steps) =
+        trace_loop_with_step_count(StructLogMode::Typed, Default::default(), limits, true);
+    let (raw, raw_hooks, raw_steps) =
+        trace_loop_with_step_count(StructLogMode::Raw, Default::default(), limits, true);
+
+    assert_eq!(raw, typed);
+    assert_eq!(typed_steps, OpcodeSet::EMPTY);
+    assert_eq!(raw_hooks, typed_hooks);
+    assert_eq!(raw_steps, OpcodeSet::EMPTY);
+}
+
+#[test]
+fn struct_log_limits_do_not_disable_steps_mid_frame() {
+    let config = GethDefaultTracingOptions { limit: Some(1), ..Default::default() };
+    let (typed, typed_hooks, _) =
+        trace_loop_with_step_count(StructLogMode::Typed, config, TraceLimits::default(), false);
+    let (raw, raw_hooks, _) =
+        trace_loop_with_step_count(StructLogMode::Raw, config, TraceLimits::default(), false);
+
+    assert_eq!(raw, typed);
+    assert_eq!(raw_hooks, typed_hooks);
+    assert!(typed_hooks.steps > 100_000);
+}
