@@ -831,6 +831,7 @@ impl BackendState {
         if transient && !mem::replace(&mut entry.transient_failed, true) {
             entry.phase = EntryPhase::Retry(Instant::now());
             self.inner.jobs.remove(key);
+            self.forget_old_failures(*key);
         } else {
             entry.phase = EntryPhase::Failed(Instant::now(), kind);
             self.inner.jobs.insert(*key, JobPhase::Failed);
@@ -838,19 +839,17 @@ impl BackendState {
         }
     }
 
-    /// Records a failed key and forgets the oldest failures above ten times the pending-job cap, so
-    /// that failures of many distinct programs cannot grow the records without bound before the
-    /// idle sweep forgets them.
+    /// Records a key that failed, or awaits its retry, and forgets the oldest above ten times the
+    /// pending-job cap, so that failures of many distinct programs cannot grow the records without
+    /// bound before the idle sweep forgets them.
     fn forget_old_failures(&mut self, key: RuntimeCacheKey) {
         self.failed.push_back(key);
         let cap = self.tier.max_pending_jobs.saturating_mul(10).max(1);
         while self.failed.len() > cap {
             let Some(oldest) = self.failed.pop_front() else { break };
-            if self
-                .entries
-                .get(&oldest)
-                .is_some_and(|entry| matches!(entry.phase, EntryPhase::Failed(..)))
-            {
+            if self.entries.get(&oldest).is_some_and(|entry| {
+                matches!(entry.phase, EntryPhase::Failed(..) | EntryPhase::Retry(_))
+            }) {
                 self.remove_entry(&oldest);
             }
         }
@@ -1129,6 +1128,19 @@ mod notifier_tests {
         assert!(!state.entries.contains_key(&keys[14]));
         assert!(state.entries.contains_key(&keys[15]));
         assert!(state.entries.contains_key(&keys[24]));
+    }
+
+    #[test]
+    fn records_of_retries_count_against_the_cap() {
+        let mut state =
+            new_state(TierConfig { max_pending_jobs: 1, idle_evict: None, ..TierConfig::reth() });
+        for i in 0..25u8 {
+            let key = key_of(&Bytes::from(vec![0x60, i]));
+            seed_working(&mut state, key);
+            state.handle_worker_result(failure(key, SyncNotifier::none(), true));
+        }
+        assert_eq!(state.entries.len(), 10);
+        assert_eq!(state.failed.len(), 10);
     }
 
     #[test]
