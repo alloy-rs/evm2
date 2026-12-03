@@ -8,13 +8,14 @@ use crate::precompiles::{
 };
 use alloc::vec::Vec;
 use blst::{
-    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_from_bendian, blst_fp2,
+    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_from_bendian,
+    blst_fp_inverse, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub, blst_fp2,
+    blst_fp2_add, blst_fp2_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr, blst_fp2_sub,
     blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n, blst_p1,
-    blst_p1_add_or_double_affine, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve,
-    blst_p1_from_affine, blst_p1_mult, blst_p1_to_affine, blst_p2, blst_p2_add_or_double_affine,
-    blst_p2_affine, blst_p2_affine_in_g2, blst_p2_affine_on_curve, blst_p2_from_affine,
-    blst_p2_mult, blst_p2_to_affine, blst_scalar, blst_scalar_from_be_bytes,
-    blst_scalar_from_bendian,
+    blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine,
+    blst_p1_mult, blst_p1_to_affine, blst_p2, blst_p2_affine, blst_p2_affine_in_g2,
+    blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult, blst_p2_to_affine, blst_scalar,
+    blst_scalar_from_be_bytes, blst_scalar_from_bendian,
 };
 
 // Big-endian non-Montgomery form.
@@ -47,14 +48,6 @@ fn p1_from_affine(p_affine: &blst_p1_affine) -> blst_p1 {
 }
 
 #[inline]
-fn p1_add_or_double(p: &blst_p1, p_affine: &blst_p1_affine) -> blst_p1 {
-    let mut result = blst_p1::default();
-    // SAFETY: all inputs are valid blst types
-    unsafe { blst_p1_add_or_double_affine(&mut result, p, p_affine) };
-    result
-}
-
-#[inline]
 fn p2_to_affine(p: &blst_p2) -> blst_p2_affine {
     let mut p_affine = blst_p2_affine::default();
     // SAFETY: both inputs are valid blst types
@@ -70,41 +63,94 @@ fn p2_from_affine(p_affine: &blst_p2_affine) -> blst_p2 {
     p
 }
 
-#[inline]
-fn p2_add_or_double(p: &blst_p2, p_affine: &blst_p2_affine) -> blst_p2 {
-    let mut result = blst_p2::default();
-    // SAFETY: all inputs are valid blst types
-    unsafe { blst_p2_add_or_double_affine(&mut result, p, p_affine) };
-    result
-}
-
-/// p1_add_affine adds two G1 points in affine form, returning the result in affine form
+/// Adds two G1 points in affine form, returning the result in affine form.
 ///
-/// Note: `a` and `b` can be the same, ie this method is safe to call if one wants
-/// to essentially double a point
+/// Uses the affine chord-and-tangent formulas directly, which needs one field inversion and no
+/// conversion through Jacobian coordinates. `a` and `b` can be the same point. The point at
+/// infinity is `(0, 0)`, as in blst.
 #[inline]
 fn p1_add_affine(a: &blst_p1_affine, b: &blst_p1_affine) -> blst_p1_affine {
-    // Convert first point to Jacobian coordinates
-    let a_jacobian = p1_from_affine(a);
+    let zero = blst_fp::default();
+    if a.x == zero && a.y == zero {
+        return *b;
+    }
+    if b.x == zero && b.y == zero {
+        return *a;
+    }
+    let mut num = blst_fp::default();
+    let mut den = blst_fp::default();
+    // SAFETY: all inputs are valid blst values.
+    unsafe {
+        if a.x == b.x {
+            // `b` is `a` or `-a`. The curve has odd order, so no point has `y = 0`.
+            if a.y != b.y {
+                return blst_p1_affine::default();
+            }
+            // Tangent: `3 x^2 / 2 y`.
+            blst_fp_sqr(&mut num, &a.x);
+            blst_fp_mul_by_3(&mut num, &num);
+            blst_fp_add(&mut den, &a.y, &a.y);
+        } else {
+            // Chord: `(y2 - y1) / (x2 - x1)`.
+            blst_fp_sub(&mut num, &b.y, &a.y);
+            blst_fp_sub(&mut den, &b.x, &a.x);
+        }
+        let mut lambda = blst_fp::default();
+        blst_fp_inverse(&mut lambda, &den);
+        blst_fp_mul(&mut lambda, &lambda, &num);
 
-    // Add second point (in affine) to first point (in Jacobian)
-    let sum_jacobian = p1_add_or_double(&a_jacobian, b);
-
-    // Convert result back to affine coordinates
-    p1_to_affine(&sum_jacobian)
+        let mut out = blst_p1_affine::default();
+        blst_fp_sqr(&mut out.x, &lambda);
+        blst_fp_sub(&mut out.x, &out.x, &a.x);
+        blst_fp_sub(&mut out.x, &out.x, &b.x);
+        blst_fp_sub(&mut out.y, &a.x, &out.x);
+        blst_fp_mul(&mut out.y, &out.y, &lambda);
+        blst_fp_sub(&mut out.y, &out.y, &a.y);
+        out
+    }
 }
 
-/// Add two G2 points in affine form, returning the result in affine form
+/// Adds two G2 points in affine form, returning the result in affine form.
+///
+/// See [`p1_add_affine`].
 #[inline]
 fn p2_add_affine(a: &blst_p2_affine, b: &blst_p2_affine) -> blst_p2_affine {
-    // Convert first point to Jacobian coordinates
-    let a_jacobian = p2_from_affine(a);
+    let zero = blst_fp2::default();
+    if a.x == zero && a.y == zero {
+        return *b;
+    }
+    if b.x == zero && b.y == zero {
+        return *a;
+    }
+    let mut num = blst_fp2::default();
+    let mut den = blst_fp2::default();
+    // SAFETY: all inputs are valid blst values.
+    unsafe {
+        if a.x == b.x {
+            // `b` is `a` or `-a`. The twist has odd order, so no point has `y = 0`.
+            if a.y != b.y {
+                return blst_p2_affine::default();
+            }
+            blst_fp2_sqr(&mut num, &a.x);
+            blst_fp2_mul_by_3(&mut num, &num);
+            blst_fp2_add(&mut den, &a.y, &a.y);
+        } else {
+            blst_fp2_sub(&mut num, &b.y, &a.y);
+            blst_fp2_sub(&mut den, &b.x, &a.x);
+        }
+        let mut lambda = blst_fp2::default();
+        blst_fp2_inverse(&mut lambda, &den);
+        blst_fp2_mul(&mut lambda, &lambda, &num);
 
-    // Add second point (in affine) to first point (in Jacobian)
-    let sum_jacobian = p2_add_or_double(&a_jacobian, b);
-
-    // Convert result back to affine coordinates
-    p2_to_affine(&sum_jacobian)
+        let mut out = blst_p2_affine::default();
+        blst_fp2_sqr(&mut out.x, &lambda);
+        blst_fp2_sub(&mut out.x, &out.x, &a.x);
+        blst_fp2_sub(&mut out.x, &out.x, &b.x);
+        blst_fp2_sub(&mut out.y, &a.x, &out.x);
+        blst_fp2_mul(&mut out.y, &out.y, &lambda);
+        blst_fp2_sub(&mut out.y, &out.y, &a.y);
+        out
+    }
 }
 
 /// Performs a G1 scalar multiplication
@@ -730,4 +776,174 @@ pub(crate) fn pairing_check_bytes(
     pairs: &[PairingPair],
 ) -> Result<bool, crate::precompiles::PrecompileHalt> {
     super::pairing_common::pairing_check_bytes_generic(pairs, read_g1, read_g2, pairing_check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use blst::{
+        blst_fp_from_uint64, blst_fp_sqrt, blst_fp2_sqrt, blst_p1_add_or_double_affine,
+        blst_p1_cneg, blst_p1_generator, blst_p1_to_affine, blst_p2_add_or_double_affine,
+        blst_p2_cneg, blst_p2_generator, blst_p2_to_affine,
+    };
+
+    /// Deterministic xorshift64 test inputs.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn scalar(&mut self) -> blst_scalar {
+            let mut b = [0u8; 32];
+            for chunk in b.chunks_mut(8) {
+                chunk.copy_from_slice(&self.next().to_le_bytes());
+            }
+            blst_scalar { b }
+        }
+
+        /// A field element, not quite uniform, which is fine for tests.
+        fn fp(&mut self) -> blst_fp {
+            let mut limbs = [0u64; 6];
+            for limb in &mut limbs {
+                *limb = self.next();
+            }
+            limbs[5] &= 0x0fff_ffff_ffff_ffff;
+            let mut fp = blst_fp::default();
+            unsafe { blst_fp_from_uint64(&mut fp, limbs.as_ptr()) };
+            fp
+        }
+
+        /// A point on the G1 curve, usually outside the subgroup.
+        fn p1_on_curve(&mut self) -> blst_p1_affine {
+            let four = {
+                let mut fp = blst_fp::default();
+                unsafe { blst_fp_from_uint64(&mut fp, [4, 0, 0, 0, 0, 0].as_ptr()) };
+                fp
+            };
+            loop {
+                let x = self.fp();
+                let mut rhs = blst_fp::default();
+                let mut y = blst_fp::default();
+                unsafe {
+                    blst_fp_sqr(&mut rhs, &x);
+                    blst_fp_mul(&mut rhs, &rhs, &x);
+                    blst_fp_add(&mut rhs, &rhs, &four);
+                    if blst_fp_sqrt(&mut y, &rhs) {
+                        let p = blst_p1_affine { x, y };
+                        assert!(blst_p1_affine_on_curve(&p));
+                        return p;
+                    }
+                }
+            }
+        }
+
+        /// A point on the G2 twist, usually outside the subgroup.
+        fn p2_on_curve(&mut self) -> blst_p2_affine {
+            let generator = unsafe { *blst_p2_generator() };
+            let mut b = blst_fp2::default();
+            unsafe {
+                // b = y^2 - x^3 from the generator, i.e. 4 (1 + u).
+                let mut t = blst_fp2::default();
+                blst_fp2_sqr(&mut b, &generator.y);
+                blst_fp2_sqr(&mut t, &generator.x);
+                blst_fp2_mul(&mut t, &t, &generator.x);
+                blst_fp2_sub(&mut b, &b, &t);
+            }
+            loop {
+                let x = blst_fp2 { fp: [self.fp(), self.fp()] };
+                let mut rhs = blst_fp2::default();
+                let mut y = blst_fp2::default();
+                unsafe {
+                    blst_fp2_sqr(&mut rhs, &x);
+                    blst_fp2_mul(&mut rhs, &rhs, &x);
+                    blst_fp2_add(&mut rhs, &rhs, &b);
+                    if blst_fp2_sqrt(&mut y, &rhs) {
+                        let p = blst_p2_affine { x, y };
+                        assert!(blst_p2_affine_on_curve(&p));
+                        return p;
+                    }
+                }
+            }
+        }
+    }
+
+    fn reference_p1_add(a: &blst_p1_affine, b: &blst_p1_affine) -> blst_p1_affine {
+        let mut sum = blst_p1::default();
+        let mut out = blst_p1_affine::default();
+        unsafe {
+            blst_p1_add_or_double_affine(&mut sum, &p1_from_affine(a), b);
+            blst_p1_to_affine(&mut out, &sum);
+        }
+        out
+    }
+
+    fn reference_p2_add(a: &blst_p2_affine, b: &blst_p2_affine) -> blst_p2_affine {
+        let mut sum = blst_p2::default();
+        let mut out = blst_p2_affine::default();
+        unsafe {
+            blst_p2_add_or_double_affine(&mut sum, &p2_from_affine(a), b);
+            blst_p2_to_affine(&mut out, &sum);
+        }
+        out
+    }
+
+    /// Subgroup points, curve points outside the subgroup and infinity.
+    fn p1_points(rng: &mut Rng) -> Vec<blst_p1_affine> {
+        let generator = unsafe { *blst_p1_generator() };
+        let generator = p1_to_affine(&generator);
+        let mut points = vec![generator, blst_p1_affine::default()];
+        for _ in 0..100 {
+            let scalar = rng.scalar();
+            points.push(p1_scalar_mul(&generator, &scalar));
+            points.push(rng.p1_on_curve());
+        }
+        points
+    }
+
+    fn p2_points(rng: &mut Rng) -> Vec<blst_p2_affine> {
+        let generator = unsafe { *blst_p2_generator() };
+        let generator = p2_to_affine(&generator);
+        let mut points = vec![generator, blst_p2_affine::default()];
+        for _ in 0..100 {
+            let scalar = rng.scalar();
+            points.push(p2_scalar_mul(&generator, &scalar));
+            points.push(rng.p2_on_curve());
+        }
+        points
+    }
+
+    #[test]
+    fn p1_add_affine_matches_blst() {
+        let points = p1_points(&mut Rng(0x9e37_79b9_7f4a_7c15));
+        for (i, a) in points.iter().enumerate() {
+            let mut negated = p1_from_affine(a);
+            unsafe { blst_p1_cneg(&mut negated, true) };
+            let negated = p1_to_affine(&negated);
+            // Each point with itself, its negation and the next two points.
+            for b in [*a, negated].iter().chain(points.iter().skip(i + 1).take(2)) {
+                assert_eq!(p1_add_affine(a, b), reference_p1_add(a, b), "{a:?} + {b:?}");
+                assert_eq!(p1_add_affine(b, a), reference_p1_add(b, a), "{b:?} + {a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn p2_add_affine_matches_blst() {
+        let points = p2_points(&mut Rng(0x2545_f491_4f6c_dd1d));
+        for (i, a) in points.iter().enumerate() {
+            let mut negated = p2_from_affine(a);
+            unsafe { blst_p2_cneg(&mut negated, true) };
+            let negated = p2_to_affine(&negated);
+            for b in [*a, negated].iter().chain(points.iter().skip(i + 1).take(2)) {
+                assert_eq!(p2_add_affine(a, b), reference_p2_add(a, b), "{a:?} + {b:?}");
+                assert_eq!(p2_add_affine(b, a), reference_p2_add(b, a), "{b:?} + {a:?}");
+            }
+        }
+    }
 }
