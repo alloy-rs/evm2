@@ -13,6 +13,9 @@ use std::{borrow::Cow, env};
 
 type BenchEvm = Evm<'static, BaseEvmTypes>;
 
+/// The runs that move the bytecode of a transaction through the tiers before its hot case.
+const WARM_UP_RUNS: usize = 16;
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedBench {
     name: Cow<'static, str>,
@@ -50,6 +53,12 @@ impl PreparedBench {
     }
 
     pub(crate) fn bench(&self, group: &mut BenchmarkGroup<'_, WallTime>) {
+        // The iterations share the bytecode of the pre-state, so they count its hotness. Runs
+        // before the measurement move it through the tiers, which a measurement that has few
+        // iterations would otherwise pay for: the `/cold` case measures the first run.
+        for _ in 0..WARM_UP_RUNS {
+            black_box(Runner::new(self).run().ok());
+        }
         group.bench_function(self.name.as_ref(), |b| {
             b.iter_batched(
                 || Runner::new(self),
