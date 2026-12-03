@@ -503,6 +503,7 @@ mod tests {
         interpreter::{InstrStop, Interpreter, Message, Word},
         jit_glue::{CompiledEntry, Tier2State},
         test_utils::{TestHost, TestTypes, legacy_bytecode, push, test_message},
+        utils::WordExt,
     };
     use alloc::{sync::Arc, vec};
     use evm2_macros::instruction;
@@ -1072,6 +1073,25 @@ mod tests {
         stack.push(Word::from(7))
     }
 
+    /// Pushes the first byte of the code, as an instruction that reads the code would.
+    #[instruction(EvmTypes = TestTypes)]
+    fn first_code_byte(cx: _) -> out {
+        // SAFETY: The code is not empty.
+        out.write_u64(unsafe { cx.state.bytecode().code_slice_unchecked(0, 1)[0] } as u64);
+    }
+
+    struct ReadsCode;
+
+    impl EvmConfig<TestTypes> for ReadsCode {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
+            let mut config =
+                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<first_code_byte>(0x0c, 1);
+            config
+        };
+    }
+
     struct OverridesPop;
 
     impl EvmConfig<TestTypes> for OverridesPop {
@@ -1142,6 +1162,21 @@ mod tests {
         assert!(!run(&code, &mut custom, 1_000).1);
         custom.execution_config = adds.with_tier(allowed);
         assert!(run(&code, &mut custom, 1_000).1);
+    }
+
+    /// The view of the bytecode that instructions get shows its own bytes while the frame runs the
+    /// copy, so what an instruction reads does not depend on the hotness.
+    #[test]
+    fn instructions_read_the_bytecode_and_not_the_copy() {
+        let tier = TierConfig { tier1_added_opcodes: true, ..ALWAYS };
+        let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, 0x0c, op::PC, op::STOP];
+        let mut host = host(SpecId::OSAKA, tier);
+        host.execution_config = ExecutionConfig::for_config::<ReadsCode>().with_tier(tier);
+        let (outcome, tier1) = run(&legacy_bytecode(code), &mut host, 1_000);
+        assert!(tier1);
+        assert_eq!(outcome.stack, [Word::from(op::PUSH1), Word::from(5)]);
+        host.execution_config = ExecutionConfig::for_config::<ReadsCode>().with_tier(NEVER);
+        assert_eq!(run(&legacy_bytecode(code), &mut host, 1_000).0, outcome);
     }
 
     #[test]

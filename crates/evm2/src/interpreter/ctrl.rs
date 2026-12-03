@@ -4,7 +4,10 @@ use core::ptr::NonNull;
 /// EVM bytecode view.
 #[derive(Clone, Copy, Debug)]
 pub struct BytecodeRef<'a> {
+    /// The bytes of the bytecode, which the accessors read.
     base: NonNull<u8>,
+    /// The bytes that program counters point into: those of the bytecode, or of its tier-1 copy.
+    pc_base: NonNull<u8>,
     jump_table: JumpTableRef<'a>,
 }
 
@@ -16,16 +19,21 @@ pub struct Pc {
 
 impl<'a> BytecodeRef<'a> {
     pub(crate) fn new(bytecode: &'a Bytecode) -> Self {
-        Self {
-            base: NonNull::from(bytecode.bytes_slice()).cast(),
-            jump_table: bytecode.jump_table().as_ref(),
-        }
+        let base = NonNull::from(bytecode.bytes_slice()).cast();
+        Self { base, pc_base: base, jump_table: bytecode.jump_table().as_ref() }
     }
 
-    /// Points the view at `base`, the start of a copy of the bytecode with the same length.
+    /// Points program counters at `base`, the start of a copy of the bytecode with the same
+    /// length. The accessors go on reading the bytecode.
     #[inline]
-    pub(crate) const fn set_base(&mut self, base: *const u8) {
-        self.base = NonNull::new(base.cast_mut()).expect("base is not null");
+    pub(crate) const fn set_pc_base(&mut self, base: *const u8) {
+        self.pc_base = NonNull::new(base.cast_mut()).expect("base is not null");
+    }
+
+    /// Returns the start of the bytes that program counters point into.
+    #[inline]
+    pub(crate) const fn pc_base(&self) -> *const u8 {
+        self.pc_base.as_ptr()
     }
 
     /// Returns a pointer to the start of the bytecode.
@@ -51,7 +59,7 @@ impl<'a> BytecodeRef<'a> {
     /// Returns the bytecode-relative offset for `pc`.
     #[inline]
     pub const fn pc_offset(&self, pc: Pc) -> usize {
-        unsafe { pc.as_ptr().offset_from(self.as_ptr()) as usize }
+        unsafe { pc.as_ptr().offset_from(self.pc_base.as_ptr()) as usize }
     }
 }
 
@@ -88,7 +96,7 @@ impl Pc {
     /// Caller must ensure `pc` is a valid offset for the current bytecode.
     #[inline(always)]
     pub const unsafe fn set_unchecked(&mut self, bytecode: BytecodeRef<'_>, pc: usize) {
-        self.pc = unsafe { bytecode.as_ptr().add(pc) };
+        self.pc = unsafe { bytecode.pc_base().add(pc) };
     }
 
     /// # Safety

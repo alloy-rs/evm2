@@ -58,8 +58,9 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     /// Whether the inspector's config changed while the last `hooked` instruction ran. The frame
     /// leaves the dispatch after the instruction and continues on the table for the new config.
     reload: bool,
-    /// Whether `pc` and `bytecode_ref` point into the tier-1 copy of the bytecode, which holds
-    /// super opcodes that the dispatch runs as the sequences they stand for.
+    /// Whether `pc` points into the tier-1 copy of the bytecode, which holds super opcodes that
+    /// the dispatch runs as the sequences they stand for. `bytecode_ref` goes on showing the
+    /// bytecode.
     tier1: bool,
     /// The last sparse inspected run's step set, the config table it was built from, and the
     /// table.
@@ -208,7 +209,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     #[inline]
     fn base(&self) -> *const u8 {
         match &self.bytecode_ref {
-            Some(bytecode) => bytecode.as_ptr(),
+            Some(bytecode) => bytecode.pc_base(),
             None => self.bytecode.bytes_slice().as_ptr(),
         }
     }
@@ -680,7 +681,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     fn enter_tier1(&mut self, base: *const u8) {
         let pc = self.pc();
         if let Some(bytecode) = &mut self.bytecode_ref {
-            bytecode.set_base(base);
+            bytecode.set_pc_base(base);
         }
         // SAFETY: `pc` is in bounds of the copy, which is as long as the bytecode.
         self.pc = unsafe { base.add(pc) };
