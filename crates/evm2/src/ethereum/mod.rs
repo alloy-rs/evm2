@@ -429,6 +429,9 @@ pub const fn validate_floor_gas(gas_limit: u64, floor_gas: u64) -> HandlerResult
 /// Returns the sender's pre-bump state nonce.
 ///
 /// One account handle does all three, so the sender is looked up and journaled once.
+///
+/// While no frame runs, its writes are not journaled: no frame checkpoint covers them, and a
+/// rollback to a checkpoint taken before the call does not revert them.
 pub fn validate_sender_and_bump_nonce<'a, T: EvmTypes>(
     host: &mut Evm<'a, T>,
     caller: Address,
@@ -441,7 +444,7 @@ pub fn validate_sender_and_bump_nonce<'a, T: EvmTypes>(
     let has_eip3607 = host.feature(EvmFeatures::EIP3607);
     let has_eip7702 = host.feature(EvmFeatures::EIP7702);
 
-    let mut sender = host.state.account(&caller)?;
+    let mut sender = host.unframed_account(&caller)?;
     if has_eip3607 && !sender.is_empty_code_hash() {
         let code = sender.load_code()?;
         if !code.is_empty() && !(has_eip7702 && code.is_eip7702()) {
@@ -488,6 +491,9 @@ pub fn warm_access_list<'a, T: EvmTypes>(host: &mut Evm<'a, T>, access_list: &Ac
 }
 
 /// Deducts a transaction's upfront native-token gas charge.
+///
+/// While no frame runs, its writes are not journaled: no frame checkpoint covers them, and a
+/// rollback to a checkpoint taken before the call does not revert them.
 pub fn charge_upfront<'a, T: EvmTypes>(
     host: &mut Evm<'a, T>,
     caller: Address,
@@ -496,7 +502,7 @@ pub fn charge_upfront<'a, T: EvmTypes>(
     if !host.feature(EvmFeatures::FEE_CHARGE) {
         return Ok(());
     }
-    let mut account = host.state.account(&caller)?;
+    let mut account = host.unframed_account(&caller)?;
     let balance = account.balance().saturating_sub(max_gas_cost);
     account.set_balance(balance);
     Ok(())
@@ -797,6 +803,9 @@ pub fn runtime_oog_result<E: Default>(
 }
 
 /// Applies the default Ethereum gas refund, sender reimbursement, and beneficiary reward rules.
+///
+/// While no frame runs, its writes are not journaled: no frame checkpoint covers them, and a
+/// rollback to a checkpoint taken before the call does not revert them.
 pub fn default_settle_gas<'a, T: EvmTypes>(
     host: &mut Evm<'a, T>,
     settlement: GasSettlement<T>,
@@ -809,7 +818,7 @@ pub fn default_settle_gas<'a, T: EvmTypes>(
         let gas_used = result.tx_gas_used();
         let gas_remaining = gas_limit.saturating_sub(gas_used);
         let caller_refund = U256::from(gas_remaining) * gas_price;
-        host.state.account(&caller)?.add_balance(caller_refund);
+        host.unframed_account(&caller)?.add_balance(caller_refund);
         // The base fee is burned from London on, independent of `BASE_FEE_CHECK`.
         let beneficiary_gas_price = if host.spec_id().enables(SpecId::LONDON) {
             gas_price.saturating_sub(host.block.basefee)
@@ -818,7 +827,7 @@ pub fn default_settle_gas<'a, T: EvmTypes>(
         };
         let beneficiary = host.block.beneficiary;
         let beneficiary_reward = U256::from(gas_used) * beneficiary_gas_price;
-        host.state.account(&beneficiary)?.add_balance(beneficiary_reward);
+        host.unframed_account(&beneficiary)?.add_balance(beneficiary_reward);
     }
     Ok(result)
 }
