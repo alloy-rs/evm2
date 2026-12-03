@@ -165,17 +165,15 @@ const fn merge_call_gas<E>(
     Ok(())
 }
 
-/// Charges a call opcode of `kind` and builds its child message.
-///
-/// Returns the message, the memory range the output is copied to, and the EIP-8037 new-account
-/// state gas charged.
 #[inline(never)]
 fn prepare_call<T: EvmTypesHost>(
     mut stack: StackMut<'_>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     kind: MessageKind,
-) -> Result<(Message<T>, Range<usize>, u64)> {
+    message: &mut Message<T>,
+    return_memory_range: &mut Range<usize>,
+) -> Result<u64> {
     let has_value = match kind {
         MessageKind::Call | MessageKind::CallCode => true,
         MessageKind::DelegateCall | MessageKind::StaticCall => false,
@@ -229,7 +227,7 @@ fn prepare_call<T: EvmTypesHost>(
         MessageKind::StaticCall => (to, current.destination, Word::ZERO, resolved_code_address),
         _ => unreachable!("invalid call message kind"),
     };
-    let message = MessageExt {
+    *message = MessageExt {
         kind,
         depth: current.depth.saturating_add(1),
         gas_limit,
@@ -246,7 +244,9 @@ fn prepare_call<T: EvmTypesHost>(
         ext: T::MessageExt::default(),
         _non_exhaustive: (),
     };
-    Ok((message, prepared_return_memory_range, new_account_state_gas))
+    *return_memory_range = prepared_return_memory_range;
+
+    Ok(new_account_state_gas)
 }
 
 #[instruction(no_stack_preamble, hooked)]
@@ -317,8 +317,10 @@ pub fn call_with<T: EvmTypesHost>(
         &MessageResult<T>,
     ) -> Result,
 ) -> Result {
-    let (mut message, return_memory_range, new_account_state_gas) =
-        prepare_call(stack.reborrow(), gas, state, kind)?;
+    let mut message = Message::<T>::default();
+    let mut return_memory_range = 0..0;
+    let new_account_state_gas =
+        prepare_call(stack.reborrow(), gas, state, kind, &mut message, &mut return_memory_range)?;
     before(gas, state, &mut message)?;
 
     let mut result =
