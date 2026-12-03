@@ -713,8 +713,8 @@ impl<'a> State<'a> {
     /// not revert them.
     #[inline]
     pub fn account_unjournaled(&mut self, address: &Address) -> DbResult<AccountHandle<'_, 'a>> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        Self::account_raw(inner, accounts, address)
+        let State { accounts, storage_pool, inner, last_account, .. } = self;
+        Self::account_raw(inner, accounts, last_account, address)
             .map(|tracked| AccountHandle::new_unjournaled(*address, tracked, inner, storage_pool))
     }
 
