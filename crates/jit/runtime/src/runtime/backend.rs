@@ -245,7 +245,7 @@ struct BackendState {
     /// Number of keys currently in Working phase.
     pending_jobs: usize,
     /// The keys whose compile failed, oldest first, which bound the records of failures.
-    failed: VecDeque<RuntimeCacheKey>,
+    failed: VecDeque<(RuntimeCacheKey, Instant)>,
     /// Whether the helper process is stopped.
     paused: bool,
     /// Monotonically increasing generation counter, bumped on clear/invalidation.
@@ -828,27 +828,30 @@ impl BackendState {
     /// again: a job that crashes its helper looks the same as one that lost its helper.
     fn fail_entry(&mut self, key: &RuntimeCacheKey, kind: CompilationKind, transient: bool) {
         let Some(entry) = self.entries.get_mut(key) else { return };
+        let at = Instant::now();
         if transient && !mem::replace(&mut entry.transient_failed, true) {
-            entry.phase = EntryPhase::Retry(Instant::now());
+            entry.phase = EntryPhase::Retry(at);
             self.inner.jobs.remove(key);
-            self.forget_old_failures(*key);
         } else {
-            entry.phase = EntryPhase::Failed(Instant::now(), kind);
+            entry.phase = EntryPhase::Failed(at, kind);
             self.inner.jobs.insert(*key, JobPhase::Failed);
-            self.forget_old_failures(*key);
         }
+        self.forget_old_failures(*key, at);
     }
 
-    /// Records a key that failed, or awaits its retry, and forgets the oldest above ten times the
-    /// pending-job cap, so that failures of many distinct programs cannot grow the records without
-    /// bound before the idle sweep forgets them.
-    fn forget_old_failures(&mut self, key: RuntimeCacheKey) {
-        self.failed.push_back(key);
+    /// Records a key that failed, or awaits its retry, at `at`, and forgets the oldest above ten
+    /// times the pending-job cap, so that failures of many distinct programs cannot grow the
+    /// records without bound before the idle sweep forgets them.
+    ///
+    /// A queued record names the time of its failure, so one that the key outlived, by a retry
+    /// that failed again, does not forget the newer record.
+    fn forget_old_failures(&mut self, key: RuntimeCacheKey, at: Instant) {
+        self.failed.push_back((key, at));
         let cap = self.tier.max_pending_jobs.saturating_mul(10).max(1);
         while self.failed.len() > cap {
-            let Some(oldest) = self.failed.pop_front() else { break };
+            let Some((oldest, failed_at)) = self.failed.pop_front() else { break };
             if self.entries.get(&oldest).is_some_and(|entry| {
-                matches!(entry.phase, EntryPhase::Failed(..) | EntryPhase::Retry(_))
+                matches!(entry.phase, EntryPhase::Failed(at, _) | EntryPhase::Retry(at) if at == failed_at)
             }) {
                 self.remove_entry(&oldest);
             }
@@ -1128,6 +1131,28 @@ mod notifier_tests {
         assert!(!state.entries.contains_key(&keys[14]));
         assert!(state.entries.contains_key(&keys[15]));
         assert!(state.entries.contains_key(&keys[24]));
+    }
+
+    #[test]
+    fn a_stale_record_does_not_forget_the_newer_failure_of_its_key() {
+        let mut state =
+            new_state(TierConfig { max_pending_jobs: 1, idle_evict: None, ..TierConfig::reth() });
+        // The first key fails transiently, is dispatched again, and fails for good.
+        let first = key_of(&Bytes::from_static(&[0x60, 0xff]));
+        seed_working(&mut state, first);
+        state.handle_worker_result(failure(first, SyncNotifier::none(), true));
+        state.entries.get_mut(&first).unwrap().phase = EntryPhase::Working;
+        state.handle_worker_result(failure(first, SyncNotifier::none(), true));
+        assert!(matches!(state.entries[&first].phase, EntryPhase::Failed(..)));
+        // Other failures push the stale record out of the queue, and not the final one.
+        for i in 0..9u8 {
+            let key = key_of(&Bytes::from(vec![0x60, i]));
+            seed_working(&mut state, key);
+            state.handle_worker_result(failure(key, SyncNotifier::none(), false));
+        }
+        assert!(matches!(state.entries[&first].phase, EntryPhase::Failed(..)));
+        assert_eq!(state.entries.len(), 10);
+        assert_eq!(state.failed.len(), 10);
     }
 
     #[test]
