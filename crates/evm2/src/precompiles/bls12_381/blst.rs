@@ -7,7 +7,7 @@ use crate::precompiles::{
     bls12_381_const::{FP_LENGTH, G1_LENGTH, G2_LENGTH, SCALAR_LENGTH, SCALAR_LENGTH_BITS},
 };
 use alloc::vec::Vec;
-use alloy_primitives::ruint::Uint;
+use alloy_primitives::aliases::U384;
 use blst::{
     MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
     blst_fp_from_bendian, blst_fp_from_uint64, blst_fp_mul, blst_fp_sqr, blst_fp2, blst_fp2_mul,
@@ -33,7 +33,7 @@ const SCALAR_MODULUS_REPR: [u8; 32] = [
 ];
 
 /// The base field modulus.
-const MODULUS: Uint<384, 6> = Uint::from_be_bytes(MODULUS_REPR);
+const MODULUS: U384 = U384::from_be_bytes(MODULUS_REPR);
 
 /// One in Fp2, as blst stores it. Its first component is one in Fp.
 #[inline]
@@ -51,7 +51,7 @@ fn fp_inverse_vartime(a: &blst_fp) -> blst_fp {
     let mut limbs = [0u64; 6];
     // SAFETY: `limbs` holds the 6 limbs of a field element, and `a` is a blst value.
     unsafe { blst_uint64_from_fp(limbs.as_mut_ptr(), a) };
-    let Some(inverse) = Uint::<384, 6>::from_limbs(limbs).inv_mod(MODULUS) else {
+    let Some(inverse) = U384::from_limbs(limbs).inv_mod(MODULUS) else {
         return blst_fp::default();
     };
     let mut out = blst_fp::default();
@@ -84,6 +84,9 @@ fn fp2_inverse_vartime(a: &blst_fp2) -> blst_fp2 {
 
 /// Converts a Jacobian point `(X, Y, Z)` to affine `(X / Z^2, Y / Z^3)` like
 /// `blst_p1_to_affine`, which maps infinity to `(0, 0)`, but with a variable-time inversion.
+///
+/// A point with `Z = 1` is already affine and is copied, as blst does. This is the result of
+/// adding infinity, and inverting one would make that case about 20% slower than blst.
 #[inline]
 fn p1_to_affine(p: &blst_p1) -> blst_p1_affine {
     if p.z == fp2_one().fp[0] {
@@ -844,10 +847,9 @@ mod tests {
             for limb in &mut limbs {
                 *limb = self.next();
             }
-            // Clear the top bits so the value is below the modulus.
-            limbs[5] &= 0x0fff_ffff_ffff_ffff;
+            let value = U384::from_limbs(limbs) % MODULUS;
             let mut fp = blst_fp::default();
-            unsafe { blst_fp_from_uint64(&mut fp, limbs.as_ptr()) };
+            unsafe { blst_fp_from_uint64(&mut fp, value.as_limbs().as_ptr()) };
             fp
         }
     }
