@@ -75,6 +75,9 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     /// Whether [`Self::call_input`] returns a range of memory. Set only for frames that
     /// [`Evm`](crate::Evm) runs, which resolves the range against this frame's memory.
     lends_memory: bool,
+    /// Whether an out-of-gas stop already zeroed the remaining gas before a `step_end` hook, whose
+    /// edits then stand.
+    out_of_gas_zeroed: bool,
 }
 
 // SAFETY: The interpreter's internal pointers are always valid. `pc` and `bytecode_ref` point into
@@ -118,6 +121,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             frame: 0,
             is_static: false,
             lends_memory: false,
+            out_of_gas_zeroed: false,
             return_data: Bytes::new(),
             host: None,
             inspector: None,
@@ -146,6 +150,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.input = message.input.as_owned().map_or(&[][..], |input| &input[..]);
         self.is_static = is_static;
         self.lends_memory = false;
+        self.out_of_gas_zeroed = false;
         self.frame = 0;
         self.return_data = Bytes::new();
     }
@@ -498,10 +503,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
 
     /// Finishes a backend run, returning its owned error and clearing execution references.
     pub(crate) fn finish_run(&mut self, stop: InstrStop) -> Result<InstrStop, ExecutionError> {
-        // A failed spend wraps the remaining gas, and an out-of-gas frame has burned all of it. A
-        // stepped opcode already had it zeroed before its `step_end` hook, whose edits stand.
-        if stop.is_out_of_gas() && (self.inspector.is_none() || !self.steps.contains(self.opcode()))
-        {
+        // A failed spend wraps the remaining gas, and an out-of-gas frame has burned all of it.
+        if stop.is_out_of_gas() && !self.out_of_gas_zeroed {
             self.gas.set_remaining(0);
         }
         self.host = None;
@@ -974,6 +977,8 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step_end(&mut self.0);
         }
+        // An out-of-gas stop that reaches here is final, and the hook has left the gas as it wants.
+        self.0.out_of_gas_zeroed = self.0.result.is_err_and(InstrStop::is_out_of_gas);
         // A stop the hook set wins over the reload.
         if self.0.reload && self.0.result.is_ok() {
             cold_path();
@@ -1176,5 +1181,30 @@ mod run_phase_tests {
             assert_eq!(stop, Ok(InstrStop::OutOfGas));
             assert_eq!(interpreter.gas().remaining(), 0);
         }
+    }
+
+    #[test]
+    fn step_end_gas_edit_stands_after_out_of_gas_stop() {
+        struct EditGas;
+        impl Inspector<TestTypes> for EditGas {
+            fn inspector_config(&self) -> InspectorConfig {
+                InspectorConfig::new().with_steps(OpcodeSet::from_iter([op::PUSH1]))
+            }
+
+            fn step_end(&mut self, interp: &mut Interpreter<'_, '_, TestTypes>) {
+                interp.gas_mut().set_remaining(7);
+                interp.set_stop(InstrStop::OutOfGas);
+            }
+        }
+
+        let message = Message::<TestTypes> {
+            gas_limit: 100,
+            code: legacy_bytecode([op::PUSH1, 1, op::STOP]),
+            ..Default::default()
+        };
+        let mut interpreter = Interpreter::<TestTypes>::new(&message);
+        let stop = interpreter.run_inspect(&mut TestHost::default(), &mut EditGas);
+        assert_eq!(stop, Ok(InstrStop::OutOfGas));
+        assert_eq!(interpreter.gas().remaining(), 7);
     }
 }
