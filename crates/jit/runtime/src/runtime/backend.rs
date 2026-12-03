@@ -765,12 +765,15 @@ impl BackendState {
                 .inner
                 .resident
                 .iter()
-                .map(|entry| (*entry.key(), entry.last_used.load(Ordering::Relaxed)))
+                .map(|entry| {
+                    let unused = epoch.wrapping_sub(entry.last_used.load(Ordering::Relaxed));
+                    (*entry.key(), unused, entry.serial)
+                })
                 .collect::<Vec<_>>();
-            entries.sort_by_key(|(_, last_used)| epoch.wrapping_sub(*last_used));
-            entries.reverse();
+            // The longest unused first, and the oldest of those.
+            entries.sort_by_key(|&(_, unused, serial)| (std::cmp::Reverse(unused), serial));
 
-            for (key, _) in entries {
+            for (key, ..) in entries {
                 if jit_total_bytes() <= budget {
                     break;
                 }

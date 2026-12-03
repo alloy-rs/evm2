@@ -12,10 +12,7 @@ use backend::{
     Command, CompileJitRequest, JitObjectLinker, JobMap, JobPhase, PrepareAotRequest, ResidentMap,
 };
 use crossbeam_channel as chan;
-use evm2::{
-    SpecId,
-    tier::{Tier2Compile, TierConfig},
-};
+use evm2::{SpecId, tier::TierConfig};
 use stats::RuntimeStats;
 use std::{
     ops::ControlFlow,
@@ -111,6 +108,9 @@ pub(crate) struct BackendInner {
     started: AtomicBool,
     /// The tier config the backend was built with.
     tier: TierConfig,
+    /// What tells programs of this backend from those of others in a `CompiledEntry`: never
+    /// reused, unlike the address of this allocation.
+    owner: usize,
     host: config::HostConfig,
     gas_params: Option<evm2::version::GasParams>,
     /// Bounded channel for commands (compile_jit, prepare_aot, clears, shutdown).
@@ -124,6 +124,12 @@ pub(crate) struct BackendInner {
     /// State for lazily spawning the backend thread.
     #[debug(skip)]
     lazy_spawn: std::sync::Mutex<Option<LazySpawnState>>,
+}
+
+/// Returns an owner id that no other backend of this process has.
+fn next_owner() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// State kept around for lazily spawning the backend thread.
@@ -198,6 +204,7 @@ impl JitBackend {
                 enabled: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 tier: config.tier,
+                owner: next_owner(),
                 host: config.host.clone(),
                 gas_params: config.gas_params,
                 tx,
@@ -310,7 +317,7 @@ impl JitBackend {
     /// [`CompiledEntry`](evm2::tier::CompiledEntry).
     #[inline]
     pub fn owner(&self) -> usize {
-        Arc::as_ptr(&self.inner) as usize
+        self.inner.owner
     }
 
     /// Returns the eviction epoch, which advances on each sweep. A runner that runs a program
@@ -483,7 +490,7 @@ impl JitBackend {
 
     /// Returns whether callers wait for each compilation.
     pub(crate) fn blocking(&self) -> bool {
-        matches!(self.inner.tier.tier2_compile, Tier2Compile::Blocking)
+        self.inner.tier.is_blocking()
     }
 
     /// Returns whether the runtime is enabled.

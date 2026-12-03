@@ -1,14 +1,50 @@
 //! Runtime statistics.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+
+/// A counter that threads on several cores increment without moving one cache line between them.
+#[derive(Debug, Default)]
+pub(crate) struct Counter([Stripe; Counter::STRIPES]);
+
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct Stripe(AtomicU64);
+
+impl Counter {
+    const STRIPES: usize = 16;
+
+    /// Adds `n`, on the stripe of the calling thread.
+    #[inline]
+    pub(crate) fn fetch_add(&self, n: u64, order: Ordering) {
+        thread_local! {
+            static STRIPE: Cell<usize> = const { Cell::new(usize::MAX) };
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let stripe = STRIPE.with(|stripe| {
+            if stripe.get() == usize::MAX {
+                stripe.set(NEXT.fetch_add(1, Ordering::Relaxed) % Self::STRIPES);
+            }
+            stripe.get()
+        });
+        self.0[stripe].0.fetch_add(n, order);
+    }
+
+    /// Returns the sum of the stripes.
+    pub(crate) fn load(&self, order: Ordering) -> u64 {
+        self.0.iter().map(|stripe| stripe.0.load(order)).sum()
+    }
+}
 
 /// Atomic counters for runtime observability.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeStats {
     /// Total frames that ran compiled code.
-    pub(crate) compiled_runs: AtomicU64,
+    pub(crate) compiled_runs: Counter,
     /// Total frames that fell back to the interpreter although tier 2 applied to them.
-    pub(crate) interpreter_fallbacks: AtomicU64,
+    pub(crate) interpreter_fallbacks: Counter,
     /// Total control commands dropped because the command channel was full.
     pub(crate) commands_dropped: AtomicU64,
     /// Total number of entries evicted (idle + budget).

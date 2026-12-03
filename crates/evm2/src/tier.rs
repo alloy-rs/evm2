@@ -62,15 +62,22 @@ pub struct TierConfig {
     /// The most gas that one frame adds to the hotness, so a frame that spends its gas on storage
     /// or on its callees does not promote the code alone.
     pub frame_gas_cap: u32,
-    /// The hotness at which a frame runs the tier-1 copy. One entry cost is the second entry,
-    /// since the first one adds at least that. Zero makes every entry tier 1.
+    /// The hotness at which a frame runs the tier-1 copy of empty bytecode, in gas. One entry cost
+    /// is the second entry, since the first one adds at least that. Zero makes every entry tier 1.
     pub tier1_threshold: u32,
+    /// What each byte of bytecode adds to the tier-1 threshold, in gas, since building the copy
+    /// costs time in proportion to the bytecode: about 1.7 ns per byte, measured on the build of a
+    /// 20 KB contract. Zero promotes at the second entry whatever the length, which made the
+    /// first run of large contracts in the `evm` bench slower by a geometric mean of 1.18 (up to
+    /// 2.9 times for contracts that a transaction enters twice).
+    pub tier1_per_byte: u32,
     /// The tier-2 threshold of empty bytecode, in gas.
     pub tier2_base: u32,
     /// What each byte of bytecode adds to the tier-2 threshold, in gas.
     pub tier2_per_byte: u32,
     /// The hotness above which a frame adds nothing. Zero derives it: the highest threshold that
-    /// applies to the bytecode.
+    /// applies to the bytecode, where the hotness saturates at [`u32::MAX`] so that a hot bytecode
+    /// costs frames one load.
     pub max_hotness: u32,
     /// The longest bytecode that tier 2 compiles, in bytes. Zero is no limit.
     pub tier2_max_bytecode_len: u32,
@@ -126,6 +133,7 @@ impl TierConfig {
             entry_cost: 1_000,
             frame_gas_cap: 100_000,
             tier1_threshold: 1_000,
+            tier1_per_byte: 4,
             tier2_base: 10_240,
             tier2_per_byte: 32,
             max_hotness: 0,
@@ -148,7 +156,7 @@ impl TierConfig {
     ///   ERC-1167 enter often spend little gas.
     /// - `frame_gas_cap`: 300,000 gas, just above the 250,000 gas of one slot creation under
     ///   TIP-1000, so a 968,000 gas portal settlement counts as 300,000.
-    /// - `tier1_threshold`: one entry cost, the second entry.
+    /// - `tier1_per_byte`: that of [`reth`](Self::reth).
     /// - `tier2_base`: 2,000,000 gas, about seven capped frames for a 45 byte proxy.
     /// - `tier2_per_byte`: 200 gas, so the 28,284 byte ZonePortal needs about 7.7 million gas, a
     ///   few blocks of the 30 million gas general lane.
@@ -177,11 +185,36 @@ impl TierConfig {
         }
     }
 
+    /// Returns a config that runs every frame on the tier-1 copy and compiles every bytecode on its
+    /// first frame, which waits for the compilation, for tests and debugging.
+    pub const fn eager() -> Self {
+        Self {
+            tier1_threshold: 0,
+            tier1_per_byte: 0,
+            tier2_base: 0,
+            tier2_per_byte: 0,
+            tier2_max_bytecode_len: 0,
+            tier2_compile: Tier2Compile::Blocking,
+            ..Self::reth()
+        }
+    }
+
+    /// Returns whether a frame that asks for tier 2 waits for it.
+    #[inline]
+    pub const fn is_blocking(&self) -> bool {
+        matches!(self.tier2_compile, Tier2Compile::Blocking)
+    }
+
+    /// Returns the hotness at which frames run the tier-1 copy of bytecode of `len` bytes.
+    #[inline]
+    pub const fn tier1_threshold_for(&self, len: usize) -> u32 {
+        self.tier1_threshold.saturating_add(self.tier1_per_byte.saturating_mul(clamp_len(len)))
+    }
+
     /// Returns the hotness at which bytecode of `len` bytes is compiled.
     #[inline]
     pub const fn tier2_threshold(&self, len: usize) -> u32 {
-        let len = if len > u32::MAX as usize { u32::MAX } else { len as u32 };
-        self.tier2_base.saturating_add(self.tier2_per_byte.saturating_mul(len))
+        self.tier2_base.saturating_add(self.tier2_per_byte.saturating_mul(clamp_len(len)))
     }
 
     /// Returns whether bytecode of `len` bytes is within the length limit of tier 2, which empty
@@ -206,7 +239,7 @@ impl TierConfig {
         }
         let mut cap = 0;
         if self.tier1_enabled {
-            cap = self.tier1_threshold;
+            cap = self.tier1_threshold_for(len);
         }
         if self.tier2_applies(len) {
             let tier2 = self.tier2_threshold(len);
@@ -223,6 +256,11 @@ impl TierConfig {
         let gas = if gas > self.frame_gas_cap as u64 { self.frame_gas_cap } else { gas as u32 };
         self.entry_cost.saturating_add(gas)
     }
+}
+
+/// Returns `len` as a `u32`, saturating.
+const fn clamp_len(len: usize) -> u32 {
+    if len > u32::MAX as usize { u32::MAX } else { len as u32 }
 }
 
 impl Default for TierConfig {
@@ -361,6 +399,18 @@ pub(crate) const SINK: u8 = 0x2f;
 /// `EXCHANGE`, which only the specs that define them have.
 const DUPN_BIT: u16 = 1 << 15;
 
+/// The patterns that start with each opcode, as a mask, so that the walk over the code skips an
+/// instruction that starts none with one load.
+const HEADS: [u16; 256] = {
+    let mut heads = [0; 256];
+    let mut i = 0;
+    while i < PATTERNS.len() {
+        heads[PATTERNS[i][0] as usize] |= 1 << i;
+        i += 1;
+    }
+    heads
+};
+
 const _: () = {
     assert!(PATTERNS.len() < 16);
     assert!(SUPER_BASE as usize + PATTERNS.len() <= SINK as usize);
@@ -448,7 +498,9 @@ pub(crate) fn build(code: &[u8], len: usize, mask: u16) -> Tier1Code {
     let mut pc = 0;
     while pc < len {
         let opcode = code[pc];
-        if let Some((pattern, site_len)) = find_site(code, pc, len, mask, dupn) {
+        if HEADS[opcode as usize] & mask != 0
+            && let Some((pattern, site_len)) = find_site(code, pc, len, mask, dupn)
+        {
             if bytes.is_empty() {
                 bytes.extend_from_slice(code);
             }
@@ -474,12 +526,12 @@ pub(crate) fn build(code: &[u8], len: usize, mask: u16) -> Tier1Code {
 
 /// Returns the pattern that matches at `pc` and the length of its site.
 fn find_site(code: &[u8], pc: usize, len: usize, mask: u16, dupn: bool) -> Option<(usize, usize)> {
-    'patterns: for (index, pattern) in PATTERNS.iter().enumerate() {
-        if mask & (1 << index) == 0 {
-            continue;
-        }
+    let mut candidates = HEADS[code[pc] as usize] & mask;
+    'patterns: while candidates != 0 {
+        let index = candidates.trailing_zeros() as usize;
+        candidates &= candidates - 1;
         let mut end = pc;
-        for &opcode in *pattern {
+        for &opcode in PATTERNS[index] {
             if end >= len || code[end] != opcode {
                 continue 'patterns;
             }
@@ -513,7 +565,8 @@ mod tests {
     use alloc::vec;
     use evm2_macros::instruction;
 
-    const ALWAYS: TierConfig = TierConfig { tier1_threshold: 0, ..TierConfig::reth() };
+    const ALWAYS: TierConfig =
+        TierConfig { tier1_threshold: 0, tier1_per_byte: 0, ..TierConfig::reth() };
     const NEVER: TierConfig = TierConfig { tier1_enabled: false, ..TierConfig::reth() };
 
     /// Everything a frame leaves for the caller to observe.
@@ -701,8 +754,7 @@ mod tests {
                 op::INVALID,
                 op::JUMPDEST,
                 op::STOP,
-            ]
-            .map(|byte| byte),
+            ],
             SpecId::OSAKA,
             1_000,
         );
@@ -815,7 +867,7 @@ mod tests {
     #[test]
     fn tier1_is_entered_on_the_second_entry() {
         let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
-        let mut host = host(SpecId::OSAKA, TierConfig::reth());
+        let mut host = host(SpecId::OSAKA, TierConfig { tier1_per_byte: 0, ..TierConfig::reth() });
         let (first, tier1) = run(&code, &mut host, 1_000);
         assert!(!tier1);
         let spent = 1_000 - first.gas_remaining;
@@ -838,7 +890,8 @@ mod tests {
         let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
         let (outcome, _) = run(&code, &mut host(SpecId::OSAKA, NEVER), 1_000);
         let charge = 1_000 + (1_000 - outcome.gas_remaining) as u32;
-        let tier = TierConfig { tier1_threshold: 2 * charge, ..TierConfig::reth() };
+        let tier =
+            TierConfig { tier1_threshold: 2 * charge, tier1_per_byte: 0, ..TierConfig::reth() };
         let mut host = host(SpecId::OSAKA, tier);
         let code = legacy_bytecode(code.original_bytes());
         // Hotness 0, `charge`, then `2 * charge`, which is the threshold.
@@ -853,7 +906,7 @@ mod tests {
         for _ in 0..100 {
             assert!(!run(&code, &mut host, 1_000).1);
         }
-        assert_eq!(code.hotness(), TierConfig::reth().hotness_cap(code.len()));
+        assert_eq!(code.hotness(), u32::MAX);
     }
 
     #[test]
@@ -881,10 +934,21 @@ mod tests {
         for _ in 0..cap {
             run(&code, &mut host, 100);
         }
-        assert_eq!(code.hotness(), cap);
+        // The hotness saturates at the highest threshold, which a derived cap makes `u32::MAX`.
+        assert_eq!(code.hotness(), u32::MAX);
+
+        // An explicit cap is where the hotness stops.
+        let explicit = TierConfig { max_hotness: 5_000, ..tier };
+        let mut capped = crate::tier::tests::host(SpecId::OSAKA, explicit);
+        let code = legacy_bytecode(code.original_bytes());
+        for _ in 0..20 {
+            run(&code, &mut capped, 100);
+        }
+        assert_eq!(code.hotness(), 5_000);
 
         // Tier 1 stays reachable if its threshold is the higher one.
-        let tier = TierConfig { tier1_threshold: 1_000_000, ..TierConfig::reth() };
+        let tier =
+            TierConfig { tier1_threshold: 1_000_000, tier1_per_byte: 0, ..TierConfig::reth() };
         assert_eq!(tier.hotness_cap(0), 1_000_000);
         assert_eq!(TierConfig { tier2_base: u32::MAX, ..tier }.hotness_cap(1), u32::MAX - 1);
     }
@@ -895,10 +959,10 @@ mod tests {
         assert_eq!(tier.hotness_cap(100), 10_240 + 3_200);
         // Tier 2 does not apply to code over the limit, nor when it is off.
         let limited = TierConfig { tier2_max_bytecode_len: 99, ..tier };
-        assert_eq!(limited.hotness_cap(100), tier.tier1_threshold);
+        assert_eq!(limited.hotness_cap(100), 1_000 + 4 * 100);
         assert_eq!(limited.hotness_cap(99), 10_240 + 99 * 32);
         let off = TierConfig { tier2_enabled: false, ..tier };
-        assert_eq!(off.hotness_cap(100), tier.tier1_threshold);
+        assert_eq!(off.hotness_cap(100), 1_000 + 4 * 100);
         // Nothing counts when no tier applies.
         assert_eq!(TierConfig { tier1_enabled: false, ..off }.hotness_cap(100), 0);
         // An explicit cap wins.
@@ -906,6 +970,31 @@ mod tests {
         // Empty code never compiles.
         assert!(!tier.tier2_applies(0));
         assert!(tier.tier2_applies(1));
+    }
+
+    #[test]
+    fn tier1_threshold_grows_with_the_length() {
+        let tier = TierConfig::reth();
+        assert_eq!(tier.tier1_threshold_for(0), 1_000);
+        assert_eq!(tier.tier1_threshold_for(20_000), 1_000 + 4 * 20_000);
+        assert_eq!(
+            TierConfig { tier1_per_byte: u32::MAX, ..tier }.tier1_threshold_for(2),
+            u32::MAX
+        );
+
+        // A frame promotes the code once its hotness reaches the threshold for its length.
+        let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
+        let (outcome, _) = run(&code, &mut host(SpecId::OSAKA, NEVER), 1_000);
+        let charge = 1_000 + (1_000 - outcome.gas_remaining) as u32;
+        let tier =
+            TierConfig { tier1_threshold: charge, tier1_per_byte: charge, ..TierConfig::reth() };
+        let long = legacy_bytecode(code.original_bytes());
+        let mut host = host(SpecId::OSAKA, tier);
+        // The threshold is `charge * (1 + 5)`: the sixth entry after five charges.
+        for entry in 0..6 {
+            assert!(!run(&long, &mut host, 1_000).1, "entry {entry}");
+        }
+        assert!(run(&long, &mut host, 1_000).1);
     }
 
     #[test]

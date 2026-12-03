@@ -655,24 +655,28 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     /// Starts the frame on the tier-1 copy of its bytecode if the bytecode is hot enough.
     #[inline(always)]
     fn enter_tier(&mut self, config: &ExecutionConfig<T>) {
-        if config.tier.tier1_enabled
-            && self.bytecode.hotness() >= config.tier.tier1_threshold
-            && config.tier1_mask != 0
+        if !config.tier1_active {
+            return;
+        }
+        // The threshold of the length is at least the base one, which a bytecode that is cold
+        // fails without reading its length.
+        let hotness = self.bytecode.hotness();
+        if hotness < config.tier.tier1_threshold
+            || hotness < config.tier.tier1_threshold_for(self.bytecode.len())
         {
-            self.enter_tier1(config.tier1_mask);
+            return;
+        }
+        // A bytecode without sites, or built for another config, runs the original.
+        let Some(code) = self.bytecode.tier1(config.tier1_mask) else { return };
+        if !code.bytes.is_empty() && code.usable_with(config.tier1_mask) {
+            self.enter_tier1(code.bytes.as_ptr());
         }
     }
 
-    /// Points the frame at the tier-1 copy of its bytecode, which it builds unless the bytecode has
-    /// one that a config with `mask` can run.
+    /// Points the frame at the tier-1 copy of its bytecode, which starts at `base`.
     #[inline(never)]
-    fn enter_tier1(&mut self, mask: u16) {
-        let Some(code) = self.bytecode.tier1(mask) else { return };
-        if code.bytes.is_empty() || !code.usable_with(mask) {
-            return;
-        }
+    fn enter_tier1(&mut self, base: *const u8) {
         let pc = self.pc();
-        let base = code.bytes.as_ptr();
         if let Some(bytecode) = &mut self.bytecode_ref {
             bytecode.set_base(base);
         }
@@ -692,19 +696,29 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     }
 
     /// Adds the work of this frame to the hotness of its bytecode, until the hotness is high enough
-    /// for every tier.
+    /// for every tier, where it saturates.
     #[inline(always)]
     fn charge_frame(&self, config: &ExecutionConfig<T>) {
+        if !config.counts {
+            return;
+        }
         let bytecode = self.bytecode;
         let hotness = bytecode.hotness();
-        let cap = config.tier.hotness_cap(bytecode.len());
-        if hotness < cap {
-            // A frame that ran out of gas leaves its remaining gas wrapped, and has spent all of
-            // it.
-            let (limit, remaining) = (self.gas.limit(), self.gas.remaining());
-            let charge = config.tier.frame_charge(limit.checked_sub(remaining).unwrap_or(limit));
-            bytecode.set_hotness(hotness.saturating_add(charge).min(cap));
+        if hotness == u32::MAX {
+            return;
         }
+        let cap = config.tier.hotness_cap(bytecode.len());
+        if hotness >= cap {
+            return;
+        }
+        // A frame that ran out of gas leaves its remaining gas wrapped, and has spent all of it.
+        let (limit, remaining) = (self.gas.limit(), self.gas.remaining());
+        let charge = config.tier.frame_charge(limit.checked_sub(remaining).unwrap_or(limit));
+        let hotness = hotness.saturating_add(charge).min(cap);
+        // A derived cap is the highest threshold, which a bytecode that reached it keeps passing,
+        // so later frames need not compute it again.
+        let saturated = hotness == cap && config.tier.max_hotness == 0;
+        bytecode.set_hotness(if saturated { u32::MAX } else { hotness });
     }
 
     /// Runs the frame on the table for its inspector's config, and again on the table for the new

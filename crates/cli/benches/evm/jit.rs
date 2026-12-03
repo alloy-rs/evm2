@@ -1,4 +1,4 @@
-use crate::fixture::Suites;
+use crate::fixture::{CompiledAccount, Suites};
 use alloy_primitives::{B256, map::B256Map};
 use criterion::{BatchSize, BenchmarkGroup, black_box, measurement::WallTime};
 use evm2::{
@@ -7,11 +7,16 @@ use evm2::{
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
     evm::InMemoryDB,
     interpreter::{InstrStop, Interpreter},
+    tier::TierConfig,
 };
 use evm2_cli::evm_bench::{BenchCase, JitBench};
 use evm2_jit_context::{EvmCompilerFn, can_run_compiled};
 use evm2_jit_llvm::EvmLlvmBackend;
-use evm2_jit_runtime::{EvmCompiler, OptimizationLevel};
+use evm2_jit_runtime::{
+    EvmCompiler, OptimizationLevel,
+    evm2_evm::JitInterpreterRunner,
+    runtime::{JitBackend, RuntimeCacheKey, RuntimeConfig},
+};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 type BenchEvm = Evm<'static, BaseEvmTypes>;
@@ -43,6 +48,7 @@ pub(crate) struct PreparedBench {
     tx: RecoveredTxEnvelope,
     entry_bytecode: Option<alloy_primitives::Bytes>,
     functions: Arc<B256Map<EvmCompilerFn>>,
+    accounts: Arc<Vec<CompiledAccount>>,
 }
 
 impl PreparedBench {
@@ -64,7 +70,7 @@ impl PreparedBench {
         }
 
         let mut functions = B256Map::default();
-        for account in accounts {
+        for account in &accounts {
             let func = *compiler.functions.entry((account.code_hash, spec)).or_insert_with(|| {
                 let name = format!("contract_{:x}_{spec:?}", account.code_hash);
                 let func = unsafe {
@@ -87,6 +93,7 @@ impl PreparedBench {
             tx: case.tx(),
             entry_bytecode: case.entry_bytecode(),
             functions: Arc::new(functions),
+            accounts: Arc::new(accounts),
         })
     }
 
@@ -139,6 +146,39 @@ impl PreparedBench {
                     )
                 });
             }
+        }
+
+        if self.jit == JitBench::Full {
+            // The runner reads the compiled code from the bytecode of each account after the
+            // first frame, and finds it in the backend before that.
+            let backend =
+                JitBackend::new(RuntimeConfig { tier: TierConfig::eager(), ..Default::default() })
+                    .expect("benchmark JIT backend must start");
+            for account in self.accounts.iter() {
+                let key = RuntimeCacheKey { code_hash: account.code_hash, spec_id: self.spec };
+                backend
+                    .compile_jit_sync(key, account.bytecode.clone())
+                    .expect("benchmark JIT compilation must complete");
+            }
+            group.bench_function(format!("{}/jit/runner", self.name), |b| {
+                b.iter_batched(
+                    || {
+                        let mut evm = new_evm(self.spec, self.block, self.db.clone());
+                        evm.set_tier_config(TierConfig::eager());
+                        evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+                        Runner { evm, tx: self.tx.clone() }
+                    },
+                    |mut runner| {
+                        black_box(runner.run().unwrap_or_else(|err| {
+                            panic!(
+                                "{} runner benchmark transaction must execute: {err:?}",
+                                self.name
+                            )
+                        }))
+                    },
+                    BatchSize::SmallInput,
+                );
+            });
         }
 
         group.bench_function(format!("{}/jit/run", self.name), |b| {

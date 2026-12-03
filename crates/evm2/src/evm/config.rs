@@ -155,6 +155,10 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     pub(crate) tier: TierConfig,
     /// The tier-1 patterns that the opcode config allows.
     pub(crate) tier1_mask: u16,
+    /// Whether frames count their work: some tier is on.
+    pub(crate) counts: bool,
+    /// Whether frames may run a tier-1 copy: tier 1 is on and the opcode config allows a pattern.
+    pub(crate) tier1_active: bool,
 }
 
 impl<T: EvmTypesHost> ExecutionConfig<T> {
@@ -211,7 +215,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             match_loop,
             tier: TierConfig::reth(),
             tier1_mask: tier::mask(opcode_config),
+            counts: false,
+            tier1_active: false,
         }
+        .with_tier_config(TierConfig::reth())
     }
 
     /// Creates an execution config for concrete EVM configuration `C`.
@@ -228,7 +235,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
             tier: TierConfig::reth(),
             tier1_mask: tier::mask(C::OPCODE_CONFIG),
+            counts: false,
+            tier1_active: false,
         }
+        .with_tier_config(TierConfig::reth())
     }
 
     /// Creates an execution config for `spec_id` with dynamic runtime version data.
@@ -259,8 +269,15 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     /// Replaces the thresholds at which bytecode moves up the tiers.
     #[inline]
     pub const fn with_tier_config(mut self, tier: TierConfig) -> Self {
-        self.tier = tier;
+        self.set_tier(tier);
         self
+    }
+
+    /// Sets the tier config and the flags that the frames read from it.
+    pub(crate) const fn set_tier(&mut self, tier: TierConfig) {
+        self.tier = tier;
+        self.counts = tier.tier1_enabled || tier.tier2_enabled;
+        self.tier1_active = tier.tier1_enabled && self.tier1_mask != 0;
     }
 
     /// Returns the thresholds at which bytecode moves up the tiers.

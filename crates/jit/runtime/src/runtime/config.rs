@@ -4,8 +4,7 @@ use crate::{CompileTimings, eyre, runtime::storage::ArtifactStore};
 use alloy_primitives::B256;
 use evm2::{
     BaseEvmTypes, EvmTypesHost, ExecutionConfig, OpcodeConfig, OpcodeView, SpecId,
-    tier::{Tier2Compile, TierConfig},
-    version::GasParams,
+    tier::TierConfig, version::GasParams,
 };
 use evm2_jit_builtins::Builtin;
 use evm2_jit_codegen::HostLayout;
@@ -24,8 +23,8 @@ pub struct RuntimeConfig {
     /// runs with this runtime: the EVM reads the thresholds, and the runtime the resources.
     ///
     /// [`tier2_enabled`](TierConfig::tier2_enabled) starts the runtime enabled, and
-    /// [`Tier2Compile::Blocking`] makes it a debugging runtime in which the caller waits for each
-    /// compilation.
+    /// [`Tier2Compile::Blocking`](evm2::tier::Tier2Compile::Blocking) makes it a debugging runtime
+    /// in which the caller waits for each compilation.
     ///
     /// Defaults to [`TierConfig::reth`] with tier 2 off (safe rollout default).
     pub tier: TierConfig,
@@ -291,7 +290,7 @@ impl RuntimeConfig {
 
     /// Returns whether callers wait for each compilation.
     pub(crate) const fn blocking(&self) -> bool {
-        matches!(self.tier.tier2_compile, Tier2Compile::Blocking)
+        self.tier.is_blocking()
     }
 }
 

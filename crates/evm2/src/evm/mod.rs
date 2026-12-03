@@ -1176,7 +1176,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.refresh_runner_support();
     }
 
-    /// Replaces the thresholds at which bytecode moves up the tiers.
+    /// Replaces the [`TierConfig`] of the active execution config.
+    ///
+    /// [`set_execution_config`](Self::set_execution_config) and its variants replace it with the
+    /// one of the new config, so set it after them.
     ///
     /// # Panics
     ///
@@ -1184,7 +1187,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn set_tier_config(&mut self, tier: TierConfig) {
         self.assert_execution_config_mutable();
-        self.execution_config.tier = tier;
+        self.execution_config.set_tier(tier);
     }
 
     /// Removes the optional external interpreter runner.

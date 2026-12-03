@@ -18,17 +18,15 @@ pub struct OpcodeConfig<T: EvmTypesHost> {
     instruction_impls: InstructionImplTable<T>,
     /// Per-opcode revision for dispatch-table rebuild decisions.
     revisions: [u8; 256],
-    /// Number of times each opcode's instruction was set, and [`CUSTOM_INSTRUCTION`] if it was set
-    /// after the base config was complete.
+    /// Number of times each opcode's instruction was set.
     instruction_sets: [u8; 256],
+    /// Whether the instruction of each opcode was set after the base config was complete.
+    custom: [bool; 256],
     /// Whether [`Self::set_instruction`] now counts as customizing the base config.
     base_complete: bool,
     /// The base spec whose table this config started from.
     origin: SpecId,
 }
-
-/// Set in the number of sets of an opcode that a derived config changed.
-const CUSTOM_INSTRUCTION: u8 = 0x80;
 
 pub(crate) struct InstructionInfo<T: EvmTypesHost> {
     pub(crate) instr: InstructionImplFn<T>,
@@ -56,6 +54,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
             instruction_impls: InstructionImplTable::empty(),
             revisions: [0; 256],
             instruction_sets: [0; 256],
+            custom: [false; 256],
             base_complete: false,
         }
     }
@@ -96,7 +95,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
     /// `opcode`.
     #[inline]
     pub(crate) const fn is_custom(&self, opcode: u8) -> bool {
-        self.instruction_sets[opcode as usize] & CUSTOM_INSTRUCTION != 0
+        self.custom[opcode as usize]
     }
 
     /// Returns whether the instruction of `opcode` was overridden or added relative to `base`, a
@@ -196,7 +195,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         self.set_static_gas(opcode, gas);
         self.instruction_sets[opcode as usize] += 1;
         if self.base_complete {
-            self.instruction_sets[opcode as usize] |= CUSTOM_INSTRUCTION;
+            self.custom[opcode as usize] = true;
         }
         if self.instruction_impls.set(opcode, I::execute, I::FLAGS) {
             self.bump_revision(opcode);

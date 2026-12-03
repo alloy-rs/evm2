@@ -134,9 +134,17 @@ impl ExecutionResources {
 impl ExecutionResources {
     fn configure_tiers(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
         match self.mode {
-            ExecutionMode::Interpreter => {}
+            ExecutionMode::Interpreter => evm.set_tier_config(TierConfig {
+                tier1_enabled: false,
+                tier2_enabled: false,
+                ..TierConfig::reth()
+            }),
             ExecutionMode::Tier1 => {
-                evm.set_tier_config(TierConfig { tier1_threshold: 0, ..TierConfig::reth() });
+                evm.set_tier_config(TierConfig {
+                    tier1_threshold: 0,
+                    tier1_per_byte: 0,
+                    ..TierConfig::reth()
+                });
             }
             #[cfg(feature = "jit")]
             ExecutionMode::Jit | ExecutionMode::Aot => {

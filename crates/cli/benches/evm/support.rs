@@ -2,19 +2,20 @@ use crate::fixture::Suites;
 use criterion::{BatchSize, BenchmarkGroup, black_box, measurement::WallTime};
 use evm2::{
     BaseEvmTypes, Evm, Precompiles, SpecId,
+    bytecode::Bytecode,
     env::BlockEnv,
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
     evm::InMemoryDB,
+    tier::TierConfig,
 };
 use evm2_cli::evm_bench::BenchCase;
-use std::borrow::Cow;
+use std::{borrow::Cow, env};
 
 type BenchEvm = Evm<'static, BaseEvmTypes>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedBench {
     name: Cow<'static, str>,
-    fixture_path: &'static str,
     spec: SpecId,
     block: BlockEnv,
     db: InMemoryDB,
@@ -28,7 +29,6 @@ impl PreparedBench {
         let case = suite.case(&bench.name, spec);
         Self {
             name: bench.name.clone(),
-            fixture_path: bench.fixture_path,
             spec,
             block: case.block(),
             db: case.state(),
@@ -64,15 +64,18 @@ impl PreparedBench {
     }
 
     /// Benchmarks a transaction on bytecode that has never run, which no tier counted: each
-    /// iteration reads the pre-state again, so its bytecodes are new. Jump analysis runs outside
+    /// iteration replaces the bytecodes of the pre-state with new ones. Jump analysis runs outside
     /// the measurement, as for the other cases.
-    pub(crate) fn bench_cold(&self, group: &mut BenchmarkGroup<'_, WallTime>, suites: &Suites) {
-        let case = suites.get(self.fixture_path).case(&self.name, self.spec);
+    pub(crate) fn bench_cold(&self, group: &mut BenchmarkGroup<'_, WallTime>) {
         group.bench_function(format!("{}/cold", self.name), |b| {
             b.iter_batched(
-                || Runner {
-                    evm: new_evm(self.spec, self.block, case.state()),
-                    tx: self.tx.clone(),
+                || {
+                    let mut db = self.db.clone();
+                    for code in db.cache.contracts.values_mut() {
+                        *code = Bytecode::from_stored(code.original_bytes());
+                        let _ = code.legacy_jump_table();
+                    }
+                    Runner { evm: new_evm(self.spec, self.block, db), tx: self.tx.clone() }
                 },
                 |mut runner| {
                     black_box(runner.run().unwrap_or_else(|err| {
@@ -104,5 +107,22 @@ impl Runner {
 }
 
 fn new_evm(spec: SpecId, block: BlockEnv, db: InMemoryDB) -> BenchEvm {
-    BenchEvm::new(spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec))
+    let mut evm =
+        BenchEvm::new(spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
+    evm.set_tier_config(tier_config());
+    evm
+}
+
+/// The tiers of the benchmark EVMs: `EVM2_BENCH_TIER` is `off` for the interpreter alone, `tempo`
+/// for that preset, `reth-eager` for the `reth` preset that promotes tier 1 at the second entry
+/// whatever the length, and the `reth` preset otherwise.
+fn tier_config() -> TierConfig {
+    match env::var("EVM2_BENCH_TIER").as_deref() {
+        Ok("off") => {
+            TierConfig { tier1_enabled: false, tier2_enabled: false, ..TierConfig::reth() }
+        }
+        Ok("tempo") => TierConfig::tempo(),
+        Ok("reth-eager") => TierConfig { tier1_per_byte: 0, ..TierConfig::reth() },
+        _ => TierConfig::reth(),
+    }
 }

@@ -57,10 +57,13 @@ pub struct Bytecode(Option<Arc<BytecodeInner>>);
 ///
 /// This struct is flattened to avoid nested allocations. The `kind` field determines
 /// how the bytecode should be interpreted.
+///
+/// The fields that every frame reads or writes come first, in the order of the layout, so that
+/// they share the first two cache lines of the allocation with its reference counts. The fields of
+/// the tiers that frames read only when they are hot come last.
 #[derive(Debug)]
+#[repr(C)]
 struct BytecodeInner {
-    /// The kind of bytecode.
-    kind: BytecodeKind,
     /// The bytecode bytes.
     ///
     /// For legacy bytecode, this may be padded with zeros at the end.
@@ -69,17 +72,19 @@ struct BytecodeInner {
     original_len: usize,
     /// Lazily initialized jump table for legacy bytecode.
     jump_table: OnceLock<JumpTable>,
-    /// Cached hash of the original bytecode.
-    hash: OnceLock<B256>,
+    /// The kind of bytecode.
+    kind: BytecodeKind,
+    /// Where the bytecode is on its way to tier 2, as a [`Tier2State`].
+    tier2_state: AtomicU8,
     /// The work that the frames of this bytecode did, which decides its tier. Updated without
     /// read-modify-write, so frames that run in parallel may lose some of it.
     hotness: AtomicU32,
+    /// Cached hash of the original bytecode.
+    hash: OnceLock<B256>,
     /// The tier-1 copy of the bytecode.
     tier1: OnceLock<Tier1Code>,
     /// The tier-2 compiled code of the bytecode.
     compiled: OnceLock<CompiledEntry>,
-    /// Where the bytecode is on its way to tier 2, as a [`Tier2State`].
-    tier2_state: AtomicU8,
 }
 
 /// The kind of bytecode.
@@ -425,6 +430,12 @@ impl Bytecode {
         unsafe { inner.bytecode.get_unchecked(..inner.original_len) }
     }
 
+    /// Returns the inner bytecode if it can tier up: empty and EIP-7702 bytecode cannot.
+    #[inline]
+    fn legacy_inner(&self) -> Option<&BytecodeInner> {
+        self.0.as_deref().filter(|inner| inner.kind == BytecodeKind::Legacy)
+    }
+
     /// Returns the work that frames of this bytecode did, which decides its
     /// [tier](crate::tier::TierConfig).
     ///
@@ -440,9 +451,7 @@ impl Bytecode {
     /// hotness another one set.
     #[inline]
     pub(crate) fn set_hotness(&self, hotness: u32) {
-        if let Some(inner) = &self.0
-            && inner.kind == BytecodeKind::Legacy
-        {
+        if let Some(inner) = self.legacy_inner() {
             inner.hotness.store(hotness, Relaxed);
         }
     }
@@ -451,10 +460,7 @@ impl Bytecode {
     /// bytecode has one, or `None` if the bytecode never tiers up.
     #[inline]
     pub(crate) fn tier1(&self, mask: u16) -> Option<&Tier1Code> {
-        let inner = self.0.as_ref()?;
-        if inner.kind != BytecodeKind::Legacy {
-            return None;
-        }
+        let inner = self.legacy_inner()?;
         Some(inner.tier1.get_or_init(|| tier::build(&inner.bytecode, inner.original_len, mask)))
     }
 
@@ -462,7 +468,7 @@ impl Bytecode {
     /// [`Tier2State::Failed`], since they never run compiled code.
     #[inline]
     pub fn tier2_state(&self) -> Tier2State {
-        match self.0.as_ref().filter(|inner| inner.kind == BytecodeKind::Legacy) {
+        match self.legacy_inner() {
             None => Tier2State::Failed,
             Some(inner) => match inner.tier2_state.load(Relaxed) {
                 0 => Tier2State::Idle,
@@ -476,7 +482,7 @@ impl Bytecode {
     /// whether this call did, so that one caller asks for the compiled code.
     #[inline]
     pub fn request_tier2(&self) -> bool {
-        self.0.as_ref().filter(|inner| inner.kind == BytecodeKind::Legacy).is_some_and(|inner| {
+        self.legacy_inner().is_some_and(|inner| {
             inner
                 .tier2_state
                 .compare_exchange(
@@ -493,7 +499,7 @@ impl Bytecode {
     /// bytecode.
     #[inline]
     pub fn set_tier2_state(&self, state: Tier2State) {
-        if let Some(inner) = self.0.as_ref().filter(|inner| inner.kind == BytecodeKind::Legacy) {
+        if let Some(inner) = self.legacy_inner() {
             inner.tier2_state.store(state as u8, Relaxed);
         }
     }
@@ -508,10 +514,7 @@ impl Bytecode {
     /// bytecode has compiled code already, or never tiers up.
     #[inline]
     pub fn set_compiled(&self, entry: CompiledEntry) -> Result<&CompiledEntry, CompiledEntry> {
-        let Some(inner) = &self.0 else { return Err(entry) };
-        if inner.kind != BytecodeKind::Legacy {
-            return Err(entry);
-        }
+        let Some(inner) = self.legacy_inner() else { return Err(entry) };
         inner.compiled.set(entry)?;
         Ok(inner.compiled.get().expect("compiled code was just set"))
     }
