@@ -332,9 +332,8 @@ impl Drop for AccountHandle<'_, '_> {
     #[inline]
     fn drop(&mut self) {
         if let Some(AccountSnapshot { previous, previous_flags }) = self.snapshot.take() {
-            let address = self.address;
-            self.inner.push_journal(|| JournalEntry::AccountChange {
-                address,
+            self.inner.journal.push(JournalEntry::AccountChange {
+                address: self.address,
                 previous,
                 previous_flags,
             });

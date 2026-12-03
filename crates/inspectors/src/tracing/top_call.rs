@@ -42,7 +42,6 @@ impl TopCall<'_> {
             tracer.fill_trace_on_call_end(address, result);
         } else {
             let checkpoint = tracer.pop_trace();
-            tracer.step_stack.truncate(checkpoint.pending_steps);
             if !result.is_success() {
                 tracer.log_count = checkpoint.log_count;
             }

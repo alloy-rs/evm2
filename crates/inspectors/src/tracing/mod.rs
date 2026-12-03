@@ -410,7 +410,11 @@ impl TracingInspector {
     #[track_caller]
     #[inline]
     fn pop_trace(&mut self) -> TraceStackEntry {
-        self.trace_stack.pop().expect("more traces were filled than started")
+        let entry = self.trace_stack.pop().expect("more traces were filled than started");
+        // A step that an inspector stopped in `step` never receives `step_end`, so the steps the
+        // call left pending would pair with the steps of its parent.
+        self.step_stack.truncate(entry.pending_steps);
+        entry
     }
 
     /// Starts tracking a new trace.
@@ -465,10 +469,7 @@ impl TracingInspector {
     ///
     /// This expects an existing trace [Self::start_trace_on_call]
     fn fill_trace_on_call_end<E>(&mut self, destination: Address, result: &MessageResultExt<E>) {
-        let TraceStackEntry { trace_idx, log_count, pending_steps } = self.pop_trace();
-        // A step that an inspector stopped in `step` never receives `step_end`, so the steps the
-        // call left pending would pair with the steps of its parent.
-        self.step_stack.truncate(pending_steps);
+        let TraceStackEntry { trace_idx, log_count, .. } = self.pop_trace();
         let node = &mut self.traces.arena[trace_idx];
         let trace = &mut node.trace;
 

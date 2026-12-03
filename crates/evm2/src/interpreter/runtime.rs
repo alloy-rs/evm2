@@ -432,17 +432,6 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         }
     }
 
-    /// Returns the host implementation without checking that a run installed it.
-    ///
-    /// # Safety
-    ///
-    /// The interpreter must be running, so that [`Self::prepare_run`] installed the host.
-    #[inline]
-    const unsafe fn host_unchecked(&mut self) -> &mut T::Host<'host> {
-        // SAFETY: Upheld by the caller.
-        unsafe { self.host.unwrap_unchecked().as_mut() }
-    }
-
     /// Returns the active base specification ID.
     #[inline]
     pub const fn spec(&self) -> SpecId {
@@ -861,16 +850,13 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
     /// Returns the host implementation.
     #[inline]
     pub const fn host(&mut self) -> &mut T::Host<'host> {
-        // SAFETY: Instructions only see the state while the interpreter runs.
-        unsafe { self.0.host_unchecked() }
+        self.0.host()
     }
 
     /// Returns the active runtime version data.
     #[inline]
     pub fn version(&self) -> &Version {
-        // SAFETY: Instructions only see the state while the interpreter runs, and the result is
-        // tied to `&self`, which excludes host calls through it.
-        unsafe { self.0.version_detached() }
+        self.0.version()
     }
 
     /// Returns the active frame-local call/create message.
@@ -919,16 +905,6 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
     #[inline]
     pub const fn memory(&mut self) -> &mut Memory {
         &mut self.0.memory
-    }
-
-    /// Borrows linear memory and the host independently, so memory can be passed to the host
-    /// without copying.
-    #[inline]
-    pub(in crate::interpreter) const fn memory_host(&mut self) -> (&Memory, &mut T::Host<'host>) {
-        // SAFETY: Instructions only see the state while the interpreter runs, and the host points
-        // outside the interpreter's owned memory.
-        let host = unsafe { self.0.host.unwrap_unchecked().as_mut() };
-        (&self.0.memory, host)
     }
 
     /// Resizes linear memory using the active runtime gas parameters.

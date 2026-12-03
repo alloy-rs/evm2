@@ -240,13 +240,12 @@ fn accumulate_account_changes<'c>(
     on_state_update: Option<&mut impl FnMut(StateUpdate)>,
     account_changes: impl Iterator<Item = AccountChanges<'c>>,
 ) {
-    let mut update = on_state_update.is_some().then(StateUpdate::default);
+    let mut update = StateUpdate::default();
     for changes in account_changes {
-        block_state.commit_account_changes(changes, update.as_mut());
+        block_state
+            .commit_account_changes(changes, on_state_update.is_some().then_some(&mut update));
     }
-    if let Some(update) = update
-        && let Some(on_state_update) = on_state_update
-    {
+    if let Some(on_state_update) = on_state_update {
         send_state_update(update, on_state_update);
     }
 }

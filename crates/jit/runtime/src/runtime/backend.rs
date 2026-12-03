@@ -719,14 +719,7 @@ impl BackendState {
         bytecode: Bytes,
         waiters: Vec<SyncNotifier>,
     ) {
-        self.try_admit(
-            CompilationKind::Aot,
-            key,
-            bytecode.clone(),
-            SyncNotifier::none(),
-            AdmitMode::Explicit,
-        );
-        for waiter in waiters {
+        for waiter in core::iter::once(SyncNotifier::none()).chain(waiters) {
             self.try_admit(
                 CompilationKind::Aot,
                 key,

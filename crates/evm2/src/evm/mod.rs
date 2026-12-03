@@ -134,9 +134,9 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec, vec::Vec};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, B256, Bytes, Log};
-use core::ptr::NonNull;
 #[cfg(feature = "async")]
 use core::{any::TypeId, future::Future};
+use core::{mem::DropGuard, ptr::NonNull};
 use derive_where::derive_where;
 
 #[cfg(feature = "async")]
@@ -482,10 +482,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// Runs `f` on the transaction state, which is discarded if `f` fails or unwinds.
     #[inline]
     fn run_tx<R>(&mut self, f: impl FnOnce(&mut Self) -> HandlerResult<R>) -> HandlerResult<R> {
-        let guard = DiscardTxState(self);
-        let result = f(&mut *guard.0);
+        let mut guard = DropGuard::new(self, |evm| evm.state.clear_transaction_state());
+        let result = f(&mut guard);
         if result.is_ok() {
-            core::mem::forget(guard);
+            DropGuard::dismiss(guard);
         }
         result
     }
@@ -1186,8 +1186,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn set_shared_interpreter_runner(&mut self, runner: Arc<dyn InterpreterRunner<T>>) {
         self.assert_interpreter_runner_mutable();
-        self.interpreter_runner = RunnerSlot::Unsupported(runner);
-        self.refresh_runner_support();
+        self.interpreter_runner = RunnerSlot::Unchecked(runner);
+        self.interpreter_runner.refresh(&self.execution_config);
     }
 
     /// Removes the optional external interpreter runner.
@@ -1313,16 +1313,6 @@ impl<T: EvmTypesHost> Drop for ScopedInspector<'_, '_, T> {
     }
 }
 
-/// Discards the transaction state when dropped; see [`Evm::run_tx`].
-struct DiscardTxState<'guard, 'evm, T: EvmTypesHost>(&'guard mut Evm<'evm, T>);
-
-impl<T: EvmTypesHost> Drop for DiscardTxState<'_, '_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        self.0.state.clear_transaction_state();
-    }
-}
-
 /// Aborts the process: an EVM moved out of [`Evm::transact_with_inspector`] still points at the
 /// borrowed inspector, which is about to be released. A panic would not do, since the moved EVM
 /// can outlive a caught unwind.
@@ -1332,7 +1322,7 @@ fn moved_borrowed_inspector() -> ! {
     const MESSAGE: &str =
         "an EVM holding a borrowed inspector was moved out of `Evm::transact_with_inspector`";
     // A panic while another one unwinds aborts, also without `std`.
-    let _abort = core::mem::DropGuard::new((), |()| panic!("{MESSAGE}"));
+    let _abort = DropGuard::new((), |()| panic!("{MESSAGE}"));
     panic!("{MESSAGE}");
 }
 
