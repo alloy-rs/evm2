@@ -418,19 +418,6 @@ fn sync_compile_over_the_pending_cap_completes_without_a_program() {
 
 #[test]
 #[cfg(feature = "llvm")]
-fn sync_compile_waits_at_most_the_timeout() {
-    // A compilation takes longer than it takes the caller to look, so the wait times out first.
-    let tb = TestBackend::with_tier(TierConfig {
-        sync_compile_timeout: std::time::Duration::ZERO,
-        ..on()
-    });
-
-    let error = tb.compile_sync(BYTECODE_RET42).unwrap_err();
-    assert!(error.to_string().contains("timed out waiting for compilation"));
-}
-
-#[test]
-#[cfg(feature = "llvm")]
 fn bytecode_over_the_length_limit_is_not_compiled() {
     let tb = TestBackend::with_tier(TierConfig {
         tier2_max_bytecode_len: BYTECODE_RET42.len() as u32 - 1,

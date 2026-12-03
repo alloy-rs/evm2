@@ -57,9 +57,12 @@ impl<'a> BytecodeRef<'a> {
     }
 
     /// Returns the bytecode-relative offset for `pc`.
+    ///
+    /// A `pc` that points elsewhere, such as one saved before the frame moved to the tier-1 copy,
+    /// gives a meaningless offset.
     #[inline]
-    pub const fn pc_offset(&self, pc: Pc) -> usize {
-        unsafe { pc.as_ptr().offset_from(self.pc_base.as_ptr()) as usize }
+    pub fn pc_offset(&self, pc: Pc) -> usize {
+        pc.as_ptr().addr().wrapping_sub(self.pc_base.as_ptr().addr())
     }
 }
 
