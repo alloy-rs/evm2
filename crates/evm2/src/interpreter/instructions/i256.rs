@@ -1,6 +1,6 @@
 //! Signed 256-bit arithmetic helpers.
 
-use crate::interpreter::Word;
+use crate::{interpreter::Word, utils::WordExt};
 use core::cmp::Ordering;
 
 /// Compares two EVM words as signed 256-bit integers.
@@ -27,7 +27,7 @@ const fn flip_sign(value: &Word) -> Word {
 /// Divides two EVM words as signed 256-bit integers.
 #[inline]
 pub fn i256_div(first: Word, second: Word) -> Word {
-    if second.is_zero() {
+    if is_zero(&second) {
         return Word::ZERO;
     }
     let (first_sign, second_sign) = (sign_mask(&first), sign_mask(&second));
@@ -39,12 +39,19 @@ pub fn i256_div(first: Word, second: Word) -> Word {
 /// Computes signed 256-bit remainder.
 #[inline]
 pub fn i256_mod(first: Word, second: Word) -> Word {
-    if second.is_zero() {
+    if is_zero(&second) {
         return Word::ZERO;
     }
     let (first_sign, second_sign) = (sign_mask(&first), sign_mask(&second));
     let remainder = negate_if(first, first_sign) % negate_if(second, second_sign);
     negate_if(remainder, first_sign)
+}
+
+/// Returns whether `value` is zero, limb by limb with the top word in registers, where a
+/// full-width test would store the word to memory first.
+#[inline(always)]
+pub(super) fn is_zero(value: &Word) -> bool {
+    if cfg!(feature = "tos") { value.is_zero_limbs() } else { value.is_zero() }
 }
 
 /// Returns all ones if `value` is negative and zero otherwise.
