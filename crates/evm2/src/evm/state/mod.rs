@@ -669,19 +669,6 @@ impl<'a> State<'a> {
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
     }
 
-    /// Loads `address` like [`Self::account`], returning a handle whose mutations are not
-    /// journaled.
-    ///
-    /// For writes that no checkpoint covers, such as a transaction's pre-execution and settlement
-    /// writes made while no frame runs: [`Self::rollback`] to a checkpoint taken before them does
-    /// not revert them.
-    #[inline]
-    pub fn account_unjournaled(&mut self, address: &Address) -> DbResult<AccountHandle<'_, 'a>> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        Self::account_raw(inner, accounts, address)
-            .map(|tracked| AccountHandle::new_unjournaled(*address, tracked, inner, storage_pool))
-    }
-
     /// Loads an account, optionally skipping a cold access before reading the database.
     ///
     /// With `skip_cold_load` enabled, cold accounts return [`LoadError::ColdLoadSkipped`].

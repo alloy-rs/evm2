@@ -316,9 +316,6 @@ pub struct AccountHandle<'a, 'db> {
     /// handle. `Some` once a change has been recorded; on drop it is pushed onto the journal as a
     /// single [`JournalEntry::AccountChange`].
     snapshot: Option<JournalEntry>,
-    /// Whether mutations are journaled. Handles for writes no checkpoint can cover, such as a
-    /// transaction's pre-execution and settlement writes, skip the revert entry.
-    journaled: bool,
 }
 
 impl Drop for AccountHandle<'_, '_> {
@@ -346,18 +343,7 @@ impl<'a, 'db> AccountHandle<'a, 'db> {
         inner: &'a mut StateInner<'db>,
         storage_pool: &'a mut StoragePool,
     ) -> Self {
-        Self { address, tracked, inner, storage_pool, snapshot: None, journaled: true }
-    }
-
-    /// Creates a handle whose mutations are not journaled, so no rollback reverts them.
-    #[inline]
-    pub(super) const fn new_unjournaled(
-        address: Address,
-        tracked: &'a mut Account,
-        inner: &'a mut StateInner<'db>,
-        storage_pool: &'a mut StoragePool,
-    ) -> Self {
-        Self { address, tracked, inner, storage_pool, snapshot: None, journaled: false }
+        Self { address, tracked, inner, storage_pool, snapshot: None }
     }
 
     /// Returns this account's storage overlay without another address-map lookup.
@@ -375,7 +361,7 @@ impl<'a, 'db> AccountHandle<'a, 'db> {
     /// [`JournalEntry::AccountChange`] on drop.
     #[inline]
     fn record_change(&mut self) {
-        if self.journaled && self.snapshot.is_none() {
+        if self.snapshot.is_none() {
             self.snapshot = Some(JournalEntry::AccountChange {
                 address: self.address,
                 previous: self.tracked.present.clone(),

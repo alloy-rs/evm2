@@ -1209,22 +1209,6 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         &mut self.execution_config.version.gas_params
     }
 
-    /// Loads an account for a transaction's pre-execution or settlement write.
-    ///
-    /// While no frame runs or is suspended, no frame checkpoint covers the write, so its mutations
-    /// are not journaled ([`State::account_unjournaled`]); otherwise this is [`State::account`].
-    #[inline]
-    pub(crate) fn unframed_account(
-        &mut self,
-        address: &Address,
-    ) -> DbResult<AccountHandle<'_, 'a>> {
-        if self.current_frame.is_none() && self.suspended_frames == 0 {
-            self.state.account_unjournaled(address)
-        } else {
-            self.state.account(address)
-        }
-    }
-
     /// Returns `true` if the active EVM feature set contains `feature`.
     #[inline]
     pub const fn feature(&self, feature: EvmFeatures) -> bool {
