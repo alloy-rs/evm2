@@ -784,7 +784,15 @@ mod tests {
         cache.remove_account_storage(&other);
         assert_eq!(cache.get_storage(&other, &key).unwrap(), backing);
 
-        // An account cached as absent still shadows the backing database.
+        // An account cached as absent shadows the backing database, with or without cached slots.
+        cache.cache.accounts.insert(other, None);
+        let loads = cache.db.inner().storage_loads;
+        assert_eq!(cache.get_storage(&other, &Word::ZERO).unwrap(), Word::ZERO);
+        cache.remove_account_storage(&other);
+        assert_eq!(cache.get_storage(&other, &key).unwrap(), Word::ZERO);
+        assert_eq!(cache.db.inner().storage_loads, loads);
+
+        // So does a deleted account once its wipe marker is removed.
         cache.cache.storage.entry(other).or_default().wipe();
         cache.cache.accounts.insert(other, None);
         assert!(cache.remove_account_storage(&other).unwrap().wiped);
@@ -794,6 +802,8 @@ mod tests {
         // The deletion is kept for a database that holds storage for absent accounts.
         let mut clone = CacheDB::new(crate::evm::Db::new(AbsentSlot(backing)));
         clone.cache = cache.cache.clone();
+        assert_eq!(clone.get_storage(&other, &key).unwrap(), Word::ZERO);
+        clone.insert_account_storage(&other, &Word::ZERO, &committed);
         assert_eq!(clone.get_storage(&other, &key).unwrap(), Word::ZERO);
         // Without a wipe marker left behind: nothing is left to remove, and the backing database is
         // read once the account exists again.
@@ -824,6 +834,7 @@ mod tests {
         let mut cache = CacheDB::new(holds_absent_storage());
         assert!(cache.get_account(&address).unwrap().is_none());
         assert_eq!(cache.get_storage(&address, &key).unwrap(), backing);
+        assert_eq!(cache.get_storage(&address, &Word::ZERO).unwrap(), backing);
         cache.remove_account_storage(&address);
         assert_eq!(cache.get_storage(&address, &key).unwrap(), backing);
 
