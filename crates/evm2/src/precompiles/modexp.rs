@@ -1078,30 +1078,37 @@ mod tests {
                 }
             }
         }
+        let bytes = |rng: &mut StdRng, len: usize| {
+            let mut v = vec![0; len];
+            rng.fill(&mut v[..]);
+            v
+        };
         for _ in 0..2000 {
             let [base_len, exp_len, mod_len] = [(); 3].map(|()| rng.random_range(0..=40usize));
-            let mut bytes = |len| {
-                let mut v = vec![0; len];
-                rng.fill(&mut v[..]);
-                // Leading zero bytes and short results are the interesting shapes.
-                let zeros = rng.random_range(0..=len.min(10)) * usize::from(rng.random_bool(0.3));
-                v[..zeros].fill(0);
-                v
-            };
-            cases.push((bytes(base_len), bytes(exp_len), bytes(mod_len)));
+            let [mut base, exponent, mut modulus] =
+                [bytes(&mut rng, base_len), bytes(&mut rng, exp_len), bytes(&mut rng, mod_len)];
+            // Leading zeros in the operands, and results shorter than the modulus.
+            if rng.random_bool(0.3) {
+                base[..rng.random_range(0..=base_len.min(10))].fill(0);
+                modulus[..rng.random_range(0..=mod_len.min(10))].fill(0);
+            }
+            cases.push((base, exponent, modulus));
         }
         for _ in 0..20 {
-            let [base_len, exp_len, mod_len] = [(); 3].map(|()| rng.random_range(100..=1024usize));
-            let mut bytes = |len| (0..len).map(|_| rng.random()).collect::<Vec<u8>>();
-            cases.push((bytes(base_len), bytes(exp_len.min(64)), bytes(mod_len)));
+            let [base_len, mod_len] = [(); 2].map(|()| rng.random_range(100..=1024usize));
+            cases.push((bytes(&mut rng, base_len), bytes(&mut rng, 64), bytes(&mut rng, mod_len)));
         }
 
         for (base, exponent, modulus) in cases {
-            let [actual, expected] = [modexp(&base, &exponent, &modulus), {
-                aurora_engine_modexp::modexp(&base, &exponent, &modulus)
-            }]
-            .map(|r| left_pad_vec_be(&r, modulus.len()).into_owned());
-            assert_eq!(actual, expected, "{base:x?} {exponent:x?} {modulus:x?}");
+            let actual = modexp(&base, &exponent, &modulus);
+            // Only a zero modulus gives an empty result; otherwise it is already `modulus.len()`.
+            assert!(actual.len() == modulus.len() || actual.is_empty());
+            let expected = aurora_engine_modexp::modexp(&base, &exponent, &modulus);
+            assert_eq!(
+                left_pad_vec_be(&actual, modulus.len()),
+                left_pad_vec_be(&expected, modulus.len()),
+                "{base:x?} {exponent:x?} {modulus:x?}"
+            );
         }
     }
 }
