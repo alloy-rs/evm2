@@ -290,12 +290,7 @@ fn to_usize_opt(value: &Word) -> Option<usize> {
         // of the high limbs, so test them with one full-width load instead. Zeroing the low limb
         // with a blend keeps this a `vptest`; a masked test becomes a lane compare on AVX2. With
         // the top word in registers, words are in general-purpose registers instead.
-        all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            not(feature = "tos"),
-            not(miri),
-        ) => unsafe {
+        all(target_arch = "x86_64", target_feature = "avx2", not(feature = "tos"), not(miri),) => unsafe {
             use core::arch::x86_64::*;
             let v = _mm256_loadu_si256(core::ptr::from_ref(value).cast());
             let high = _mm256_blend_epi32::<0b11>(v, _mm256_setzero_si256());
