@@ -44,7 +44,7 @@ impl GasSection {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StackSection {
     /// The stack height required to execute the section.
-    pub(crate) inputs: u16,
+    pub(crate) inputs: u32,
     /// The maximum stack height growth relative to the stack height at section start.
     pub(crate) max_growth: i16,
 }
@@ -202,7 +202,7 @@ impl StackSectionAnalysis {
     /// Returns the current stack section.
     pub(crate) fn section(&self) -> StackSection {
         StackSection {
-            inputs: self.inputs.try_into().unwrap_or(u16::MAX),
+            inputs: self.inputs as u32,
             max_growth: self.max_growth.try_into().unwrap_or(i16::MAX),
         }
     }
@@ -332,6 +332,7 @@ fn continues_into(bytecode: &Bytecode<'_>, inst: Inst) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::bytecode::{
         Inst,
         passes::block_analysis::tests::{analyze_asm, analyze_asm_spec, analyze_code_spec},
@@ -492,5 +493,16 @@ mod tests {
         // The instructions after it are dead, so they add no stack inputs or gas to a section.
         let after = bytecode.inst(Inst::new(3));
         assert!(after.is_dead_code());
+    }
+
+    #[test]
+    fn stack_section_preserves_inputs_beyond_u16() {
+        for (log4_count, tail, expected_inputs) in
+            [(10_922, None, 65_532), (10_922, Some((5, 0)), 65_537), (10_923, None, 65_538)]
+        {
+            let section =
+                StackSection::from_stack_io(core::iter::repeat_n((6, 0), log4_count).chain(tail));
+            assert_eq!(section.inputs as usize, expected_inputs);
+        }
     }
 }
