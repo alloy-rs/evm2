@@ -20,7 +20,7 @@ use std::{
     borrow::Cow,
     hint::black_box,
     io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -130,7 +130,6 @@ impl RunArgs {
             .map(|calldata| read_code_string(calldata.trim().as_bytes(), Some("hex")))
             .transpose()?;
 
-        let mut bench_key = PathBuf::from(&bench_name);
         let bench_entry = if let Some(mut bench) =
             get_benches().into_iter().find(|bench| bench.name == bench_name)
         {
@@ -139,8 +138,6 @@ impl RunArgs {
             bench
         } else if Path::new(&bench_name).exists() {
             let path = Path::new(&bench_name);
-            // Different spellings of one path share a default AOT directory.
-            bench_key = path.canonicalize()?;
             let (name, bytecode_path) = if path.is_dir() {
                 let bin = path.join("bytecode.bin");
                 eyre::ensure!(bin.is_file(), "{} not found in directory", bin.display());
@@ -176,12 +173,15 @@ impl RunArgs {
         };
 
         let name = bench_entry.name.as_ref();
-        let default_aot_dir = || -> eyre::Result<_> {
-            Ok(default_out_dir(&std::env::temp_dir())?.join(relative_path(&bench_key)?))
-        };
         let mut aot_dir = None;
         let mut pending_jit = None;
         let entry_bytecode = bench_entry.entry_bytecode()?;
+        // The directory is named after the code it holds, so that no other benchmark can reuse it.
+        let default_aot_dir = || -> eyre::Result<_> {
+            let hash = keccak256(&entry_bytecode);
+            Ok(default_out_dir(&std::env::temp_dir())?
+                .join(format!("{name}-{}", hex::encode(&hash[..8]))))
+        };
 
         {
             let compile_spec_id = bench_entry.spec_id;
@@ -910,27 +910,6 @@ fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Returns the normal components of `path`, so that joining it to a directory stays inside it.
-///
-/// Fails on `..`, which would make distinct paths share a directory.
-fn relative_path(path: &Path) -> eyre::Result<PathBuf> {
-    eyre::ensure!(
-        !path.components().any(|c| c == Component::ParentDir),
-        "{} must not contain `..`",
-        path.display(),
-    );
-    let relative =
-        path.components().filter(|c| matches!(c, Component::Normal(_))).collect::<PathBuf>();
-    // On Windows, an interior component such as `C:x` re-parses as a drive prefix.
-    eyre::ensure!(
-        !relative.as_os_str().is_empty()
-            && relative.components().all(|c| matches!(c, Component::Normal(_))),
-        "{} must name a subdirectory",
-        path.display(),
-    );
-    Ok(relative)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,15 +941,6 @@ mod tests {
         assert_eq!(command.load, Some(None));
         assert_eq!(command.bench_name.as_deref(), Some("STOP"));
         assert_eq!(command.n_iters, 1);
-    }
-
-    #[test]
-    fn relative_path_drops_root_and_rejects_parent_components() {
-        assert_eq!(relative_path(Path::new("/tmp/a/./b")).unwrap(), Path::new("tmp/a/b"));
-        assert_eq!(relative_path(Path::new("0x6000")).unwrap(), Path::new("0x6000"));
-        assert!(relative_path(Path::new("/tmp/a/../b")).is_err());
-        assert!(relative_path(Path::new("../b")).is_err());
-        assert!(relative_path(Path::new("")).is_err());
     }
 
     #[cfg(unix)]
