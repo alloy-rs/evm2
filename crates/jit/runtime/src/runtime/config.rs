@@ -4,6 +4,7 @@ use crate::{CompileTimings, eyre, runtime::storage::ArtifactStore};
 use alloy_primitives::B256;
 use evm2::{
     BaseEvmTypes, EvmTypesHost, ExecutionConfig, OpcodeConfig, OpcodeView, SpecId,
+    tier::{Tier2Compile, TierConfig},
     version::GasParams,
 };
 use evm2_jit_builtins::Builtin;
@@ -14,15 +15,20 @@ const JIT_MODE_ENV: &str = "EVM2_JIT_MODE";
 const JIT_HELPER_PATH_ENV: &str = "EVM2_JIT_HELPER_PATH";
 const JIT_HELPER_MEMORY_LIMIT_ENV: &str = "EVM2_JIT_HELPER_MEMORY_LIMIT_BYTES";
 const JIT_HELPER_CPU_COUNT_ENV: &str = "EVM2_JIT_HELPER_CPU_COUNT";
-const DEFAULT_JIT_MAX_BYTECODE_LEN: usize = 24 * 1024;
 
 /// Runtime configuration.
 #[derive(Clone, derive_more::Debug)]
 pub struct RuntimeConfig {
-    /// Whether compiled-code lookup is enabled.
+    /// The tier config that the runtime was built with, which decides when code is compiled and
+    /// bounds the compiled code. Give the same value to the `ExecutionConfig` of the `Evm` that
+    /// runs with this runtime: the EVM reads the thresholds, and the runtime the resources.
     ///
-    /// Defaults to `false` (safe rollout default).
-    pub enabled: bool,
+    /// [`tier2_enabled`](TierConfig::tier2_enabled) starts the runtime enabled, and
+    /// [`Tier2Compile::Blocking`] makes it a debugging runtime in which the caller waits for each
+    /// compilation.
+    ///
+    /// Defaults to [`TierConfig::reth`] with tier 2 off (safe rollout default).
+    pub tier: TierConfig,
 
     /// Name for the backend thread.
     ///
@@ -100,7 +106,7 @@ pub struct RuntimeConfig {
     /// Host ABI used by in-process compiled code.
     pub host: HostConfig,
 
-    /// AOT mode: observed misses are promoted to AOT compilation instead of JIT.
+    /// AOT mode: requests for compiled code compile AOT artifacts instead of JIT code.
     ///
     /// Requires [`store`](Self::store) to be set, and is incompatible with
     /// [`JitMode::OutOfProcess`].
@@ -121,25 +127,6 @@ pub struct RuntimeConfig {
     ///
     /// Defaults to `None`.
     pub jit_helper_path: Option<PathBuf>,
-
-    /// Blocking mode: every lookup synchronously JIT-compiles on miss.
-    ///
-    /// When `true`, [`lookup()`](super::JitBackend::lookup) behaves like
-    /// [`lookup_blocking()`](super::JitBackend::lookup_blocking): if the
-    /// compiled function is not already resident, the calling thread blocks
-    /// until JIT compilation completes. This implies `enabled = true`,
-    /// `jit_hot_threshold = 0`, and `jit_max_bytecode_len = 0` (no size limit), so every
-    /// non-empty frame is compiled.
-    ///
-    /// A frame still runs on the interpreter when compilation fails, times out
-    /// (`sync_compile_timeout`), is dropped because the pending-job cap or the worker pool is
-    /// full, or the program is evicted before use. Each such frame is counted in
-    /// [`interpreter_fallbacks`](super::RuntimeStatsSnapshot::interpreter_fallbacks).
-    ///
-    /// Intended for debugging and testing only — not for production use.
-    ///
-    /// Defaults to `false`.
-    pub blocking: bool,
 
     /// Callback invoked after each compilation completes (success or failure).
     ///
@@ -224,7 +211,7 @@ impl RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            tier: TierConfig { tier2_enabled: false, ..TierConfig::reth() },
             thread_name: "evm2-jit-backend".into(),
             store: None,
             tuning: RuntimeTuning::default(),
@@ -238,13 +225,12 @@ impl Default for RuntimeConfig {
             aot: false,
             jit_mode: JitMode::default(),
             jit_helper_path: None,
-            blocking: false,
             on_compilation: None,
         }
     }
 }
 
-/// Tuning knobs for the runtime.
+/// Tuning knobs for the runtime that are not tier knobs.
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeTuning {
     /// Capacity of the channel between API callers and the backend.
@@ -252,58 +238,10 @@ pub struct RuntimeTuning {
     /// Defaults to `4096`.
     pub channel_capacity: usize,
 
-    /// Maximum lookup events processed per backend wakeup.
-    ///
-    /// Defaults to `4096`.
-    pub max_events_per_drain: usize,
-
-    /// Maximum delay between lookup observation and hotness accounting.
-    ///
-    /// Defaults to `100ms`.
-    pub event_drain_interval: Duration,
-
     /// Timeout for joining the backend thread during shutdown.
     ///
     /// Defaults to `5s`.
     pub shutdown_timeout: Duration,
-
-    /// Timeout for synchronous compilation waits.
-    ///
-    /// Applies to [`JitBackend::compile_jit_sync`](super::JitBackend::compile_jit_sync),
-    /// [`JitBackend::prepare_aot_sync`](super::JitBackend::prepare_aot_sync), and blocking
-    /// lookup mode.
-    ///
-    /// Defaults to `30s`.
-    pub sync_compile_timeout: Duration,
-
-    /// Number of observed misses before a key is promoted to JIT compilation.
-    ///
-    /// Defaults to `8`.
-    pub jit_hot_threshold: usize,
-
-    /// Maximum bytecode length eligible for compilation. `0` = no limit.
-    ///
-    /// Defaults to `24 KiB`.
-    pub jit_max_bytecode_len: usize,
-
-    /// Maximum number of JIT compilation jobs in flight.
-    ///
-    /// Defaults to `2048`.
-    pub jit_max_pending_jobs: usize,
-
-    /// Number of JIT compilation worker threads.
-    ///
-    /// Defaults to `clamp(ceil(cpus / 2), 1, 4)`.
-    pub jit_worker_count: usize,
-
-    /// Timeout for a single out-of-process JIT compilation job.
-    ///
-    /// Time while the helper is paused does not count. When exceeded, the helper process is killed
-    /// and a fresh helper is spawned for the next job. Only applies to
-    /// [`JitMode::OutOfProcess`].
-    ///
-    /// Defaults to `5s`.
-    pub jit_timeout: Duration,
 
     /// Maximum address space for the out-of-process JIT helper, in bytes.
     ///
@@ -322,11 +260,6 @@ pub struct RuntimeTuning {
     /// Defaults to `0`.
     pub jit_helper_cpu_count: usize,
 
-    /// Capacity of the per-worker job queue.
-    ///
-    /// Defaults to `64`.
-    pub jit_worker_queue_capacity: usize,
-
     /// Optimization level for JIT compilation.
     ///
     /// Defaults to [`OptimizationLevel::Default`](crate::OptimizationLevel::Default).
@@ -337,24 +270,6 @@ pub struct RuntimeTuning {
     /// Defaults to [`OptimizationLevel::Default`](crate::OptimizationLevel::Default).
     pub aot_opt_level: crate::OptimizationLevel,
 
-    /// Maximum total resident compiled code size in bytes. `0` = no limit.
-    ///
-    /// When exceeded, least-recently-used entries are evicted.
-    ///
-    /// Defaults to 1 GiB.
-    pub resident_code_cache_bytes: usize,
-
-    /// Duration after which a resident program with no lookup hits is evicted.
-    /// `None` disables idle eviction.
-    ///
-    /// Defaults to 600 seconds.
-    pub idle_evict_duration: Option<Duration>,
-
-    /// How often the backend runs eviction sweeps, if `idle_evict_duration` is set.
-    ///
-    /// Defaults to `60s`.
-    pub eviction_sweep_interval: Duration,
-
     /// Number of compilations before recycling the compiler to reclaim
     /// accumulated memory. `0` = never recycle.
     ///
@@ -362,44 +277,33 @@ pub struct RuntimeTuning {
     pub compiler_recycle_threshold: usize,
 }
 
-impl RuntimeTuning {
-    /// Returns whether `bytecode` is eligible for JIT/AOT compilation.
-    #[inline]
-    pub const fn should_compile(&self, bytecode: &[u8]) -> bool {
-        if bytecode.is_empty() {
-            return false;
+impl RuntimeConfig {
+    /// Returns the number of compile worker threads: the tier config's, or `clamp(ceil(cpus / 2),
+    /// 1, 4)` if that is zero.
+    pub fn worker_count(&self) -> usize {
+        match self.tier.worker_count {
+            0 => {
+                std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(2).clamp(1, 4)
+            }
+            count => count,
         }
-        if self.jit_max_bytecode_len > 0 && bytecode.len() > self.jit_max_bytecode_len {
-            return false;
-        }
-        true
+    }
+
+    /// Returns whether callers wait for each compilation.
+    pub(crate) const fn blocking(&self) -> bool {
+        matches!(self.tier.tier2_compile, Tier2Compile::Blocking)
     }
 }
 
 impl Default for RuntimeTuning {
     fn default() -> Self {
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        let worker_count = cpus.div_ceil(2).clamp(1, 4);
-
         Self {
             channel_capacity: 4096,
-            max_events_per_drain: 4096,
-            event_drain_interval: Duration::from_millis(100),
             shutdown_timeout: Duration::from_secs(5),
-            sync_compile_timeout: Duration::from_secs(30),
-            jit_hot_threshold: 8,
-            jit_max_bytecode_len: DEFAULT_JIT_MAX_BYTECODE_LEN,
-            jit_max_pending_jobs: 2048,
-            jit_worker_count: worker_count,
-            jit_timeout: Duration::from_secs(5),
             jit_helper_memory_limit_bytes: 0,
             jit_helper_cpu_count: 0,
-            jit_worker_queue_capacity: 64,
             jit_opt_level: crate::OptimizationLevel::default(),
             aot_opt_level: crate::OptimizationLevel::default(),
-            resident_code_cache_bytes: 1024 * 1024 * 1024,
-            idle_evict_duration: Some(Duration::from_secs(600)),
-            eviction_sweep_interval: Duration::from_secs(60),
             compiler_recycle_threshold: 1000,
         }
     }

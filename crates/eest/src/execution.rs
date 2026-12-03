@@ -118,8 +118,8 @@ impl ExecutionResources {
         if let Some(backend) = &self.backend {
             let stats = backend.stats();
             println!(
-                "Runtime backend: {} hits, {} misses, {} resident",
-                stats.lookup_hits, stats.lookup_misses, stats.resident_entries,
+                "Runtime backend: {} compiled runs, {} interpreter fallbacks, {} resident",
+                stats.compiled_runs, stats.interpreter_fallbacks, stats.resident_entries,
             );
         }
     }
@@ -133,8 +133,15 @@ impl ExecutionResources {
 
 impl ExecutionResources {
     fn configure_tiers(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
-        if self.mode == ExecutionMode::Tier1 {
-            evm.set_tier_config(TierConfig { tier1_threshold: 0, ..TierConfig::reth() });
+        match self.mode {
+            ExecutionMode::Interpreter => {}
+            ExecutionMode::Tier1 => {
+                evm.set_tier_config(TierConfig { tier1_threshold: 0, ..TierConfig::reth() });
+            }
+            #[cfg(feature = "jit")]
+            ExecutionMode::Jit | ExecutionMode::Aot => {
+                evm.set_tier_config(crate::jit::tier_config())
+            }
         }
     }
 }

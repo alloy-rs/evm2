@@ -296,17 +296,17 @@ impl HelperProcessInner {
             }
         }
 
-        match recv_unpaused(&rx, config.tuning.jit_timeout, &self.paused) {
+        match recv_unpaused(&rx, config.tier.compile_timeout, &self.paused) {
             // An error here comes from the reader draining jobs after the helper died.
             Ok(result) => result.map_err(HelperFailure::transient),
             Err(chan::RecvTimeoutError::Timeout) => {
-                warn!(timeout = ?config.tuning.jit_timeout, "JIT helper timed out");
+                warn!(timeout = ?config.tier.compile_timeout, "JIT helper timed out");
                 self.pending.lock().unwrap().remove(&id);
                 self.stats.jit_helper_timeouts.fetch_add(1, Ordering::Relaxed);
                 self.kill();
                 Err(HelperFailure::deterministic(format!(
                     "JIT helper timed out after {:?}; helper will be restarted",
-                    config.tuning.jit_timeout
+                    config.tier.compile_timeout
                 )))
             }
             Err(chan::RecvTimeoutError::Disconnected) => {
@@ -705,7 +705,7 @@ impl HelperPauseState {
 fn run_jit_helper_stdio() -> eyre::Result<()> {
     let mut stdin = BufReader::new(std::io::stdin().lock());
     let config = Arc::new(read_helper_init(&mut stdin)?);
-    let worker_count = config.tuning.jit_worker_count.max(1);
+    let worker_count = config.worker_count().max(1);
     let pool = ThreadPoolBuilder::new()
         .num_threads(worker_count)
         .thread_name(|i| format!("evm2_jit-helper-{i:02}"))
@@ -922,7 +922,7 @@ fn helper_init(config: &RuntimeConfig) -> HelperInit {
         layout: config.host.layout.to_words().into_iter().map(|word| word as u64).collect(),
         opcode_view: config.host.opcodes.as_ref().map(|opcodes| Box::new((*opcodes.view).clone())),
         symbol_suffix: config.host.resolver.map(|resolver| resolver as usize as u64),
-        jit_worker_count: config.tuning.jit_worker_count,
+        jit_worker_count: config.worker_count(),
         compiler_recycle_threshold: config.tuning.compiler_recycle_threshold,
     }
 }
@@ -947,7 +947,7 @@ fn runtime_config_from_init(init: HelperInit) -> eyre::Result<RuntimeConfig> {
         gas_params: init.gas_params.map(gas_params_from_pairs).transpose()?,
         ..Default::default()
     };
-    config.tuning.jit_worker_count = init.jit_worker_count;
+    config.tier.worker_count = init.jit_worker_count;
     config.tuning.compiler_recycle_threshold = init.compiler_recycle_threshold;
     Ok(config)
 }

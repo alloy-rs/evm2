@@ -97,7 +97,6 @@ corosensei = { version = "0.3.4", default-features = false, features = [
     "unwind",
 ] }
 crossbeam-channel = "0.5"
-crossbeam-queue = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 color-eyre = "0.6"
 eyre = "0.6"

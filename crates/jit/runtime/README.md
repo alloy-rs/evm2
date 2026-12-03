@@ -2,9 +2,21 @@
 
 Runtime JIT/AOT backend for evm2-jit.
 
-This crate owns the runtime compilation infrastructure: compiled-program lookup, resident-code management, artifact storage, background worker scheduling, AOT preloading, and evm2 execution wrappers.
+This crate owns the runtime compilation infrastructure: the compile service, resident-code management, artifact storage, background worker scheduling, AOT preloading, and evm2 execution wrappers. It does not decide when to compile. The tiering policy of `evm2` counts the work of each bytecode and asks for compiled code when the bytecode is hot enough.
 
 It builds on `evm2-jit-codegen` for compilation and is re-exported by the umbrella `evm2-jit` crate.
+
+## Tier 2
+
+One `evm2::tier::TierConfig` configures the whole path. `evm2` reads its policy fields (`tier2_enabled`, `entry_cost`, `frame_gas_cap`, `tier2_base`, `tier2_per_byte`, `tier2_max_bytecode_len`, `tier2_compile`) from the `ExecutionConfig` of the `Evm`, and this crate reads its resource fields (`worker_count`, `worker_queue_capacity`, `max_pending_jobs`, `code_cache_bytes`, `idle_evict`, `eviction_sweep_interval`, `compile_timeout`, `sync_compile_timeout`) from `RuntimeConfig::tier`. Build the `Evm` and the `RuntimeConfig` from the same value. `TierConfig::reth()` and `TierConfig::tempo()` are presets, and every field is public. Compiler options stay in `RuntimeConfig`.
+
+`JitInterpreterRunner` runs the compiled code of a frame:
+
+- A bytecode that holds compiled code of this backend and the frame's spec calls it, without hashing the code or reading the backend.
+- A bytecode below the tier-2 threshold, over the length limit, or that failed to compile returns to the interpreter at once.
+- A hot bytecode reads the backend by code hash, which fills its slot if the code is compiled. If not, it asks the backend once with `JitBackend::compile_jit`, which never blocks, and goes on in the interpreter. With `Tier2Compile::Blocking`, the frame waits for the compilation instead.
+
+`JitBackend::status` reports the resident program, or whether a request is pending, failed or unknown. The backend advances an epoch on each eviction sweep, and runners store it into the programs they run, so idle eviction needs no per-frame event. Bytecode keeps the compiled code it holds after the backend evicts it, until the bytecode drops.
 
 ## Custom hosts
 

@@ -1,36 +1,34 @@
-//! Runtime JIT backend: O(1) compiled-function lookup with background compilation.
+//! Runtime JIT backend: a compile service and code store for tier 2.
 //!
-//! - Startup AOT preload from [`ArtifactStore::load_all`] into an immutable in-memory map.
-//! - O(1) [`JitBackend::lookup`] that only reads the resident map.
-//! - Fire-and-forget lookup-observed events to the backend thread.
-//! - Background JIT compilation for hot keys (threshold-based promotion).
+//! - Startup AOT preload from [`ArtifactStore::load_all`] into an in-memory map.
+//! - [`JitBackend::compile_jit`] asks for a compilation that a worker pool runs, and
+//!   [`JitBackend::status`] reads the resident map by code hash.
+//! - The tier policy of `evm2` decides which code is hot enough to ask for: this runtime counts
+//!   nothing.
 
 use crate::eyre::{self, WrapErr};
 use alloy_primitives::{B256, Bytes};
 use backend::{
-    Command, CompileJitRequest, EventQueue, JitObjectLinker, LookupEvent, PrepareAotRequest,
-    ResidentMap,
+    Command, CompileJitRequest, JitObjectLinker, JobMap, JobPhase, PrepareAotRequest, ResidentMap,
 };
 use crossbeam_channel as chan;
-use crossbeam_queue::ArrayQueue;
-use evm2::SpecId;
+use evm2::{
+    SpecId,
+    tier::{Tier2Compile, TierConfig},
+};
 use stats::RuntimeStats;
 use std::{
-    hint::cold_path,
     ops::ControlFlow,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use worker::SyncNotifier;
 
 mod api;
-pub use api::{
-    AotRequest, CompiledProgram, LookupCode, LookupDecision, LookupMissReason, LookupRequest,
-    ProgramKind,
-};
+pub use api::{AotRequest, CompileStatus, CompiledProgram, ProgramKind};
 
 mod config;
 pub use config::{
@@ -88,9 +86,13 @@ pub(crate) struct BackendShared {
     /// Shared resident compiled map.
     #[debug(skip)]
     resident: ResidentMap,
-    /// Lock-free queue of events.
+    /// Keys that are not resident and have a compile request, which runners read to tell a
+    /// pending request from a failed one.
     #[debug(skip)]
-    events: EventQueue,
+    jobs: JobMap,
+    /// The eviction epoch, which advances on each sweep. Runners store it into the programs they
+    /// run.
+    epoch: AtomicU32,
     /// Number of active out-of-process helper pauses.
     pause_depth: AtomicUsize,
     /// Shared stats counters.
@@ -107,15 +109,11 @@ pub(crate) struct BackendInner {
     enabled: AtomicBool,
     /// Whether the backend thread has been spawned and is draining the command channel.
     started: AtomicBool,
-    /// Blocking mode: every lookup synchronously compiles and counts each fallback.
-    blocking: bool,
+    /// The tier config the backend was built with.
+    tier: TierConfig,
     host: config::HostConfig,
     gas_params: Option<evm2::version::GasParams>,
-    /// Tuning knobs (Copy). Cached for hot-path eligibility checks.
-    tuning: crate::runtime::config::RuntimeTuning,
-    /// Bounded channel for control commands (compile_jit, prepare_aot, clears,
-    /// shutdown). The lookup hot path does NOT use this — see
-    /// [`BackendShared::events`].
+    /// Bounded channel for commands (compile_jit, prepare_aot, clears, shutdown).
     #[debug(skip)]
     tx: chan::Sender<Command>,
     /// Backend thread + done signal. `None` after shutdown.
@@ -140,7 +138,7 @@ struct BackendThread {
     done_rx: chan::Receiver<()>,
 }
 
-/// JIT compilation backend with O(1) compiled-function lookup.
+/// JIT compilation service and code store.
 ///
 /// Created via [`JitBackend::new`] or [`JitBackend::disabled`].
 /// This type is cheaply cloneable (backed by `Arc`).
@@ -153,8 +151,7 @@ pub struct JitBackend {
 impl JitBackend {
     /// Creates a disabled backend that performs no compilation and spawns no threads.
     ///
-    /// All [`lookup`](Self::lookup) calls return
-    /// `LookupDecision::Unavailable(LookupMissReason::Disabled)`.
+    /// Runners run no compiled code and request none.
     /// Call [`set_enabled`](Self::set_enabled) to lazily spawn the backend thread with
     /// a default [`RuntimeConfig`].
     pub fn disabled() -> Self {
@@ -163,7 +160,7 @@ impl JitBackend {
 
     /// Creates a backend from the given config.
     ///
-    /// If [`enabled`](RuntimeConfig::enabled) is `true`, the backend thread is spawned
+    /// If [`tier2_enabled`](TierConfig::tier2_enabled) is `true`, the backend thread is spawned
     /// immediately and AOT artifacts are preloaded. Otherwise, both are deferred until the
     /// first [`set_enabled(true)`](Self::set_enabled) call.
     pub fn new(mut config: RuntimeConfig) -> eyre::Result<Self> {
@@ -171,12 +168,7 @@ impl JitBackend {
         Self::new_inner(config)
     }
 
-    fn new_inner(mut config: RuntimeConfig) -> eyre::Result<Self> {
-        if config.blocking {
-            config.enabled = true;
-            config.tuning.jit_hot_threshold = 0;
-            config.tuning.jit_max_bytecode_len = 0;
-        }
+    fn new_inner(config: RuntimeConfig) -> eyre::Result<Self> {
         #[cfg(not(unix))]
         if config.jit_mode == JitMode::OutOfProcess {
             eyre::bail!("out-of-process JIT is only available on Unix");
@@ -191,13 +183,12 @@ impl JitBackend {
             config.host.is_default() || (!config.aot && config.store.is_none()),
             "custom hosts require JIT without an artifact store"
         );
-        let enabled = config.enabled;
+        let enabled = config.tier.tier2_enabled;
         let (tx, rx) = chan::bounded::<Command>(config.tuning.channel_capacity);
-        let events = ArrayQueue::new(config.tuning.channel_capacity);
-        let tuning = config.tuning;
         let shared = Arc::new(BackendShared {
             resident: ResidentMap::default(),
-            events,
+            jobs: JobMap::default(),
+            epoch: AtomicU32::new(0),
             pause_depth: AtomicUsize::new(0),
             stats: Arc::new(RuntimeStats::default()),
         });
@@ -206,18 +197,23 @@ impl JitBackend {
                 shared,
                 enabled: AtomicBool::new(false),
                 started: AtomicBool::new(false),
-                blocking: config.blocking,
+                tier: config.tier,
                 host: config.host.clone(),
                 gas_params: config.gas_params,
                 tx,
                 thread: std::sync::Mutex::new(None),
                 shutdown_timeout: config.tuning.shutdown_timeout,
-                tuning,
                 lazy_spawn: std::sync::Mutex::new(Some(LazySpawnState { rx, config })),
             }),
         };
         this.set_enabled(enabled)?;
         Ok(this)
+    }
+
+    /// Counts a frame that ran compiled code.
+    #[inline]
+    pub(crate) fn count_compiled_run(&self) {
+        self.inner.shared.stats.compiled_runs.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a frame that ran on the interpreter because the runtime could not run it.
@@ -289,130 +285,89 @@ impl JitBackend {
         }
     }
 
-    /// Looks up a compiled function for the given request.
-    ///
-    /// In normal mode this never blocks. In [`blocking`](RuntimeConfig::blocking) mode,
-    /// a miss triggers synchronous JIT compilation and the call blocks until it completes.
+    /// Returns where the compilation of `key` is: its resident program, or whether a request is
+    /// pending or failed. Reads the resident map and the job map only.
     #[inline]
-    pub fn lookup(&self, req: LookupRequest<'_>) -> LookupDecision {
-        let LookupRequest { key, code } = req;
-        let inner = &*self.inner;
-        let shared = &*inner.shared;
-
-        if !inner.enabled.load(Ordering::Relaxed) {
-            cold_path();
-            return LookupDecision::Unavailable(LookupMissReason::Disabled);
+    pub fn status(&self, key: &RuntimeCacheKey) -> CompileStatus {
+        let shared = &*self.inner.shared;
+        if let Some(program) = shared.resident.get(key) {
+            return CompileStatus::Ready(Arc::clone(&program));
         }
-        if inner.blocking {
-            cold_path();
-            return self.lookup_blocking(req);
+        match shared.jobs.get(key).as_deref() {
+            Some(JobPhase::Queued | JobPhase::Working) => CompileStatus::Pending,
+            Some(JobPhase::Failed) => CompileStatus::Failed,
+            None => CompileStatus::Absent,
         }
-        if !inner.tuning.should_compile(code.as_slice()) {
-            cold_path();
-            return LookupDecision::Unavailable(LookupMissReason::Ineligible);
-        }
-
-        // An empty bytecode marks a hit for the backend.
-        let mut event = LookupEvent { key, code: Bytes::new() };
-        let decision = if let Some(program_ref) = shared.resident.try_get(&key).try_unwrap() {
-            let program = Arc::clone(&program_ref);
-            drop(program_ref);
-            LookupDecision::Compiled(program)
-        } else {
-            event.code = code.to_bytes();
-            LookupDecision::Unavailable(LookupMissReason::NotReady)
-        };
-
-        if let Err(_v) = shared.events.push(event) {
-            cold_path();
-            shared.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
-        }
-
-        decision
     }
 
-    /// Checks the resident map for a compiled program without enqueuing an event.
+    /// Returns the compiled program of `code_hash` for `spec_id`, if it is resident.
     pub fn get_compiled(&self, code_hash: B256, spec_id: SpecId) -> Option<Arc<CompiledProgram>> {
         let key = RuntimeCacheKey { code_hash, spec_id };
         self.inner.shared.resident.get(&key).map(|entry| Arc::clone(&entry))
     }
 
-    /// Like [`get_compiled`](Self::get_compiled), but also records hit/miss stats.
-    pub fn get_compiled_tracked(
-        &self,
-        code_hash: B256,
-        spec_id: SpecId,
-    ) -> Option<Arc<CompiledProgram>> {
-        let result = self.get_compiled(code_hash, spec_id);
-        if result.is_some() {
-            self.inner.shared.stats.lookup_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.inner.shared.stats.lookup_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        result
+    /// Returns what tells programs of this backend from those of others in a
+    /// [`CompiledEntry`](evm2::tier::CompiledEntry).
+    #[inline]
+    pub fn owner(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
-    /// Looks up a compiled function, blocking until compilation completes if not yet ready.
+    /// Returns the eviction epoch, which advances on each sweep. A runner that runs a program
+    /// stores it into [`CompiledProgram::last_used`], which keeps the program from idle eviction.
+    #[inline]
+    pub fn epoch(&self) -> u32 {
+        self.inner.shared.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Returns the tier config that this backend was built with.
+    #[inline]
+    pub fn tier_config(&self) -> &TierConfig {
+        &self.inner.tier
+    }
+
+    /// Asks for the compilation of `code`, unless a request for the key is pending or failed, and
+    /// returns whether a request is pending afterwards.
     ///
-    /// If the function is already compiled, returns it immediately. Otherwise, enqueues
-    /// a synchronous JIT compilation request and blocks until the result is available.
-    /// Returns [`LookupDecision::Unavailable`] if the bytecode is ineligible for
-    /// compilation (see [`RuntimeTuning::should_compile`]) or compilation does not produce a
-    /// resident program. Each such miss is counted in
-    /// [`interpreter_fallbacks`](RuntimeStatsSnapshot::interpreter_fallbacks).
-    pub fn lookup_blocking(&self, req: LookupRequest<'_>) -> LookupDecision {
-        let decision = self.lookup_blocking_inner(req);
-        if let LookupDecision::Unavailable(_) = decision {
-            self.count_interpreter_fallback();
-        }
-        decision
-    }
-
-    fn lookup_blocking_inner(&self, req: LookupRequest<'_>) -> LookupDecision {
-        if !self.inner.tuning.should_compile(req.code.as_slice()) {
-            return LookupDecision::Unavailable(LookupMissReason::Ineligible);
-        }
-        let code_hash = req.key.code_hash;
-        let spec_id = req.key.spec_id;
-        if let Some(program) = self.get_compiled_tracked(code_hash, spec_id) {
-            return LookupDecision::Compiled(program);
-        }
-        if self.compile_jit_sync(req).is_err() {
-            return LookupDecision::Unavailable(LookupMissReason::JitFailed);
-        }
-        match self.get_compiled_tracked(code_hash, spec_id) {
-            Some(program) => LookupDecision::Compiled(program),
-            None => LookupDecision::Unavailable(LookupMissReason::JitFailed),
-        }
-    }
-
-    /// Enqueues an explicit JIT compilation request for the given bytecode.
-    ///
-    /// Blocks if the command channel is full to guarantee delivery. If the backend
-    /// could not be started, the request is dropped and a warning is logged.
-    pub fn compile_jit(&self, req: LookupRequest<'_>) {
+    /// Never blocks: if the command channel is full or the backend is not running, the request is
+    /// dropped and counted in [`commands_dropped`](RuntimeStatsSnapshot::commands_dropped), and the
+    /// caller may ask again later. The backend dedups requests, drops those that exceed the
+    /// pending-job cap, and compiles AOT instead of JIT in AOT mode.
+    pub fn compile_jit(&self, key: RuntimeCacheKey, code: Bytes) -> bool {
+        let shared = &*self.inner.shared;
         if !self.ensure_started_for_enqueue() {
-            return;
+            return false;
+        }
+        match shared.jobs.entry(key) {
+            dashmap::Entry::Occupied(job) => return *job.get() != JobPhase::Failed,
+            dashmap::Entry::Vacant(job) => {
+                job.insert(JobPhase::Queued);
+            }
         }
         let cmd = Command::CompileJit(CompileJitRequest {
-            key: req.key,
-            bytecode: req.code.to_bytes(),
+            key,
+            bytecode: code,
             sync_notifier: SyncNotifier::none(),
         });
-        let _ = self.inner.tx.send(cmd);
+        if self.inner.tx.try_send(cmd).is_err() {
+            shared.jobs.remove(&key);
+            shared.stats.commands_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
-    /// Enqueues a JIT compilation request and blocks until the compilation completes.
+    /// Asks for the compilation of `code` and blocks until it completes.
     ///
     /// Returns `Ok(())` when the compiled function is available in the resident map,
-    /// or when the compilation fails. Use [`get_compiled`](Self::get_compiled) to
-    /// retrieve the result after this returns.
-    pub fn compile_jit_sync(&self, req: LookupRequest<'_>) -> eyre::Result<()> {
+    /// or when the compilation fails. Use [`status`](Self::status) to retrieve the result after
+    /// this returns. Waits at most [`sync_compile_timeout`](TierConfig::sync_compile_timeout).
+    pub fn compile_jit_sync(&self, key: RuntimeCacheKey, code: Bytes) -> eyre::Result<()> {
         self.ensure_started()?;
         let (tx, rx) = chan::bounded(1);
         let cmd = Command::CompileJit(CompileJitRequest {
-            key: req.key,
-            bytecode: req.code.to_bytes(),
+            key,
+            bytecode: code,
             sync_notifier: SyncNotifier::new(tx),
         });
         self.inner.tx.send(cmd).map_err(|_| eyre::eyre!("backend channel closed"))?;
@@ -420,7 +375,7 @@ impl JitBackend {
     }
 
     fn recv_compile_completion(&self, rx: &chan::Receiver<()>) -> eyre::Result<()> {
-        match rx.recv_timeout(self.inner.tuning.sync_compile_timeout) {
+        match rx.recv_timeout(self.inner.tier.sync_compile_timeout) {
             Ok(()) => Ok(()),
             Err(chan::RecvTimeoutError::Timeout) => {
                 eyre::bail!("timed out waiting for compilation to complete");
@@ -526,6 +481,11 @@ impl JitBackend {
         self.send_clear(Command::ClearAll);
     }
 
+    /// Returns whether callers wait for each compilation.
+    pub(crate) fn blocking(&self) -> bool {
+        matches!(self.inner.tier.tier2_compile, Tier2Compile::Blocking)
+    }
+
     /// Returns whether the runtime is enabled.
     pub fn enabled(&self) -> bool {
         self.inner.enabled.load(Ordering::Relaxed)
@@ -533,13 +493,13 @@ impl JitBackend {
 
     /// Pauses out-of-process helper execution.
     ///
-    /// Resident compiled functions are still returned by [`lookup`](Self::lookup), and lookup
-    /// events are still processed for stats, hotness tracking, and compilation dispatch. In
-    /// out-of-process mode, the helper process group is stopped until the pause depth returns to
-    /// zero, so dispatched helper requests remain buffered and resume once the helper continues.
-    /// In in-process mode, pause only tracks pause depth. In
-    /// [`blocking`](RuntimeConfig::blocking) mode the helper is never stopped, because the caller
-    /// itself waits on compilation: pause only tracks pause depth there too.
+    /// Resident compiled functions are still returned by [`status`](Self::status), and requests are
+    /// still handled and dispatched. In out-of-process mode, the helper process group is stopped
+    /// until the pause depth returns to zero, so dispatched helper requests remain buffered and
+    /// resume once the helper continues. In in-process mode, pause only tracks pause depth. In
+    /// [`Tier2Compile::Blocking`](evm2::tier::Tier2Compile::Blocking) mode the helper is never
+    /// stopped, because the caller itself waits on compilation: pause only tracks pause depth there
+    /// too.
     ///
     /// Pause delivery is best-effort and never blocks: callers pause around block validation on
     /// the engine's critical path. If the backend thread is not running or the command channel
@@ -580,7 +540,7 @@ impl JitBackend {
     ///   [`commands_dropped`](RuntimeStatsSnapshot::commands_dropped). Pause/resume signals are
     ///   idempotent and re-issued on the next pause cycle, so a dropped command self-heals.
     fn try_send_control(&self, cmd: Command) {
-        if self.inner.blocking || !self.inner.started.load(Ordering::Relaxed) {
+        if self.blocking() || !self.inner.started.load(Ordering::Relaxed) {
             return;
         }
         if self.inner.tx.try_send(cmd).is_err() {
@@ -625,10 +585,9 @@ impl JitBackend {
         let LazySpawnState { rx, config } = lazy;
 
         debug!(
-            blocking = self.inner.blocking,
-            workers = config.tuning.jit_worker_count,
+            blocking = config.blocking(),
+            workers = config.worker_count(),
             jit_mode = ?config.jit_mode,
-            hot_threshold = config.tuning.jit_hot_threshold,
             channel_capacity = config.tuning.channel_capacity,
             "spawning backend thread",
         );
@@ -714,7 +673,7 @@ impl JitBackend {
                 continue;
             }
 
-            match linker.link_stored(key, &stored) {
+            match linker.link_stored(key, &stored, 0) {
                 Ok(program) => {
                     out.push((key, Arc::new(program)));
                     loaded += 1;
@@ -775,7 +734,6 @@ impl BackendShared {
     pub(crate) fn stats(&self) -> RuntimeStatsSnapshot {
         self.stats.snapshot(stats::RuntimeStatsGauges {
             resident_entries: self.resident.len() as u64,
-            events_queued: self.events.len() as u64,
             command_queue_len: 0,
         })
     }

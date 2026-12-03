@@ -184,12 +184,18 @@ impl TierConfig {
         self.tier2_base.saturating_add(self.tier2_per_byte.saturating_mul(len))
     }
 
-    /// Returns whether tier 2 compiles bytecode of `len` bytes.
+    /// Returns whether bytecode of `len` bytes is within the length limit of tier 2, which empty
+    /// bytecode never is.
+    #[inline]
+    pub const fn tier2_fits(&self, len: usize) -> bool {
+        len != 0
+            && (self.tier2_max_bytecode_len == 0 || len <= self.tier2_max_bytecode_len as usize)
+    }
+
+    /// Returns whether tier 2 is on and compiles bytecode of `len` bytes.
     #[inline]
     pub const fn tier2_applies(&self, len: usize) -> bool {
-        self.tier2_enabled
-            && len != 0
-            && (self.tier2_max_bytecode_len == 0 || len <= self.tier2_max_bytecode_len as usize)
+        self.tier2_enabled && self.tier2_fits(len)
     }
 
     /// Returns the hotness above which a frame adds nothing.
@@ -461,7 +467,7 @@ pub(crate) fn build(code: &[u8], len: usize, mask: u16) -> Tier1Code {
     }
     // Without a site the copy differs from the code only where the code halts.
     if used == 0 {
-        bytes = Vec::new();
+        bytes.clear();
     }
     Tier1Code { bytes: bytes.into_boxed_slice(), mask: used | (mask & DUPN_BIT) }
 }
@@ -830,7 +836,7 @@ mod tests {
     #[test]
     fn tier1_threshold_is_inclusive() {
         let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
-        let (outcome, _) = run(&code.clone(), &mut host(SpecId::OSAKA, NEVER), 1_000);
+        let (outcome, _) = run(&code, &mut host(SpecId::OSAKA, NEVER), 1_000);
         let charge = 1_000 + (1_000 - outcome.gas_remaining) as u32;
         let tier = TierConfig { tier1_threshold: 2 * charge, ..TierConfig::reth() };
         let mut host = host(SpecId::OSAKA, tier);
@@ -930,7 +936,7 @@ mod tests {
         assert_eq!(code.tier2_state(), Tier2State::Failed);
         assert!(!code.request_tier2());
         // A clone shares the state, and a copy of the bytes starts over.
-        assert_eq!(code.clone().tier2_state(), Tier2State::Failed);
+        assert_eq!(code.tier2_state(), Tier2State::Failed);
         assert_eq!(legacy_bytecode(code.original_bytes()).tier2_state(), Tier2State::Idle);
         // Code that never tiers up is failed from the start.
         for never in [Bytecode::new(), Bytecode::new_eip7702(Default::default())] {

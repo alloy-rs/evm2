@@ -221,9 +221,9 @@ impl WorkerPool {
         result_tx: chan::Sender<WorkerResult>,
         config: RuntimeConfig,
         stats: Arc<RuntimeStats>,
+        worker_count: usize,
     ) -> Self {
-        let worker_count = config.tuning.jit_worker_count;
-        let queue_capacity = worker_count.saturating_mul(config.tuning.jit_worker_queue_capacity);
+        let queue_capacity = worker_count.saturating_mul(config.tier.worker_queue_capacity);
         let out_of_process_helper = create_out_of_process_helper(&config, stats);
         let mut threads = Vec::with_capacity(worker_count);
         let pool = (worker_count > 0).then(|| {
@@ -845,11 +845,7 @@ mod lifecycle_tests {
 
     fn workers(count: usize) -> WorkerPool {
         let (results, _rx) = chan::unbounded();
-        let config = RuntimeConfig {
-            tuning: super::super::RuntimeTuning { jit_worker_count: count, ..Default::default() },
-            ..Default::default()
-        };
-        WorkerPool::new(results, config, Arc::new(RuntimeStats::default()))
+        WorkerPool::new(results, RuntimeConfig::default(), Arc::new(RuntimeStats::default()), count)
     }
 
     #[test]
