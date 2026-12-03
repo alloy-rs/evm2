@@ -14,6 +14,7 @@ type BenchEvm = Evm<'static, BaseEvmTypes>;
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedBench {
     name: Cow<'static, str>,
+    fixture_path: &'static str,
     spec: SpecId,
     block: BlockEnv,
     db: InMemoryDB,
@@ -27,6 +28,7 @@ impl PreparedBench {
         let case = suite.case(&bench.name, spec);
         Self {
             name: bench.name.clone(),
+            fixture_path: bench.fixture_path,
             spec,
             block: case.block(),
             db: case.state(),
@@ -51,6 +53,27 @@ impl PreparedBench {
         group.bench_function(self.name.as_ref(), |b| {
             b.iter_batched(
                 || Runner::new(self),
+                |mut runner| {
+                    black_box(runner.run().unwrap_or_else(|err| {
+                        panic!("{} benchmark transaction must execute: {err:?}", self.name)
+                    }))
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    /// Benchmarks a transaction on bytecode that has never run, which no tier counted: each
+    /// iteration reads the pre-state again, so its bytecodes are new. Jump analysis runs outside
+    /// the measurement, as for the other cases.
+    pub(crate) fn bench_cold(&self, group: &mut BenchmarkGroup<'_, WallTime>, suites: &Suites) {
+        let case = suites.get(self.fixture_path).case(&self.name, self.spec);
+        group.bench_function(format!("{}/cold", self.name), |b| {
+            b.iter_batched(
+                || Runner {
+                    evm: new_evm(self.spec, self.block, case.state()),
+                    tx: self.tx.clone(),
+                },
                 |mut runner| {
                     black_box(runner.run().unwrap_or_else(|err| {
                         panic!("{} benchmark transaction must execute: {err:?}", self.name)

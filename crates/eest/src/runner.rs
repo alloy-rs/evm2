@@ -1,7 +1,7 @@
 use crate::{
     env::state_test_roots,
     execute::{ExecuteConfig, ExecutionMode, execute_test_suite},
-    harness::{TestSuite, contains_any, descend_all, run_json_harnesses},
+    harness::{TestSuite, contains_any, descend_all, run_json_harnesses, suffixed_roots},
 };
 #[cfg(feature = "jit")]
 use crate::{execute::execute_test_suites, execution::CompiledMode, harness::compiled_roots};
@@ -16,7 +16,7 @@ pub fn run() -> ExitCode {
 pub(crate) fn suites() -> Vec<TestSuite> {
     #[cfg(feature = "jit")]
     {
-        let mut suites = vec![suite()];
+        let mut suites = vec![suite(), tier1_suite()];
         suites.push(TestSuite {
             name: "statetests::jit",
             roots: compiled_roots(state_test_roots(), CompiledMode::Jit),
@@ -38,7 +38,19 @@ pub(crate) fn suites() -> Vec<TestSuite> {
 
     #[cfg(not(feature = "jit"))]
     {
-        vec![suite()]
+        vec![suite(), tier1_suite()]
+    }
+}
+
+/// Runs every fixture with each bytecode on its tier-1 copy from the first entry.
+fn tier1_suite() -> TestSuite {
+    TestSuite {
+        name: "statetests::tier1",
+        roots: suffixed_roots(state_test_roots(), "tier1"),
+        should_descend: descend_all,
+        should_ignore,
+        run_file: run_file_tier1,
+        run_files: None,
     }
 }
 
@@ -55,6 +67,10 @@ fn suite() -> TestSuite {
 
 fn run_file(path: PathBuf) -> Result<(), Failed> {
     run_file_with_mode(path, ExecutionMode::Interpreter)
+}
+
+fn run_file_tier1(path: PathBuf) -> Result<(), Failed> {
+    run_file_with_mode(path, ExecutionMode::Tier1)
 }
 
 fn run_file_with_mode(path: PathBuf, mode: ExecutionMode) -> Result<(), Failed> {

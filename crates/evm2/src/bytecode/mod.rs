@@ -4,11 +4,16 @@ use crate::{
     constants::{EIP7702_BYTECODE_LEN, EIP7702_MAGIC_BYTES, EIP7702_VERSION},
     interpreter::op,
     once_lock::OnceLock,
+    tier::{self, CompiledEntry, Tier1Code, Tier2State},
 };
 use alloc::sync::Arc;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, keccak256};
 use analysis::pad_legacy;
-use core::{cmp::Ordering, fmt, hash};
+use core::{
+    cmp::Ordering,
+    fmt, hash,
+    sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed},
+};
 use thiserror::Error;
 
 mod analysis;
@@ -66,6 +71,15 @@ struct BytecodeInner {
     jump_table: OnceLock<JumpTable>,
     /// Cached hash of the original bytecode.
     hash: OnceLock<B256>,
+    /// The work that the frames of this bytecode did, which decides its tier. Updated without
+    /// read-modify-write, so frames that run in parallel may lose some of it.
+    hotness: AtomicU32,
+    /// The tier-1 copy of the bytecode.
+    tier1: OnceLock<Tier1Code>,
+    /// The tier-2 compiled code of the bytecode.
+    compiled: OnceLock<CompiledEntry>,
+    /// Where the bytecode is on its way to tier 2, as a [`Tier2State`].
+    tier2_state: AtomicU8,
 }
 
 /// The kind of bytecode.
@@ -150,6 +164,10 @@ impl Bytecode {
                 let _ = hash.set(KECCAK256_EMPTY);
                 hash
             },
+            hotness: AtomicU32::new(0),
+            tier1: OnceLock::new(),
+            compiled: OnceLock::new(),
+            tier2_state: AtomicU8::new(Tier2State::Idle as u8),
         })
     }
 
@@ -179,6 +197,10 @@ impl Bytecode {
             bytecode,
             jump_table: OnceLock::new(),
             hash: OnceLock::new(),
+            hotness: AtomicU32::new(0),
+            tier1: OnceLock::new(),
+            compiled: OnceLock::new(),
+            tier2_state: AtomicU8::new(Tier2State::Idle as u8),
         })))
     }
 
@@ -257,6 +279,10 @@ impl Bytecode {
             bytecode: bytes,
             jump_table: OnceLock::new(),
             hash: OnceLock::new(),
+            hotness: AtomicU32::new(0),
+            tier1: OnceLock::new(),
+            compiled: OnceLock::new(),
+            tier2_state: AtomicU8::new(Tier2State::Idle as u8),
         })))
     }
 
@@ -301,6 +327,10 @@ impl Bytecode {
                 cached
             },
             hash: OnceLock::new(),
+            hotness: AtomicU32::new(0),
+            tier1: OnceLock::new(),
+            compiled: OnceLock::new(),
+            tier2_state: AtomicU8::new(Tier2State::Idle as u8),
         })))
     }
 
@@ -393,6 +423,97 @@ impl Bytecode {
     pub fn original_byte_slice(&self) -> &[u8] {
         let inner = self.inner();
         unsafe { inner.bytecode.get_unchecked(..inner.original_len) }
+    }
+
+    /// Returns the work that frames of this bytecode did, which decides its
+    /// [tier](crate::tier::TierConfig).
+    ///
+    /// Always zero for empty and EIP-7702 bytecode, which never tier up.
+    #[inline]
+    pub fn hotness(&self) -> u32 {
+        self.0.as_ref().map_or(0, |inner| inner.hotness.load(Relaxed))
+    }
+
+    /// Sets the hotness. Does nothing for empty and EIP-7702 bytecode.
+    ///
+    /// Not a read-modify-write: if frames of this bytecode run in parallel, one may overwrite the
+    /// hotness another one set.
+    #[inline]
+    pub(crate) fn set_hotness(&self, hotness: u32) {
+        if let Some(inner) = &self.0
+            && inner.kind == BytecodeKind::Legacy
+        {
+            inner.hotness.store(hotness, Relaxed);
+        }
+    }
+
+    /// Returns the tier-1 copy for a config with the pattern `mask`, building it unless the
+    /// bytecode has one, or `None` if the bytecode never tiers up.
+    #[inline]
+    pub(crate) fn tier1(&self, mask: u16) -> Option<&Tier1Code> {
+        let inner = self.0.as_ref()?;
+        if inner.kind != BytecodeKind::Legacy {
+            return None;
+        }
+        Some(inner.tier1.get_or_init(|| tier::build(&inner.bytecode, inner.original_len, mask)))
+    }
+
+    /// Returns where this bytecode is on its way to tier 2. Empty and EIP-7702 bytecode are always
+    /// [`Tier2State::Failed`], since they never run compiled code.
+    #[inline]
+    pub fn tier2_state(&self) -> Tier2State {
+        match self.0.as_ref().filter(|inner| inner.kind == BytecodeKind::Legacy) {
+            None => Tier2State::Failed,
+            Some(inner) => match inner.tier2_state.load(Relaxed) {
+                0 => Tier2State::Idle,
+                1 => Tier2State::Requested,
+                _ => Tier2State::Failed,
+            },
+        }
+    }
+
+    /// Moves this bytecode from [`Tier2State::Idle`] to [`Tier2State::Requested`], and returns
+    /// whether this call did, so that one caller asks for the compiled code.
+    #[inline]
+    pub fn request_tier2(&self) -> bool {
+        self.0.as_ref().filter(|inner| inner.kind == BytecodeKind::Legacy).is_some_and(|inner| {
+            inner
+                .tier2_state
+                .compare_exchange(
+                    Tier2State::Idle as u8,
+                    Tier2State::Requested as u8,
+                    Relaxed,
+                    Relaxed,
+                )
+                .is_ok()
+        })
+    }
+
+    /// Sets where this bytecode is on its way to tier 2. Does nothing for empty and EIP-7702
+    /// bytecode.
+    #[inline]
+    pub fn set_tier2_state(&self, state: Tier2State) {
+        if let Some(inner) = self.0.as_ref().filter(|inner| inner.kind == BytecodeKind::Legacy) {
+            inner.tier2_state.store(state as u8, Relaxed);
+        }
+    }
+
+    /// Returns the compiled code of this bytecode, if a runner installed it.
+    #[inline]
+    pub fn compiled(&self) -> Option<&CompiledEntry> {
+        self.0.as_ref()?.compiled.get()
+    }
+
+    /// Installs compiled code in this bytecode and returns it. Returns `entry` in the error if the
+    /// bytecode has compiled code already, or never tiers up.
+    #[inline]
+    pub fn set_compiled(&self, entry: CompiledEntry) -> Result<&CompiledEntry, CompiledEntry> {
+        let Some(inner) = &self.0 else { return Err(entry) };
+        if inner.kind != BytecodeKind::Legacy {
+            return Err(entry);
+        }
+        inner.compiled.set(entry)?;
+        Ok(inner.compiled.get().expect("compiled code was just set"))
     }
 
     /// Returns the length of the original bytes (without padding).

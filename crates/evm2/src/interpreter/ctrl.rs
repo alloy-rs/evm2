@@ -22,6 +22,12 @@ impl<'a> BytecodeRef<'a> {
         }
     }
 
+    /// Points the view at `base`, the start of a copy of the bytecode with the same length.
+    #[inline]
+    pub(crate) fn set_base(&mut self, base: *const u8) {
+        self.base = NonNull::new(base.cast_mut()).expect("base is not null");
+    }
+
     /// Returns a pointer to the start of the bytecode.
     #[inline]
     pub const fn as_ptr(&self) -> *const u8 {

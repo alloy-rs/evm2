@@ -6,6 +6,7 @@ use crate::{
         dispatch::{NoInspector, run_state},
         op,
     },
+    tier,
 };
 
 /// Runs a frame without an inspector to its stop.
@@ -29,8 +30,11 @@ pub(in crate::interpreter) unsafe fn run<T: EvmTypesHost, C: EvmConfig<T>>(
                 match pc.op() {
                     $(
                         $op => {
-                            // The table maps the unknown opcodes of a spec to `INVALID`.
-                            let opcode = if C::OPCODE_CONFIG.is_unknown_opcode($op) {
+                            // The table maps the unknown opcodes of a spec to `INVALID`, except
+                            // the super opcodes, which run the sites of a tier-1 copy.
+                            let opcode = if C::OPCODE_CONFIG.is_unknown_opcode($op)
+                                && !tier::is_super($op)
+                            {
                                 op::INVALID
                             } else {
                                 $op

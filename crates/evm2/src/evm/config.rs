@@ -7,6 +7,7 @@ use crate::{
         Host,
         dispatch::{ConfigInstrTables, InstrTable, SelectorInstrTables},
     },
+    tier::{self, TierConfig},
     version::Version,
 };
 use core::fmt::Debug;
@@ -151,6 +152,9 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     #[cfg(dispatch_match)]
     #[derive_where(skip)]
     pub(crate) match_loop: MatchLoop<T>,
+    pub(crate) tier: TierConfig,
+    /// The tier-1 patterns that the opcode config allows.
+    pub(crate) tier1_mask: u16,
 }
 
 impl<T: EvmTypesHost> ExecutionConfig<T> {
@@ -195,15 +199,18 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
         #[cfg(dispatch_match)] match_loop: MatchLoop<T>,
     ) -> Self {
         let i = base_spec_id as usize;
+        let opcode_config = SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i];
         Self {
             base_spec_id,
             version: Version::new(base_spec_id),
-            opcode_config: SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i],
+            opcode_config,
             instructions: &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
             inspect_instructions:
                 &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
             #[cfg(dispatch_match)]
             match_loop,
+            tier: TierConfig::reth(),
+            tier1_mask: tier::mask(opcode_config),
         }
     }
 
@@ -219,6 +226,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
             #[cfg(dispatch_match)]
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
+            tier: TierConfig::reth(),
+            tier1_mask: tier::mask(C::OPCODE_CONFIG),
         }
     }
 
@@ -245,6 +254,19 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
         }
         self.version = version;
         self
+    }
+
+    /// Replaces the thresholds at which bytecode moves up the tiers.
+    #[inline]
+    pub const fn with_tier_config(mut self, tier: TierConfig) -> Self {
+        self.tier = tier;
+        self
+    }
+
+    /// Returns the thresholds at which bytecode moves up the tiers.
+    #[inline]
+    pub const fn tier_config(&self) -> &TierConfig {
+        &self.tier
     }
 
     /// Returns the active base specification ID.

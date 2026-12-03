@@ -1,4 +1,4 @@
-use evm2::{BaseEvmTypes, Evm};
+use evm2::{BaseEvmTypes, Evm, tier::TierConfig};
 #[cfg(feature = "jit")]
 use evm2_jit_runtime::{evm2_evm::JitInterpreterRunner, runtime::JitBackend};
 use std::{error::Error, fmt};
@@ -9,6 +9,8 @@ pub enum ExecutionMode {
     /// Run through the evm2 interpreter.
     #[default]
     Interpreter,
+    /// Run through the interpreter on the tier-1 copy of every bytecode from its first entry.
+    Tier1,
     /// Run through the evm2 JIT runtime, falling back to the interpreter for unsupported code.
     #[cfg(feature = "jit")]
     Jit,
@@ -56,6 +58,7 @@ impl Error for ExecutionResourceError {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutionResources {
+    mode: ExecutionMode,
     #[cfg(feature = "jit")]
     backend: Option<JitBackend>,
 }
@@ -64,26 +67,26 @@ impl ExecutionResources {
     #[cfg(feature = "jit")]
     pub(crate) fn new(mode: ExecutionMode) -> Result<Self, ExecutionResourceError> {
         let backend = match mode {
-            ExecutionMode::Interpreter => None,
+            ExecutionMode::Interpreter | ExecutionMode::Tier1 => None,
             ExecutionMode::Jit | ExecutionMode::Aot => {
                 let aot = mode == ExecutionMode::Aot;
                 Some(crate::jit::make_backend(aot).map_err(ExecutionResourceError)?)
             }
         };
-        Ok(Self { backend })
+        Ok(Self { mode, backend })
     }
 
     #[cfg(not(feature = "jit"))]
     pub(crate) const fn new(mode: ExecutionMode) -> Result<Self, ExecutionResourceError> {
-        let _ = mode;
-        Ok(Self {})
+        Ok(Self { mode })
     }
 
     #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {
+    pub(crate) fn configure_evm(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
+        self.configure_tiers(evm);
         if let Some(backend) = &self.backend {
-            _evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+            evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
         }
     }
 
@@ -123,7 +126,15 @@ impl ExecutionResources {
 
     #[cfg(not(feature = "jit"))]
     #[inline]
-    pub(crate) const fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {
-        let _ = self;
+    pub(crate) fn configure_evm(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
+        self.configure_tiers(evm);
+    }
+}
+
+impl ExecutionResources {
+    fn configure_tiers(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
+        if self.mode == ExecutionMode::Tier1 {
+            evm.set_tier_config(TierConfig { tier1_threshold: 0, ..TierConfig::reth() });
+        }
     }
 }

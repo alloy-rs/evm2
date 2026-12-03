@@ -18,11 +18,17 @@ pub struct OpcodeConfig<T: EvmTypesHost> {
     instruction_impls: InstructionImplTable<T>,
     /// Per-opcode revision for dispatch-table rebuild decisions.
     revisions: [u8; 256],
-    /// Number of times each opcode's instruction was set.
+    /// Number of times each opcode's instruction was set, and [`CUSTOM_INSTRUCTION`] if it was set
+    /// after the base config was complete.
     instruction_sets: [u8; 256],
+    /// Whether [`Self::set_instruction`] now counts as customizing the base config.
+    base_complete: bool,
     /// The base spec whose table this config started from.
     origin: SpecId,
 }
+
+/// Set in the number of sets of an opcode that a derived config changed.
+const CUSTOM_INSTRUCTION: u8 = 0x80;
 
 pub(crate) struct InstructionInfo<T: EvmTypesHost> {
     pub(crate) instr: InstructionImplFn<T>,
@@ -50,7 +56,15 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
             instruction_impls: InstructionImplTable::empty(),
             revisions: [0; 256],
             instruction_sets: [0; 256],
+            base_complete: false,
         }
+    }
+
+    /// Marks the opcodes set so far as those of the base config, so that later instructions count
+    /// as custom.
+    #[inline]
+    pub(super) const fn complete_base(&mut self) {
+        self.base_complete = true;
     }
 
     /// Returns the static gas cost for `opcode`.
@@ -76,6 +90,13 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
     #[inline]
     pub const fn is_defined(&self, opcode: u8) -> bool {
         !self.is_unknown_opcode(opcode)
+    }
+
+    /// Returns whether a config derived from a base config replaced or added the instruction of
+    /// `opcode`.
+    #[inline]
+    pub(crate) const fn is_custom(&self, opcode: u8) -> bool {
+        self.instruction_sets[opcode as usize] & CUSTOM_INSTRUCTION != 0
     }
 
     /// Returns whether the instruction of `opcode` was overridden or added relative to `base`, a
@@ -174,6 +195,9 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         assert!(opcode != op::INVALID, "INVALID opcode cannot be overridden");
         self.set_static_gas(opcode, gas);
         self.instruction_sets[opcode as usize] += 1;
+        if self.base_complete {
+            self.instruction_sets[opcode as usize] |= CUSTOM_INSTRUCTION;
+        }
         if self.instruction_impls.set(opcode, I::execute, I::FLAGS) {
             self.bump_revision(opcode);
         }

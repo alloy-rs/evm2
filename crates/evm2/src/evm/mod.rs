@@ -127,6 +127,7 @@ use crate::{
         MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
     },
     registry::{HandlerResult, TxRegistry},
+    tier::TierConfig,
     trustme,
     version::{EvmFeatures, GasId, GasParams},
 };
@@ -1175,6 +1176,17 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.refresh_runner_support();
     }
 
+    /// Replaces the thresholds at which bytecode moves up the tiers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an interpreter frame is currently executing.
+    #[inline]
+    pub fn set_tier_config(&mut self, tier: TierConfig) {
+        self.assert_execution_config_mutable();
+        self.execution_config.tier = tier;
+    }
+
     /// Removes the optional external interpreter runner.
     #[inline]
     pub fn clear_interpreter_runner(&mut self) -> Option<Arc<dyn InterpreterRunner<T>>> {
@@ -2009,12 +2021,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // interpreter run.
             unsafe { trustme::decouple_lt_mut(inspector) }
         });
+        // The runner cannot change while the EVM runs, so the frame borrows it instead of cloning
+        // the `Arc`, which writes a refcount that every frame of every thread shares.
         let runner = guard
             .evm
             .interpreter_runner
-            .as_ref()
+            .as_deref()
             .filter(|_| guard.evm.runner_supported == Some(true))
-            .cloned();
+            // SAFETY: `assert_interpreter_runner_mutable` keeps the runner in place until this
+            // frame returns.
+            .map(|runner| unsafe { trustme::decouple_lt(runner) });
         let stop = if let Some(inspector) = inspector {
             interp_ref.run_inspect(guard.evm, inspector)
         } else if let Some(runner) = runner
