@@ -1502,6 +1502,35 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     ///
     /// Before calling it, the current erased database, precompile provider, and optional inspector
     /// must be verified with [`Self::evm_is_send`] or [`Self::evm_is_send_with_inspector`].
+    ///
+    /// The EVM's associated types must also be `Send`:
+    ///
+    /// ```compile_fail,E0277
+    /// use alloy_consensus::transaction::Recovered;
+    /// use evm2::{BaseEvmConfigSelector, Evm, EvmTypesHost, SpecId, ethereum::TxEnvelope};
+    /// use std::{cell::Cell, rc::Rc};
+    ///
+    /// struct RcExtTypes;
+    ///
+    /// impl EvmTypesHost for RcExtTypes {
+    ///     type ConfigSelector = BaseEvmConfigSelector;
+    ///     type SpecId = SpecId;
+    ///     type Tx = TxEnvelope;
+    ///     type EvmExt = Rc<Cell<usize>>;
+    ///     type MessageExt = ();
+    ///     type MessageResultExt = ();
+    ///     type TxEnvExt = ();
+    ///     type TxResultExt = ();
+    ///     type BlockEnvExt = ();
+    ///     type Host<'a> = Evm<'a, Self>;
+    /// }
+    ///
+    /// fn assert_send(_: impl Send) {}
+    ///
+    /// fn transact(evm: &mut Evm<'static, RcExtTypes>, tx: &Recovered<TxEnvelope>) {
+    ///     assert_send(evm.transact_async_send(tx));
+    /// }
+    /// ```
     #[cfg(feature = "async")]
     pub fn transact_async_send<'fut>(
         &'fut mut self,
@@ -1510,7 +1539,14 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     + Send
     + 'fut
     where
-        T::Tx: Sync,
+        T::SpecId: Send,
+        T::Tx: Send + Sync,
+        T::EvmExt: Send,
+        T::MessageExt: Send,
+        T::MessageResultExt: Send,
+        T::TxEnvExt: Send,
+        T::TxResultExt: Send,
+        T::BlockEnvExt: Send,
         'a: 'static,
     {
         self.assert_erased_send();
@@ -1521,7 +1557,8 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         // requires all erased EVM fields to have been verified by `Evm::evm_is_send`.
         unsafe {
             r#async::on_fiber_result_with_stack(stack, move || {
-                let SendEvmRef { evm } = evm;
+                // `{ evm }` captures the whole wrapper rather than only its inner field.
+                let SendEvmRef { evm } = { evm };
                 evm.transact(tx)
             })
         }
