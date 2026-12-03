@@ -143,6 +143,12 @@ fn request_program<T: EvmTypesHost>(
         backend.count_interpreter_fallback();
         return None;
     }
+    // Compiled code cannot run this frame, such as one with more gas than a compiled program holds,
+    // so the bytecode is not compiled for it.
+    if !can_run_compiled(interpreter) {
+        backend.count_interpreter_fallback();
+        return None;
+    }
     // The runtime may have a tighter limit than the host's.
     if !backend.tier_config().tier2_fits(len) {
         bytecode.set_tier2_state(Tier2State::Failed);
@@ -152,16 +158,19 @@ fn request_program<T: EvmTypesHost>(
     let key = RuntimeCacheKey { code_hash: interpreter.original_bytecode_hash(), spec_id };
     let blocking = backend.tier_config().is_blocking();
     let mut status = backend.status(&key);
-    // A frame that waits joins the compilation that is under way. One that failed, timed out, or
-    // was dropped leaves nothing to run, and the bytecode does not ask again.
+    // A frame that waits joins the compilation that is under way. If it ends without a program that
+    // failed, the bytecode does not ask again. One that timed out or was dropped for a full queue
+    // left nothing to run for this frame only, and the next one asks again.
     if blocking && matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
         if let Err(error) = backend.compile_jit_sync(key, bytecode.original_bytes()) {
             warn!(code_hash = %key.code_hash, %error, "blocking compilation did not complete");
         }
-        status = match backend.status(&key) {
-            ready @ CompileStatus::Ready(_) => ready,
-            _ => CompileStatus::Failed,
-        };
+        status = backend.status(&key);
+        if matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
+            bytecode.set_tier2_state(Tier2State::Idle);
+            backend.count_interpreter_fallback();
+            return None;
+        }
     }
     let program = match status {
         CompileStatus::Ready(program) => {
@@ -490,6 +499,8 @@ mod tests {
         let backend = blocking_backend();
         assert_eq!(run_interpreter(&backend, &mut interpreter, &mut host), None);
         assert_eq!(backend.stats().interpreter_fallbacks, 1);
+        // The frame is no reason to compile the bytecode.
+        assert_eq!(backend.stats().compilations_dispatched, 0);
     }
 
     #[test]
@@ -1311,6 +1322,23 @@ mod slot_tests {
         assert_eq!(run_frame(&backend, &mut host, &second), Some(InstrStop::Return));
         assert!(second.compiled().is_some());
         assert_eq!(backend.stats().compilations_dispatched, 1);
+    }
+
+    #[test]
+    fn a_blocking_request_that_the_backend_drops_is_asked_again() {
+        // The pending-job cap drops every request, and the wait ends with nothing to run.
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig { max_pending_jobs: 0, ..TierConfig::eager() },
+            ..Default::default()
+        })
+        .unwrap();
+        let mut host = host(SpecId::CANCUN, TierConfig::eager());
+        let code = code();
+        for _ in 0..3 {
+            assert_eq!(run_frame(&backend, &mut host, &code), None);
+            assert_eq!(code.tier2_state(), Tier2State::Idle);
+        }
+        assert_eq!(backend.stats().interpreter_fallbacks, 3);
     }
 
     #[test]
