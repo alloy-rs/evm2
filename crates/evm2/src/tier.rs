@@ -810,8 +810,7 @@ mod tests {
     #[test]
     fn a_frame_that_starts_after_the_first_byte_runs_tier_0() {
         let code = legacy_bytecode([op::PUSH1, op::PUSH2, op::PUSH1, 3, op::JUMP, op::JUMPDEST]);
-        let message =
-            Message::<TestTypes> { code: code.clone(), gas_limit: 1_000, ..test_message() };
+        let message = Message::<TestTypes> { code, gas_limit: 1_000, ..test_message() };
         for (pc, tier1) in [(0, true), (1, false)] {
             let mut tiered = host(SpecId::OSAKA, ALWAYS);
             let mut interp = Interpreter::<TestTypes>::new(&message);
