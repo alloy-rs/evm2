@@ -624,7 +624,8 @@ impl<'a> State<'a> {
     ) -> Result<&'h mut Account, LoadError> {
         if let Some(account) = last_account.get(address) {
             debug_assert!(
-                accounts.get(address).map(core::ptr::from_ref) == Some(account.as_ptr().cast_const()),
+                accounts.get(address).map(core::ptr::from_ref)
+                    == Some(account.as_ptr().cast_const()),
                 "the cached account entry is stale",
             );
             // SAFETY: The cached entry points into the accounts map, which has not changed shape
