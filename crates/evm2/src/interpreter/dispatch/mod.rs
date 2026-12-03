@@ -53,6 +53,10 @@ macro_rules! for_each_opcode_value {
 }
 
 core::cfg_select! {
+    all(tco, feature = "tos") => {
+        mod tco_tos;
+        use tco_tos as imp;
+    }
     tco => {
         mod tco;
         use tco as imp;

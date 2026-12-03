@@ -2,6 +2,18 @@ use super::{Gas, InterpreterState, Pc, Result, StackMut, Word};
 use crate::EvmTypesHost;
 use bitflags::bitflags;
 
+/// Function signature of an instruction's run on a stack whose top word is held apart: `base` and
+/// `len` are the stack's words and length, and `top` holds the top word, whose slot below `len` is
+/// stale. It leaves the new top word in `top` and the words below it in the stack.
+#[cfg(feature = "tos")]
+pub(crate) type TosImplFn<T> = fn(
+    pc: &mut Pc,
+    base: *mut Word,
+    len: &mut usize,
+    top: &mut Word,
+    state: &mut InterpreterState<'_, '_, T>,
+) -> Result;
+
 /// Function signature of an `#[instruction]`.
 pub(crate) type InstructionImplFn<T> =
     fn(pc: &mut Pc, stack: StackMut<'_>, state: &mut InterpreterState<'_, '_, T>) -> Result;
@@ -30,6 +42,12 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
     /// fixed number of stack inputs and outputs. `#[instruction]` sets it unless
     /// `no_stack_preamble`.
     const LOGIC: Option<InstructionLogic<T>> = None;
+
+    /// The instruction's run with the top stack word held apart, for instructions the tail-call
+    /// dispatch runs that way.
+    #[cfg(feature = "tos")]
+    #[doc(hidden)]
+    const TOS: Option<TosImplFn<T>> = None;
 
     /// Executes this instruction.
     fn execute(pc: &mut Pc, stack: StackMut<'_>, state: &mut InterpreterState<'_, '_, T>)
