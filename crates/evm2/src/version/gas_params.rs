@@ -246,7 +246,7 @@ impl GasParams {
         let len = len as u64;
         self.get(GasId::MemoryLinearCost)
             .saturating_mul(len)
-            .saturating_add(len.saturating_mul(len) / self.get(GasId::MemoryQuadraticReduction))
+            .saturating_add(div(len.saturating_mul(len), self.get(GasId::MemoryQuadraticReduction)))
     }
 
     /// Calculates dynamic `EXP` gas.
@@ -311,7 +311,7 @@ impl GasParams {
     /// Returns `CALL` stipend reduction.
     #[inline]
     pub const fn call_stipend_reduction(&self, gas_limit: u64) -> u64 {
-        gas_limit - gas_limit / self.get(GasId::CallStipendReduction)
+        gas_limit - div(gas_limit, self.get(GasId::CallStipendReduction))
     }
 
     /// Calculates dynamic `SSTORE` gas.
@@ -524,6 +524,13 @@ fn count_zero_bytes(data: &[u8]) -> u64 {
         .map(|c| c.iter().map(|&b| if b == 0 { STEP } else { 0 }).sum::<u8>() as u64)
         .sum::<u64>()
         / STEP as u64
+}
+
+/// Divides `value` by `divisor`, with a shift for the usual power-of-two divisors, which is much
+/// faster than a 64-bit division.
+#[inline]
+const fn div(value: u64, divisor: u64) -> u64 {
+    if divisor.is_power_of_two() { value >> divisor.trailing_zeros() } else { value / divisor }
 }
 
 #[cfg(test)]
