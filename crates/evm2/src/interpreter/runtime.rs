@@ -969,8 +969,14 @@ pub(crate) struct InterpreterPool<T: EvmTypesHost> {
 }
 
 impl<T: EvmTypesHost> InterpreterPool<T> {
-    pub(crate) const fn new() -> Self {
-        Self { frames: Vec::new() }
+    /// Creates a pool holding one idle frame, so the first top-level message does not allocate
+    /// its interpreter and stack.
+    pub(crate) fn with_frame() -> Self {
+        // SAFETY: `pop` calls `init` on every pooled frame before it is used.
+        let frame = Box::new(unsafe { Interpreter::uninit() });
+        let mut frames = Vec::with_capacity(4);
+        frames.push(frame);
+        Self { frames }
     }
 
     pub(crate) fn pop<'frame, 'host>(
