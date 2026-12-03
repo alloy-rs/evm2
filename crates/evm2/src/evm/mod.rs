@@ -383,7 +383,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             state: State::new_mono(database),
             ext,
             precompiles,
-            interpreter_pool: InterpreterPool::with_frame(),
+            interpreter_pool: InterpreterPool::new(),
             inspector: None,
             inspect_system_calls: false,
             initial_call_depth: 0,

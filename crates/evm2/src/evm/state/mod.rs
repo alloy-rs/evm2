@@ -47,12 +47,6 @@ use core::{
 };
 use derive_where::derive_where;
 
-/// Accounts a new state reserves room for in its transaction overlay and accepted cache.
-const INITIAL_ACCOUNTS: usize = 8;
-
-/// Journal entries a new state reserves room for.
-const INITIAL_JOURNAL: usize = 16;
-
 /// Mutable EVM state with an accepted-state cache, transaction layer, and reversible journal.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -239,18 +233,13 @@ impl<'a> State<'a> {
     }
 
     pub(crate) fn new_mono(initial: Box<dyn DynDatabase + 'a>) -> Self {
-        // A transaction loads at least its sender, recipient, and beneficiary, and journals their
-        // changes: sizing the overlays up front keeps the first transaction from growing them one
-        // step at a time.
-        let mut database = CacheDB::new(initial);
-        database.cache.accounts.reserve(INITIAL_ACCOUNTS);
         Self {
-            accounts: AddressMap::with_capacity_and_hasher(INITIAL_ACCOUNTS, Default::default()),
+            accounts: AddressMap::default(),
             storage_pool: storage_pool::StoragePool::default(),
             transient_storage: StorageKeyMap::default(),
             inner: StateInner {
-                database,
-                journal: Vec::with_capacity(INITIAL_JOURNAL),
+                database: CacheDB::new(initial),
+                journal: Vec::new(),
                 logs: Vec::new(),
                 prewarm_set: PrewarmSet::new(),
             },
