@@ -1,8 +1,8 @@
-use crate::fixture::{CompiledAccount, Suites};
+use crate::fixture::Suites;
 use alloy_primitives::{B256, map::B256Map};
 use criterion::{BatchSize, BenchmarkGroup, black_box, measurement::WallTime};
 use evm2::{
-    BaseEvmTypes, Evm, InterpreterRunner, Precompiles, SpecId,
+    BaseEvmTypes, Evm, ExecutionConfig, InterpreterRunner, Precompiles, SpecId, Version,
     env::BlockEnv,
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
     evm::InMemoryDB,
@@ -14,8 +14,7 @@ use evm2_jit_context::{EvmCompilerFn, can_run_compiled};
 use evm2_jit_llvm::EvmLlvmBackend;
 use evm2_jit_runtime::{
     EvmCompiler, OptimizationLevel,
-    evm2_evm::JitInterpreterRunner,
-    runtime::{JitBackend, RuntimeCacheKey, RuntimeConfig},
+    runtime::{JitBackend, RuntimeConfig},
 };
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
@@ -48,7 +47,6 @@ pub(crate) struct PreparedBench {
     tx: RecoveredTxEnvelope,
     entry_bytecode: Option<alloy_primitives::Bytes>,
     functions: Arc<B256Map<EvmCompilerFn>>,
-    accounts: Arc<Vec<CompiledAccount>>,
 }
 
 impl PreparedBench {
@@ -93,7 +91,6 @@ impl PreparedBench {
             tx: case.tx(),
             entry_bytecode: case.entry_bytecode(),
             functions: Arc::new(functions),
-            accounts: Arc::new(accounts),
         })
     }
 
@@ -149,25 +146,27 @@ impl PreparedBench {
         }
 
         if self.jit == JitBench::Full {
-            // The runner reads the compiled code from the bytecode of each account after the
-            // first frame, and finds it in the backend before that.
-            let backend =
-                JitBackend::new(RuntimeConfig { tier: TierConfig::eager(), ..Default::default() })
-                    .expect("benchmark JIT backend must start");
-            for account in self.accounts.iter() {
-                let key = RuntimeCacheKey { code_hash: account.code_hash, spec_id: self.spec };
-                backend
-                    .compile_jit_sync(key, account.bytecode.clone())
-                    .expect("benchmark JIT compilation must complete");
-            }
+            // The eager tier config compiles each bytecode at its first frame, which the first run
+            // does outside the measurement. The runner then reads the compiled code from the
+            // bytecode of each account.
+            let exec = ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(
+                self.spec,
+                Version::new(self.spec),
+            );
+            let backend = JitBackend::new(
+                RuntimeConfig { tier: TierConfig::eager(), ..Default::default() },
+                &exec,
+            )
+            .expect("benchmark JIT backend must start");
+            let runner = || {
+                let mut evm = new_evm(self.spec, self.block, self.db.clone());
+                evm.set_interpreter_runner(backend.runner());
+                Runner { evm, tx: self.tx.clone() }
+            };
+            drop(runner().run().expect("benchmark JIT warm-up transaction must execute"));
             group.bench_function(format!("{}/jit/runner", self.name), |b| {
                 b.iter_batched(
-                    || {
-                        let mut evm = new_evm(self.spec, self.block, self.db.clone());
-                        evm.set_tier_config(TierConfig::eager());
-                        evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
-                        Runner { evm, tx: self.tx.clone() }
-                    },
+                    runner,
                     |mut runner| {
                         black_box(runner.run().unwrap_or_else(|err| {
                             panic!(

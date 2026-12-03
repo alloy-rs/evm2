@@ -4,16 +4,19 @@ use crate::{
     EvmCompilerFn,
     runtime::{storage::RuntimeCacheKey, worker::JitCodeBacking},
 };
-use alloy_primitives::{B256, Bytes};
-use evm2::SpecId;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
+#[cfg(test)]
+use alloy_primitives::{B256, Bytes};
+#[cfg(test)]
+use evm2::SpecId;
+
 /// Where the compilation of one program is.
 #[derive(Clone, Debug)]
-pub enum CompileStatus {
+pub(crate) enum CompileStatus {
     /// A compiled program is resident.
     Ready(Arc<CompiledProgram>),
     /// A request awaits a worker, or a worker compiles the program.
@@ -28,7 +31,7 @@ pub enum CompileStatus {
 }
 
 /// A compiled EVM program kept alive in the resident map.
-pub struct CompiledProgram {
+pub(crate) struct CompiledProgram {
     /// The callable compiled function.
     pub func: EvmCompilerFn,
     /// The cache key this program was compiled for.
@@ -99,8 +102,9 @@ fn next_serial() -> u64 {
 }
 
 /// Request to prepare an AOT artifact.
+#[cfg(test)]
 #[derive(Clone, Debug)]
-pub struct AotRequest {
+pub(crate) struct AotRequest {
     /// The code hash of the contract bytecode.
     pub code_hash: B256,
     /// The raw contract bytecode.
@@ -111,7 +115,7 @@ pub struct AotRequest {
 
 /// Whether this program was compiled AOT or JIT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProgramKind {
+pub(crate) enum ProgramKind {
     /// Loaded from a pre-compiled artifact at startup.
     Aot,
     /// Compiled at runtime by the JIT.

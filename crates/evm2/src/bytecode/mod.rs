@@ -3,8 +3,9 @@
 use crate::{
     constants::{EIP7702_BYTECODE_LEN, EIP7702_MAGIC_BYTES, EIP7702_VERSION},
     interpreter::op,
+    jit_glue::{CompiledEntry, Tier2State},
     once_lock::OnceLock,
-    tier::{self, CompiledEntry, Tier1Code, Tier2State},
+    tier::{self, Tier1Code},
 };
 use alloc::sync::Arc;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, keccak256};
@@ -441,7 +442,7 @@ impl Bytecode {
     ///
     /// Always zero for empty and EIP-7702 bytecode, which never tier up.
     #[inline]
-    pub fn hotness(&self) -> u32 {
+    pub(crate) fn hotness(&self) -> u32 {
         self.0.as_ref().map_or(0, |inner| inner.hotness.load(Relaxed))
     }
 
@@ -467,7 +468,7 @@ impl Bytecode {
     /// Returns where this bytecode is on its way to tier 2. Empty and EIP-7702 bytecode are always
     /// [`Tier2State::Failed`], since they never run compiled code.
     #[inline]
-    pub fn tier2_state(&self) -> Tier2State {
+    pub(crate) fn tier2_state(&self) -> Tier2State {
         match self.legacy_inner() {
             None => Tier2State::Failed,
             Some(inner) => match inner.tier2_state.load(Relaxed) {
@@ -481,7 +482,7 @@ impl Bytecode {
     /// Moves this bytecode from [`Tier2State::Idle`] to [`Tier2State::Requested`], and returns
     /// whether this call did, so that one caller asks for the compiled code.
     #[inline]
-    pub fn request_tier2(&self) -> bool {
+    pub(crate) fn request_tier2(&self) -> bool {
         self.legacy_inner().is_some_and(|inner| {
             inner
                 .tier2_state
@@ -498,7 +499,7 @@ impl Bytecode {
     /// Sets where this bytecode is on its way to tier 2. Does nothing for empty and EIP-7702
     /// bytecode.
     #[inline]
-    pub fn set_tier2_state(&self, state: Tier2State) {
+    pub(crate) fn set_tier2_state(&self, state: Tier2State) {
         if let Some(inner) = self.legacy_inner() {
             inner.tier2_state.store(state as u8, Relaxed);
         }
@@ -506,14 +507,17 @@ impl Bytecode {
 
     /// Returns the compiled code of this bytecode, if a runner installed it.
     #[inline]
-    pub fn compiled(&self) -> Option<&CompiledEntry> {
+    pub(crate) fn compiled(&self) -> Option<&CompiledEntry> {
         self.0.as_ref()?.compiled.get()
     }
 
     /// Installs compiled code in this bytecode and returns it. Returns `entry` in the error if the
     /// bytecode has compiled code already, or never tiers up.
     #[inline]
-    pub fn set_compiled(&self, entry: CompiledEntry) -> Result<&CompiledEntry, CompiledEntry> {
+    pub(crate) fn set_compiled(
+        &self,
+        entry: CompiledEntry,
+    ) -> Result<&CompiledEntry, CompiledEntry> {
         let Some(inner) = self.legacy_inner() else { return Err(entry) };
         inner.compiled.set(entry)?;
         Ok(inner.compiled.get().expect("compiled code was just set"))

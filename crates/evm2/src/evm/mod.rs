@@ -212,6 +212,12 @@ pub trait InterpreterRunner<T: EvmTypesHost>: core::fmt::Debug + Send + Sync + '
     fn supports(&self, _config: &ExecutionConfig<T>) -> bool {
         true
     }
+
+    /// Returns the [`TierConfig`] that the EVM applies when this runner is set, or `None` to keep
+    /// the one of the execution config.
+    fn tier_config(&self) -> Option<TierConfig> {
+        None
+    }
 }
 
 /// EVM host and transaction dispatcher.
@@ -456,11 +462,17 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     fn refresh_runner_support(&mut self) {
         self.runner_supported = None;
-        self.runner_supported = Some(
-            self.interpreter_runner
-                .as_ref()
-                .is_some_and(|runner| runner.supports(&self.execution_config)),
-        );
+        let supported = self
+            .interpreter_runner
+            .as_ref()
+            .is_some_and(|runner| runner.supports(&self.execution_config));
+        self.runner_supported = Some(supported);
+        // Frames of an unsupported config never run compiled code, so they should not ask for it.
+        if let Some(tier) = self.interpreter_runner.as_ref().and_then(|runner| runner.tier_config())
+        {
+            self.execution_config
+                .set_tier(TierConfig { tier2_enabled: tier.tier2_enabled && supported, ..tier });
+        }
     }
 
     #[inline]
@@ -1162,41 +1174,15 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.initial_call_depth + CALL_DEPTH_LIMIT
     }
 
-    /// Sets the optional external interpreter runner.
+    /// Sets the optional external interpreter runner, such as the one of a JIT backend.
+    ///
+    /// A runner that has a [`TierConfig`] replaces the one of the execution config, so the
+    /// integrator gives it to the runner only, once.
     #[inline]
     pub fn set_interpreter_runner<R: InterpreterRunner<T>>(&mut self, runner: R) {
-        self.set_shared_interpreter_runner(Arc::new(runner));
-    }
-
-    /// Sets the optional shared external interpreter runner.
-    #[inline]
-    pub fn set_shared_interpreter_runner(&mut self, runner: Arc<dyn InterpreterRunner<T>>) {
         self.assert_interpreter_runner_mutable();
-        self.interpreter_runner = Some(runner);
+        self.interpreter_runner = Some(Arc::new(runner));
         self.refresh_runner_support();
-    }
-
-    /// Replaces the [`TierConfig`] of the active execution config.
-    ///
-    /// [`set_execution_config`](Self::set_execution_config) and its variants replace it with the
-    /// one of the new config, so set it after them.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an interpreter frame is currently executing.
-    #[inline]
-    pub fn set_tier_config(&mut self, tier: TierConfig) {
-        self.assert_execution_config_mutable();
-        self.execution_config.set_tier(tier);
-    }
-
-    /// Removes the optional external interpreter runner.
-    #[inline]
-    pub fn clear_interpreter_runner(&mut self) -> Option<Arc<dyn InterpreterRunner<T>>> {
-        self.assert_interpreter_runner_mutable();
-        let runner = self.interpreter_runner.take();
-        self.refresh_runner_support();
-        runner
     }
 
     /// Returns the active EVM version.
@@ -3840,6 +3826,67 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct TieredRunner {
+        supports: bool,
+    }
+
+    impl InterpreterRunner<BaseEvmTypes> for TieredRunner {
+        fn run<'frame, 'host>(
+            &self,
+            _interpreter: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+            _host: &mut Evm<'host, BaseEvmTypes>,
+        ) -> Option<InstrStop> {
+            None
+        }
+
+        fn supports(&self, _config: &ExecutionConfig<BaseEvmTypes>) -> bool {
+            self.supports
+        }
+
+        fn tier_config(&self) -> Option<TierConfig> {
+            Some(TierConfig::eager())
+        }
+    }
+
+    #[test]
+    fn interpreter_runner_sets_the_tier_config() {
+        let tiered = ExecutionConfig::for_base_spec::<BaseEvmConfigSelector>(SpecId::OSAKA)
+            .with_tier(TierConfig::tempo());
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_execution_config(
+            tiered.clone(),
+            SpecId::OSAKA,
+            TxRegistry::new(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        assert_eq!(evm.execution_config.tier_config(), &TierConfig::tempo());
+
+        // The runner's config applies when it is set, and again after each config replacement.
+        evm.set_interpreter_runner(TieredRunner { supports: true });
+        assert_eq!(evm.execution_config.tier_config(), &TierConfig::eager());
+        evm.set_execution_config(
+            tiered,
+            SpecId::OSAKA,
+            TxRegistry::new(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        assert_eq!(evm.execution_config.tier_config(), &TierConfig::eager());
+
+        // A runner that cannot run the config does not get asked for compiled code.
+        evm.set_interpreter_runner(TieredRunner { supports: false });
+        assert_eq!(
+            evm.execution_config.tier_config(),
+            &TierConfig { tier2_enabled: false, ..TierConfig::eager() }
+        );
+    }
+
+    #[derive(Debug)]
     struct SpecBoundRunner {
         spec_id: SpecId,
         chain_id: u64,
@@ -3895,13 +3942,13 @@ mod tests {
             );
         };
 
-        evm.set_shared_interpreter_runner(Arc::new(SpecBoundRunner {
+        evm.set_interpreter_runner(SpecBoundRunner {
             spec_id: SpecId::PRAGUE,
             chain_id: Version::new(SpecId::PRAGUE).chain_id,
             gas_params: Version::new(SpecId::PRAGUE).gas_params,
             calls: Arc::clone(&calls),
             support_checks: Arc::clone(&support_checks),
-        }));
+        });
         assert_eq!(run(&mut evm), (InstrStop::Stop, 0));
 
         set_spec(&mut evm, SpecId::PRAGUE);
@@ -3927,10 +3974,6 @@ mod tests {
         );
         assert_eq!(run(&mut evm), (InstrStop::Return, 3));
 
-        let runner = evm.clear_interpreter_runner().unwrap();
-        assert_eq!(run(&mut evm), (InstrStop::Stop, 3));
-
-        evm.set_shared_interpreter_runner(runner);
         assert_eq!(run(&mut evm), (InstrStop::Return, 4));
 
         let checks = support_checks.load(Ordering::Relaxed);

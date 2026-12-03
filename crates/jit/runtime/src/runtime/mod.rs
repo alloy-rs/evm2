@@ -1,18 +1,14 @@
 //! Runtime JIT backend: a compile service and code store for tier 2.
 //!
-//! - Startup AOT preload from [`ArtifactStore::load_all`] into an in-memory map.
-//! - [`JitBackend::compile_jit`] asks for a compilation that a worker pool runs, and
-//!   [`JitBackend::status`] reads the resident map by code hash.
-//! - The tier policy of `evm2` decides which code is hot enough to ask for: this runtime counts
-//!   nothing.
+//! The tier policy of `evm2` decides which code is hot enough to compile: this runtime counts
+//! nothing. A [`JitBackend`] compiles what its runner asks for on a worker pool and keeps the
+//! result in a resident map.
 
 use crate::eyre::{self, WrapErr};
-use alloy_primitives::{B256, Bytes};
-use backend::{
-    Command, CompileJitRequest, JitObjectLinker, JobMap, JobPhase, PrepareAotRequest, ResidentMap,
-};
+use alloy_primitives::Bytes;
+use backend::{Command, CompileJitRequest, JitObjectLinker, JobMap, JobPhase, ResidentMap};
 use crossbeam_channel as chan;
-use evm2::{SpecId, tier::TierConfig};
+use evm2::{jit_glue::TierConfigGlue, tier::TierConfig};
 use stats::RuntimeStats;
 use std::{
     ops::ControlFlow,
@@ -24,13 +20,25 @@ use std::{
 };
 use worker::SyncNotifier;
 
+#[cfg(test)]
+use alloy_primitives::B256;
+#[cfg(test)]
+use backend::PrepareAotRequest;
+#[cfg(test)]
+use evm2::SpecId;
+
 mod api;
-pub use api::{AotRequest, CompileStatus, CompiledProgram, ProgramKind};
+#[cfg(test)]
+pub(crate) use api::AotRequest;
+#[cfg(test)]
+pub(crate) use api::ProgramKind;
+pub(crate) use api::{CompileStatus, CompiledProgram};
 
 mod config;
-pub use config::{
-    CompilationEvent, CompilationKind, HostConfig, JitMode, RuntimeConfig, RuntimeTuning,
-};
+pub(crate) use config::BackendConfig;
+#[cfg(test)]
+pub(crate) use config::HostConfig;
+pub use config::{JitMode, RuntimeConfig};
 
 mod backend;
 
@@ -38,10 +46,9 @@ mod stats;
 pub use stats::RuntimeStatsSnapshot;
 
 mod storage;
-pub use storage::{
-    ArtifactKey, ArtifactManifest, ArtifactStore, BackendSelection, RuntimeArtifactStore,
-    RuntimeCacheKey, StoredArtifact,
-};
+pub(crate) use storage::{ArtifactKey, RuntimeCacheKey};
+#[cfg(test)]
+pub(crate) use storage::{ArtifactManifest, ArtifactStore, RuntimeArtifactStore, StoredArtifact};
 
 #[cfg(all(feature = "llvm", unix))]
 mod out_of_process;
@@ -135,7 +142,7 @@ fn next_owner() -> usize {
 /// State kept around for lazily spawning the backend thread.
 struct LazySpawnState {
     rx: chan::Receiver<Command>,
-    config: RuntimeConfig,
+    config: BackendConfig,
 }
 
 /// Backend thread handle and its completion signal.
@@ -146,35 +153,69 @@ struct BackendThread {
 
 /// JIT compilation service and code store.
 ///
-/// Created via [`JitBackend::new`] or [`JitBackend::disabled`].
-/// This type is cheaply cloneable (backed by `Arc`).
+/// Created via [`JitBackend::new`]. This type is cheaply cloneable (backed by `Arc`).
 /// All clones share the same backend thread, resident map, and statistics.
 #[derive(Clone, Debug)]
 pub struct JitBackend {
     inner: Arc<BackendInner>,
 }
 
+/// Keeps the helper process of a [`JitBackend`] paused until it drops, see
+/// [`JitBackend::pause`].
+#[derive(Debug)]
+#[must_use = "the pause ends when the guard drops"]
+pub struct PauseGuard {
+    backend: JitBackend,
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        self.backend.resume_one();
+    }
+}
+
 impl JitBackend {
-    /// Creates a disabled backend that performs no compilation and spawns no threads.
+    /// Creates a backend that compiles for hosts like `exec`: the compiled code follows the type
+    /// layout, builtins, gas schedule and opcode table of that execution config, and the runner
+    /// leaves frames of any other schedule or table to the interpreter.
     ///
-    /// Runners run no compiled code and request none.
-    /// Call [`set_enabled`](Self::set_enabled) to lazily spawn the backend thread with
-    /// a default [`RuntimeConfig`].
-    pub fn disabled() -> Self {
-        Self::new_inner(RuntimeConfig::default()).expect("default config cannot fail")
+    /// Spawns the backend thread and workers unless
+    /// [`tier2_enabled`](TierConfig::tier2_enabled) is off, in which case the backend
+    /// compiles nothing and its runner runs only the interpreter.
+    pub fn new<T: evm2::EvmTypesHost>(
+        config: RuntimeConfig,
+        exec: &evm2::ExecutionConfig<T>,
+    ) -> eyre::Result<Self> {
+        Self::from_config(BackendConfig::for_config(config, exec)?)
     }
 
-    /// Creates a backend from the given config.
-    ///
-    /// If [`tier2_enabled`](TierConfig::tier2_enabled) is `true`, the backend thread is spawned
-    /// immediately and AOT artifacts are preloaded. Otherwise, both are deferred until the
-    /// first [`set_enabled(true)`](Self::set_enabled) call.
-    pub fn new(mut config: RuntimeConfig) -> eyre::Result<Self> {
-        config = config.with_env_overrides()?;
-        Self::new_inner(config)
+    /// Returns the runner that runs the compiled code of this backend, to set on each EVM with
+    /// [`Evm::set_interpreter_runner`](evm2::Evm::set_interpreter_runner). The EVM then applies
+    /// the [`TierConfig`] of this backend.
+    #[inline]
+    pub fn runner(&self) -> crate::evm2_evm::JitInterpreterRunner {
+        crate::evm2_evm::JitInterpreterRunner::new(self.clone())
     }
 
-    fn new_inner(config: RuntimeConfig) -> eyre::Result<Self> {
+    /// Pauses the helper process that compiles, until the returned guard and every other one drops.
+    ///
+    /// Compiled code still runs, and requests still queue. Pausing is a scheduling signal for
+    /// moments when the machine has no CPU to spare for compiling, such as validating a payload.
+    /// In in-process mode, and in
+    /// [`Tier2Compile::Blocking`](evm2::tier::Tier2Compile::Blocking) mode, where the caller
+    /// itself waits on compilation, the pause is only counted: [`stats`](Self::stats) reports it.
+    ///
+    /// Never blocks: if the backend thread is not running or its command channel is full, the
+    /// signal is dropped and counted in
+    /// [`commands_dropped`](RuntimeStatsSnapshot::commands_dropped).
+    pub fn pause(&self) -> PauseGuard {
+        if self.inner.shared.pause_depth.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.try_send_control(Command::Pause);
+        }
+        PauseGuard { backend: self.clone() }
+    }
+
+    pub(crate) fn from_config(config: BackendConfig) -> eyre::Result<Self> {
         #[cfg(not(unix))]
         if config.jit_mode == JitMode::OutOfProcess {
             eyre::bail!("out-of-process JIT is only available on Unix");
@@ -295,7 +336,7 @@ impl JitBackend {
     /// Returns where the compilation of `key` is: its resident program, or whether a request is
     /// pending or failed. Reads the resident map and the job map only.
     #[inline]
-    pub fn status(&self, key: &RuntimeCacheKey) -> CompileStatus {
+    pub(crate) fn status(&self, key: &RuntimeCacheKey) -> CompileStatus {
         let shared = &*self.inner.shared;
         if let Some(program) = shared.resident.get(key) {
             return CompileStatus::Ready(Arc::clone(&program));
@@ -307,29 +348,34 @@ impl JitBackend {
         }
     }
 
+    #[cfg(test)]
     /// Returns the compiled program of `code_hash` for `spec_id`, if it is resident.
-    pub fn get_compiled(&self, code_hash: B256, spec_id: SpecId) -> Option<Arc<CompiledProgram>> {
+    pub(crate) fn get_compiled(
+        &self,
+        code_hash: B256,
+        spec_id: SpecId,
+    ) -> Option<Arc<CompiledProgram>> {
         let key = RuntimeCacheKey { code_hash, spec_id };
         self.inner.shared.resident.get(&key).map(|entry| Arc::clone(&entry))
     }
 
     /// Returns what tells programs of this backend from those of others in a
-    /// [`CompiledEntry`](evm2::tier::CompiledEntry).
+    /// [`CompiledEntry`](evm2::jit_glue::CompiledEntry).
     #[inline]
-    pub fn owner(&self) -> usize {
+    pub(crate) fn owner(&self) -> usize {
         self.inner.owner
     }
 
     /// Returns the eviction epoch, which advances on each sweep. A runner that runs a program
     /// stores it into [`CompiledProgram::last_used`], which keeps the program from idle eviction.
     #[inline]
-    pub fn epoch(&self) -> u32 {
+    pub(crate) fn epoch(&self) -> u32 {
         self.inner.shared.epoch.load(Ordering::Relaxed)
     }
 
     /// Returns the tier config that this backend was built with.
     #[inline]
-    pub fn tier_config(&self) -> &TierConfig {
+    pub(crate) fn tier_config(&self) -> &TierConfig {
         &self.inner.tier
     }
 
@@ -340,7 +386,7 @@ impl JitBackend {
     /// dropped and counted in [`commands_dropped`](RuntimeStatsSnapshot::commands_dropped), and the
     /// caller may ask again later. The backend dedups requests, drops those that exceed the
     /// pending-job cap, and compiles AOT instead of JIT in AOT mode.
-    pub fn compile_jit(&self, key: RuntimeCacheKey, code: Bytes) -> bool {
+    pub(crate) fn compile_jit(&self, key: RuntimeCacheKey, code: Bytes) -> bool {
         let shared = &*self.inner.shared;
         if !self.ensure_started_for_enqueue() {
             return false;
@@ -369,7 +415,7 @@ impl JitBackend {
     /// Returns `Ok(())` when the compiled function is available in the resident map,
     /// or when the compilation fails. Use [`status`](Self::status) to retrieve the result after
     /// this returns. Waits at most [`sync_compile_timeout`](TierConfig::sync_compile_timeout).
-    pub fn compile_jit_sync(&self, key: RuntimeCacheKey, code: Bytes) -> eyre::Result<()> {
+    pub(crate) fn compile_jit_sync(&self, key: RuntimeCacheKey, code: Bytes) -> eyre::Result<()> {
         self.ensure_started()?;
         let (tx, rx) = chan::bounded(1);
         let cmd = Command::CompileJit(CompileJitRequest {
@@ -393,30 +439,33 @@ impl JitBackend {
         }
     }
 
+    #[cfg(test)]
     /// Enqueues a single AOT preparation request.
     ///
     /// Compilation happens asynchronously on the worker pool. The resulting artifact is
     /// persisted via [`ArtifactStore::store`] and loaded into the resident map.
     /// May block during startup or when the command channel is full. If startup fails,
     /// the request is dropped and a warning is logged.
-    pub fn prepare_aot(&self, req: AotRequest) {
+    pub(crate) fn prepare_aot(&self, req: AotRequest) {
         self.prepare_aot_batch(vec![req]);
     }
 
+    #[cfg(test)]
     /// Enqueues a single AOT preparation request and blocks until it completes.
     ///
     /// Returns `Ok(())` when the preparation attempt completed, whether it
     /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
     /// the result after this returns.
-    pub fn prepare_aot_sync(&self, req: AotRequest) -> eyre::Result<()> {
+    pub(crate) fn prepare_aot_sync(&self, req: AotRequest) -> eyre::Result<()> {
         self.prepare_aot_batch_sync(vec![req])
     }
 
+    #[cfg(test)]
     /// Enqueues a batch of AOT preparation requests.
     ///
     /// Blocks if the command channel is full to guarantee delivery. If the backend
     /// could not be started, the requests are dropped and a warning is logged.
-    pub fn prepare_aot_batch(&self, reqs: Vec<AotRequest>) {
+    pub(crate) fn prepare_aot_batch(&self, reqs: Vec<AotRequest>) {
         if !self.ensure_started_for_enqueue() {
             return;
         }
@@ -432,12 +481,13 @@ impl JitBackend {
         let _ = self.inner.tx.send(cmd);
     }
 
+    #[cfg(test)]
     /// Enqueues a batch of AOT preparation requests and blocks until they complete.
     ///
     /// Returns `Ok(())` when all preparation attempts completed, whether they
     /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
     /// the results after this returns.
-    pub fn prepare_aot_batch_sync(&self, reqs: Vec<AotRequest>) -> eyre::Result<()> {
+    pub(crate) fn prepare_aot_batch_sync(&self, reqs: Vec<AotRequest>) -> eyre::Result<()> {
         self.ensure_started()?;
         if reqs.is_empty() {
             return Ok(());
@@ -461,6 +511,7 @@ impl JitBackend {
         Ok(())
     }
 
+    #[cfg(test)]
     /// Clears the in-memory resident compiled map.
     ///
     /// All compiled programs are removed from the map. Active references
@@ -468,23 +519,25 @@ impl JitBackend {
     ///
     /// Before startup, clears the map in place instead of queueing an undrained command.
     /// May block waiting for startup or for space in the running backend's command channel.
-    pub fn clear_resident(&self) {
+    pub(crate) fn clear_resident(&self) {
         self.send_clear(Command::ClearResident);
     }
 
+    #[cfg(test)]
     /// Clears persisted artifacts from the artifact store.
     ///
     /// Before startup, clears the store in place instead of queueing an undrained command.
     /// May block on store I/O, startup, or the running backend's command channel.
-    pub fn clear_persisted(&self) {
+    pub(crate) fn clear_persisted(&self) {
         self.send_clear(Command::ClearPersisted);
     }
 
+    #[cfg(test)]
     /// Clears both the resident map and persisted artifacts.
     ///
     /// Before startup, clears both in place instead of queueing an undrained command.
     /// May block on store I/O, startup, or the running backend's command channel.
-    pub fn clear_all(&self) {
+    pub(crate) fn clear_all(&self) {
         self.send_clear(Command::ClearAll);
     }
 
@@ -494,33 +547,14 @@ impl JitBackend {
     }
 
     /// Returns whether the runtime is enabled.
-    pub fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         self.inner.enabled.load(Ordering::Relaxed)
     }
 
-    /// Pauses out-of-process helper execution.
+    /// Ends one pause, and resumes the helper once all pauses have ended.
     ///
-    /// Resident compiled functions are still returned by [`status`](Self::status), and requests are
-    /// still handled and dispatched. In out-of-process mode, the helper process group is stopped
-    /// until the pause depth returns to zero, so dispatched helper requests remain buffered and
-    /// resume once the helper continues. In in-process mode, pause only tracks pause depth. In
-    /// [`Tier2Compile::Blocking`](evm2::tier::Tier2Compile::Blocking) mode the helper is never
-    /// stopped, because the caller itself waits on compilation: pause only tracks pause depth there
-    /// too.
-    ///
-    /// Pause delivery is best-effort and never blocks: callers pause around block validation on
-    /// the engine's critical path. If the backend thread is not running or the command channel
-    /// is full, the command is skipped or dropped instead of blocking.
-    pub fn pause(&self) {
-        if self.inner.shared.pause_depth.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.try_send_control(Command::Pause);
-        }
-    }
-
-    /// Resumes out-of-process helper execution once all active pauses have been released.
-    ///
-    /// Resume delivery is best-effort and never blocks, like [`pause`](Self::pause).
-    pub fn resume(&self) {
+    /// Delivery is best-effort and never blocks, like [`pause`](Self::pause).
+    fn resume_one(&self) {
         if self
             .inner
             .shared
@@ -555,16 +589,11 @@ impl JitBackend {
         }
     }
 
-    /// Returns whether out-of-process helper execution is paused.
-    pub fn is_paused(&self) -> bool {
-        self.inner.shared.pause_depth.load(Ordering::Relaxed) != 0
-    }
-
     /// Sets whether the runtime is enabled, spawning the backend thread on first enable.
     ///
     /// When `enabled` is `true` and the backend thread has not been spawned yet, this
     /// lazily starts it using the config provided at construction time.
-    pub fn set_enabled(&self, enabled: bool) -> eyre::Result<()> {
+    pub(crate) fn set_enabled(&self, enabled: bool) -> eyre::Result<()> {
         debug!(enabled, "set_enabled");
         if enabled {
             self.ensure_started()?;
@@ -645,7 +674,7 @@ impl JitBackend {
     /// Skips entries that do not match the key this backend would persist and probe for their
     /// runtime key. They stay in the store, since another configuration may still use them.
     fn preload_aot(
-        config: &RuntimeConfig,
+        config: &BackendConfig,
     ) -> eyre::Result<Vec<(RuntimeCacheKey, Arc<CompiledProgram>)>> {
         let Some(store) = config.store.as_deref() else {
             debug!("no artifact store configured, skipping AOT preload");
@@ -700,6 +729,7 @@ impl JitBackend {
         Ok(out)
     }
 
+    #[cfg(test)]
     /// Applies a clear before startup, or queues it after the backend takes ownership.
     /// The startup lock serializes this decision with AOT preload and thread creation.
     fn send_clear(&self, command: Command) {
@@ -751,6 +781,7 @@ impl BackendInner {
     pub(crate) fn stats(&self) -> RuntimeStatsSnapshot {
         let mut snap = self.shared.stats();
         snap.command_queue_len = self.tx.len() as u64;
+        snap.paused = self.shared.pause_depth.load(Ordering::Relaxed) != 0;
         snap
     }
 

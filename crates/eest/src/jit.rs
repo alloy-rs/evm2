@@ -1,9 +1,8 @@
-use evm2::tier::TierConfig;
+use evm2::{BaseEvmTypes, ExecutionConfig, SpecId, Version, tier::TierConfig};
 use evm2_jit_runtime::{
     OptimizationLevel,
-    runtime::{ArtifactStore, JitBackend, RuntimeArtifactStore, RuntimeConfig, RuntimeTuning},
+    runtime::{JitBackend, RuntimeConfig},
 };
-use std::sync::Arc;
 
 /// The tier config that compiles every bytecode on its first frame and waits for it.
 pub(crate) fn tier_config() -> TierConfig {
@@ -19,22 +18,16 @@ pub(crate) fn tier_config() -> TierConfig {
 }
 
 pub(crate) fn make_backend(aot: bool) -> Result<JitBackend, String> {
-    let store = if aot {
-        Some(Arc::new(RuntimeArtifactStore::new().map_err(|err| err.to_string())?)
-            as Arc<dyn ArtifactStore>)
-    } else {
-        None
-    };
-    JitBackend::new(RuntimeConfig {
-        tier: tier_config(),
-        aot,
-        store,
-        tuning: RuntimeTuning {
-            jit_opt_level: OptimizationLevel::None,
-            aot_opt_level: OptimizationLevel::None,
+    let spec = SpecId::default();
+    let exec = ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(spec, Version::new(spec));
+    JitBackend::new(
+        RuntimeConfig {
+            tier: tier_config(),
+            aot,
+            opt_level: OptimizationLevel::None,
             ..Default::default()
         },
-        ..Default::default()
-    })
+        &exec,
+    )
     .map_err(|err| err.to_string())
 }

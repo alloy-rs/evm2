@@ -218,7 +218,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             counts: false,
             tier1_active: false,
         }
-        .with_tier_config(TierConfig::reth())
+        .with_tier(TierConfig::reth())
     }
 
     /// Creates an execution config for concrete EVM configuration `C`.
@@ -238,7 +238,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             counts: false,
             tier1_active: false,
         }
-        .with_tier_config(TierConfig::reth())
+        .with_tier(TierConfig::reth())
     }
 
     /// Creates an execution config for `spec_id` with dynamic runtime version data.
@@ -266,9 +266,12 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
         self
     }
 
-    /// Replaces the thresholds at which bytecode moves up the tiers.
+    /// Sets the [`TierConfig`] that decides when bytecode moves up the tiers.
+    ///
+    /// The default is [`TierConfig::default`]. A JIT runner set on the [`Evm`] replaces it with
+    /// the config the runner was built with.
     #[inline]
-    pub const fn with_tier_config(mut self, tier: TierConfig) -> Self {
+    pub const fn with_tier(mut self, tier: TierConfig) -> Self {
         self.set_tier(tier);
         self
     }

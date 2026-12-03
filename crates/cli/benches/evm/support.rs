@@ -1,7 +1,7 @@
 use crate::fixture::Suites;
 use criterion::{BatchSize, BenchmarkGroup, black_box, measurement::WallTime};
 use evm2::{
-    BaseEvmTypes, Evm, Precompiles, SpecId,
+    BaseEvmTypes, Evm, ExecutionConfig, Precompiles, SpecId, Version,
     bytecode::Bytecode,
     env::BlockEnv,
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
@@ -107,10 +107,14 @@ impl Runner {
 }
 
 fn new_evm(spec: SpecId, block: BlockEnv, db: InMemoryDB) -> BenchEvm {
-    let mut evm =
-        BenchEvm::new(spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
-    evm.set_tier_config(tier_config());
-    evm
+    BenchEvm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, Version::new(spec)).with_tier(tier_config()),
+        spec,
+        block,
+        ethereum_tx_registry(spec),
+        db,
+        Precompiles::base(spec),
+    )
 }
 
 /// The tiers of the benchmark EVMs: `EVM2_BENCH_TIER` is `off` for the interpreter alone, `tempo`

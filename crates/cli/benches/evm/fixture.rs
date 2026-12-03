@@ -183,7 +183,6 @@ fn b256_to_u256(value: B256) -> U256 {
 }
 
 #[cfg(feature = "jit")]
-#[derive(Clone, Debug)]
 pub(crate) struct CompiledAccount {
     pub(crate) code_hash: B256,
     pub(crate) bytecode: Bytes,

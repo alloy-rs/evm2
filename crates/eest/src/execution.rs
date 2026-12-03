@@ -1,6 +1,6 @@
-use evm2::{BaseEvmTypes, Evm, tier::TierConfig};
+use evm2::{BaseEvmTypes, Evm, ExecutionConfig, SpecId, Version, tier::TierConfig};
 #[cfg(feature = "jit")]
-use evm2_jit_runtime::{evm2_evm::JitInterpreterRunner, runtime::JitBackend};
+use evm2_jit_runtime::runtime::JitBackend;
 use std::{error::Error, fmt};
 
 /// EEST execution backend.
@@ -84,9 +84,8 @@ impl ExecutionResources {
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn configure_evm(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
-        self.configure_tiers(evm);
         if let Some(backend) = &self.backend {
-            evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+            evm.set_interpreter_runner(backend.runner());
         }
     }
 
@@ -126,30 +125,25 @@ impl ExecutionResources {
 
     #[cfg(not(feature = "jit"))]
     #[inline]
-    pub(crate) fn configure_evm(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
-        self.configure_tiers(evm);
-    }
+    pub(crate) fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {}
 }
 
 impl ExecutionResources {
-    fn configure_tiers(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
+    /// Returns the execution config of `spec` with the tier config of this mode.
+    pub(crate) fn execution_config(&self, spec: SpecId) -> ExecutionConfig<BaseEvmTypes> {
+        ExecutionConfig::for_spec_and_version(spec, Version::new(spec)).with_tier(self.tier())
+    }
+
+    fn tier(&self) -> TierConfig {
         match self.mode {
-            ExecutionMode::Interpreter => evm.set_tier_config(TierConfig {
-                tier1_enabled: false,
-                tier2_enabled: false,
-                ..TierConfig::reth()
-            }),
+            ExecutionMode::Interpreter => {
+                TierConfig { tier1_enabled: false, tier2_enabled: false, ..TierConfig::reth() }
+            }
             ExecutionMode::Tier1 => {
-                evm.set_tier_config(TierConfig {
-                    tier1_threshold: 0,
-                    tier1_per_byte: 0,
-                    ..TierConfig::reth()
-                });
+                TierConfig { tier1_threshold: 0, tier1_per_byte: 0, ..TierConfig::reth() }
             }
             #[cfg(feature = "jit")]
-            ExecutionMode::Jit | ExecutionMode::Aot => {
-                evm.set_tier_config(crate::jit::tier_config())
-            }
+            ExecutionMode::Jit | ExecutionMode::Aot => crate::jit::tier_config(),
         }
     }
 }

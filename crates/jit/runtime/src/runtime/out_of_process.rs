@@ -3,7 +3,7 @@
 use crate::{
     CompileTimings, OptimizationLevel, eyre,
     runtime::{
-        config::{CompilationKind, HostConfig, HostOpcodes, RuntimeConfig},
+        config::{BackendConfig, CompilationKind, HostConfig, HostOpcodes},
         stats::RuntimeStats,
         storage::RuntimeCacheKey,
         worker::{
@@ -60,7 +60,7 @@ pub(super) fn maybe_run_jit_helper() -> eyre::Result<ControlFlow<()>> {
 /// Compiles a job in the out-of-process helper.
 pub(super) fn compile_job(
     job: CompileJob,
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     helper: &HelperProcess,
 ) -> WorkerResult {
     let t0 = Instant::now();
@@ -120,7 +120,7 @@ impl HelperProcess {
     fn compile(
         &self,
         job: &CompileJob,
-        config: &RuntimeConfig,
+        config: &BackendConfig,
     ) -> Result<HelperJobResult, HelperFailure> {
         let helper = {
             let mut slot = self.inner.lock().unwrap();
@@ -200,7 +200,7 @@ struct HelperProcessInner {
 
 impl HelperProcessInner {
     fn spawn(
-        config: &RuntimeConfig,
+        config: &BackendConfig,
         stats: Arc<RuntimeStats>,
         paused: Arc<AtomicBool>,
     ) -> Result<Self, String> {
@@ -271,14 +271,14 @@ impl HelperProcessInner {
         })
     }
 
-    fn matches_config(&self, config: &RuntimeConfig) -> bool {
+    fn matches_config(&self, config: &BackendConfig) -> bool {
         self.init == helper_init(config) && self.configured_path == config.jit_helper_path
     }
 
     fn compile(
         &self,
         job: &CompileJob,
-        config: &RuntimeConfig,
+        config: &BackendConfig,
     ) -> Result<HelperJobResult, HelperFailure> {
         let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = chan::bounded(1);
@@ -410,7 +410,7 @@ impl Drop for HelperProcessInner {
     }
 }
 
-fn apply_helper_limits(command: &mut Command, config: &RuntimeConfig) {
+fn apply_helper_limits(command: &mut Command, config: &BackendConfig) {
     let memory_limit = config.tuning.jit_helper_memory_limit_bytes;
     let cpu_count = config.tuning.jit_helper_cpu_count;
 
@@ -756,7 +756,7 @@ fn run_jit_helper_stdio() -> eyre::Result<()> {
     Ok(())
 }
 
-fn read_helper_init<R: Read + ?Sized>(stdin: &mut BufReader<R>) -> eyre::Result<RuntimeConfig> {
+fn read_helper_init<R: Read + ?Sized>(stdin: &mut BufReader<R>) -> eyre::Result<BackendConfig> {
     match read_message(stdin)? {
         HelperRequest::Init(init) => runtime_config_from_init(init),
         HelperRequest::Compile(_) | HelperRequest::Pause { .. } | HelperRequest::Resume => {
@@ -911,7 +911,7 @@ fn default_helper_path() -> Result<PathBuf, String> {
     .clone()
 }
 
-fn helper_init(config: &RuntimeConfig) -> HelperInit {
+fn helper_init(config: &BackendConfig) -> HelperInit {
     HelperInit {
         debug_assertions: config.debug_assertions,
         single_error: config.single_error,
@@ -927,7 +927,7 @@ fn helper_init(config: &RuntimeConfig) -> HelperInit {
     }
 }
 
-fn runtime_config_from_init(init: HelperInit) -> eyre::Result<RuntimeConfig> {
+fn runtime_config_from_init(init: HelperInit) -> eyre::Result<BackendConfig> {
     // The helper only compiles: builtins stay symbolic and the parent links them to the
     // addresses of its own host type.
     let mut host = HostConfig::for_types::<BaseEvmTypes>();
@@ -937,7 +937,7 @@ fn runtime_config_from_init(init: HelperInit) -> eyre::Result<RuntimeConfig> {
     host.layout = HostLayout::from_words(words.map(|word| word as usize));
     host.symbol_suffix = init.symbol_suffix.map(|suffix| suffix as usize);
     host.opcodes = init.opcode_view.map(|view| HostOpcodes { view: Arc::new(*view), config: 0 });
-    let mut config = RuntimeConfig {
+    let mut config = BackendConfig {
         host,
         dump_dir: init.dump_dir.map(PathBuf::from),
         debug_assertions: init.debug_assertions,
@@ -965,7 +965,7 @@ mod tests {
         let mut words = host.layout.to_words();
         words[1] += 8;
         host.layout = HostLayout::from_words(words);
-        let config = RuntimeConfig { host: host.clone(), ..Default::default() };
+        let config = BackendConfig { host: host.clone(), ..Default::default() };
         let helper = runtime_config_from_init(helper_init(&config)).unwrap();
         assert_eq!(helper.host.layout, host.layout);
         assert_eq!(helper.host.opcodes.as_ref().map(|o| &*o.view), Some(&view));

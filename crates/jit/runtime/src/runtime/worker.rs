@@ -12,7 +12,7 @@
 use crate::{
     CompileTimings, EvmCompilerFn, OptimizationLevel,
     runtime::{
-        config::{CompilationKind, RuntimeConfig},
+        config::{BackendConfig, CompilationKind},
         stats::RuntimeStats,
         storage::RuntimeCacheKey,
     },
@@ -206,7 +206,7 @@ pub(crate) struct WorkerPool {
     /// Sender for worker results.
     result_tx: chan::Sender<WorkerResult>,
     /// Runtime configuration shared by spawned jobs.
-    config: Arc<RuntimeConfig>,
+    config: Arc<BackendConfig>,
     /// Number of queued jobs waiting to start.
     queued: Arc<AtomicUsize>,
     /// Maximum queued jobs accepted by the pool.
@@ -219,7 +219,7 @@ impl WorkerPool {
     /// Creates and starts the worker pool.
     pub(crate) fn new(
         result_tx: chan::Sender<WorkerResult>,
-        config: RuntimeConfig,
+        config: BackendConfig,
         stats: Arc<RuntimeStats>,
         worker_count: usize,
     ) -> Self {
@@ -352,7 +352,7 @@ impl Drop for WorkerPool {
 
 #[cfg(all(feature = "llvm", unix))]
 fn create_out_of_process_helper(
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     stats: Arc<RuntimeStats>,
 ) -> OutOfProcessHelper {
     (config.jit_mode == JitMode::OutOfProcess)
@@ -361,7 +361,7 @@ fn create_out_of_process_helper(
 
 #[cfg(not(all(feature = "llvm", unix)))]
 fn create_out_of_process_helper(
-    _config: &RuntimeConfig,
+    _config: &BackendConfig,
     _stats: Arc<RuntimeStats>,
 ) -> OutOfProcessHelper {
 }
@@ -408,7 +408,7 @@ fn clear_thread_local_compilers() {}
 #[cfg(feature = "llvm")]
 fn compile_job(
     job: CompileJob,
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     out_of_process_helper: OutOfProcessHelper,
 ) -> WorkerResult {
     trace!(?job, "received job");
@@ -426,7 +426,7 @@ fn compile_job(
 #[cfg(all(feature = "llvm", unix))]
 fn compile_out_of_process_job(
     job: CompileJob,
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     helper: OutOfProcessHelper,
 ) -> WorkerResult {
     let helper = helper.expect("missing out-of-process JIT helper");
@@ -436,7 +436,7 @@ fn compile_out_of_process_job(
 #[cfg(all(feature = "llvm", not(unix)))]
 fn compile_out_of_process_job(
     job: CompileJob,
-    _config: &RuntimeConfig,
+    _config: &BackendConfig,
     _helper: OutOfProcessHelper,
 ) -> WorkerResult {
     WorkerResult {
@@ -469,7 +469,7 @@ impl CompilerTarget {
 #[cfg(feature = "llvm")]
 pub(super) fn compile_with_state(
     mut job: CompileJob,
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     target: CompilerTarget,
     state_slot: &mut Option<CompilerState>,
 ) -> WorkerResult {
@@ -509,7 +509,7 @@ pub(super) fn compile_with_state(
 #[cfg(feature = "llvm")]
 fn compile_with_state_inner(
     job: CompileJob,
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     target: CompilerTarget,
     state_slot: &mut Option<CompilerState>,
 ) -> WorkerResult {
@@ -609,7 +609,7 @@ pub(super) struct CompilerState {
 
 #[cfg(feature = "llvm")]
 impl CompilerState {
-    fn new(config: &RuntimeConfig, target: CompilerTarget) -> Result<Self, String> {
+    fn new(config: &BackendConfig, target: CompilerTarget) -> Result<Self, String> {
         Ok(Self {
             compiler: create_compiler(config, target.is_aot_backend())?,
             compilations_since_recycle: 0,
@@ -638,7 +638,7 @@ struct CompilerProfile {
 
 #[cfg(feature = "llvm")]
 impl CompilerProfile {
-    fn new(config: &RuntimeConfig, target: CompilerTarget) -> Self {
+    fn new(config: &BackendConfig, target: CompilerTarget) -> Self {
         Self {
             host_type: config.host.type_id,
             layout: config.host.layout,
@@ -668,7 +668,7 @@ thread_local! {
 
 #[cfg(feature = "llvm")]
 pub(super) fn create_compiler(
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     aot: bool,
 ) -> Result<EvmCompiler<EvmLlvmBackend>, String> {
     let backend = EvmLlvmBackend::new(aot).map_err(|e| e.to_string())?;
@@ -796,7 +796,7 @@ fn compile_aot_artifact(
 #[cfg(not(feature = "llvm"))]
 fn compile_job(
     job: CompileJob,
-    _config: &RuntimeConfig,
+    _config: &BackendConfig,
     _helper: OutOfProcessHelper,
 ) -> WorkerResult {
     let CompileJob {
@@ -845,7 +845,7 @@ mod lifecycle_tests {
 
     fn workers(count: usize) -> WorkerPool {
         let (results, _rx) = chan::unbounded();
-        WorkerPool::new(results, RuntimeConfig::default(), Arc::new(RuntimeStats::default()), count)
+        WorkerPool::new(results, BackendConfig::default(), Arc::new(RuntimeStats::default()), count)
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::{
     eyre::{self, WrapErr},
     runtime::{
         api::{CompiledProgram, ProgramKind},
-        config::{CompilationEvent, CompilationKind, RuntimeConfig, RuntimeTuning},
+        config::{BackendConfig, CompilationKind, Tuning},
         storage::{
             ArtifactKey, ArtifactManifest, ArtifactStore, RuntimeCacheKey, StoredArtifact,
             compile_config_hash,
@@ -20,7 +20,7 @@ use alloy_primitives::{
 };
 use crossbeam_channel as chan;
 use dashmap::DashMap;
-use evm2::tier::TierConfig;
+use evm2::{jit_glue::TierConfigGlue, tier::TierConfig};
 use quanta::Instant;
 #[cfg(feature = "llvm")]
 use std::ffi::CString;
@@ -156,12 +156,16 @@ pub(crate) enum Command {
     /// Explicit request to JIT-compile a bytecode.
     CompileJit(CompileJitRequest),
     /// Explicit request to prepare AOT artifacts.
+    #[cfg(test)]
     PrepareAot(Vec<PrepareAotRequest>),
     /// Clear the resident compiled map.
+    #[cfg(test)]
     ClearResident,
     /// Clear persisted artifacts from the artifact store.
+    #[cfg(test)]
     ClearPersisted,
     /// Clear both resident and persisted.
+    #[cfg(test)]
     ClearAll,
     /// Pause out-of-process helper execution.
     Pause,
@@ -182,6 +186,7 @@ pub(crate) struct CompileJitRequest {
 }
 
 /// An explicit AOT preparation request.
+#[cfg(test)]
 pub(crate) struct PrepareAotRequest {
     /// The key to compile for.
     pub(crate) key: RuntimeCacheKey,
@@ -229,7 +234,7 @@ struct BackendState {
     /// Artifact store for persisted artifacts.
     store: Option<Arc<dyn ArtifactStore>>,
     /// Tuning knobs.
-    tuning: RuntimeTuning,
+    tuning: Tuning,
     /// The tier config the runtime was built with.
     tier: TierConfig,
     /// Digest of the compile-time configuration, see [`compile_config_hash`].
@@ -242,17 +247,19 @@ struct BackendState {
     generation: u64,
     /// Last time an eviction sweep was run.
     last_sweep: Instant,
-    /// Optional user callback for compilation events.
-    on_compilation: Option<Arc<dyn Fn(CompilationEvent) + Send + Sync>>,
 }
 
 impl BackendState {
     fn handle(&mut self, cmd: Command) -> ControlFlow<()> {
         match cmd {
             Command::CompileJit(req) => self.handle_compile_jit(req),
+            #[cfg(test)]
             Command::PrepareAot(reqs) => self.handle_prepare_aot(reqs),
+            #[cfg(test)]
             Command::ClearResident => self.handle_clear_resident(),
+            #[cfg(test)]
             Command::ClearPersisted => self.handle_clear_persisted(),
+            #[cfg(test)]
             Command::ClearAll => self.handle_clear_all(),
             Command::Pause => self.workers.pause(),
             Command::Resume => self.workers.resume(),
@@ -270,6 +277,7 @@ impl BackendState {
         self.admit(kind, req.key, req.bytecode, req.sync_notifier);
     }
 
+    #[cfg(test)]
     fn handle_prepare_aot(&mut self, reqs: Vec<PrepareAotRequest>) {
         for req in reqs {
             self.admit(CompilationKind::Aot, req.key, req.bytecode, req.sync_notifier);
@@ -432,6 +440,7 @@ impl BackendState {
         }
     }
 
+    #[cfg(test)]
     fn handle_clear_resident(&mut self) {
         self.workers.cancel_in_flight();
         self.inner.resident.clear();
@@ -447,6 +456,7 @@ impl BackendState {
         debug!(generation = self.generation, "resident map cleared");
     }
 
+    #[cfg(test)]
     fn handle_clear_persisted(&mut self) {
         if let Some(store) = &self.store {
             if let Err(e) = store.clear() {
@@ -457,6 +467,7 @@ impl BackendState {
         }
     }
 
+    #[cfg(test)]
     fn handle_clear_all(&mut self) {
         self.handle_clear_resident();
         self.handle_clear_persisted();
@@ -508,18 +519,11 @@ impl BackendState {
         };
 
         let kind = result.kind;
-        let success = result.outcome.is_ok();
 
-        if let Some(cb) = &self.on_compilation {
-            cb(CompilationEvent {
-                code_hash: result.key.code_hash,
-                spec_id: result.key.spec_id,
-                duration: result.compile_duration,
-                kind,
-                success,
-                timings: result.timings,
-            });
-        }
+        self.inner
+            .stats
+            .compile_nanos
+            .fetch_add(result.compile_duration.as_nanos() as u64, Ordering::Relaxed);
 
         match result.outcome {
             Ok(WorkerSuccess::Jit(success)) => {
@@ -830,7 +834,7 @@ impl BackendState {
 pub(crate) fn run(
     inner: Arc<super::BackendShared>,
     cmd_rx: chan::Receiver<Command>,
-    config: RuntimeConfig,
+    config: BackendConfig,
 ) -> eyre::Result<()> {
     debug!("backend thread started");
 
@@ -857,7 +861,6 @@ pub(crate) fn run(
         pending_jobs: 0,
         generation: 0,
         last_sweep: now,
-        on_compilation: config.on_compilation,
     };
 
     // Sleep no longer than a sweep interval, which a sweep is due after.
@@ -903,7 +906,7 @@ mod notifier_tests {
 
     /// Creates backend state without starting compiler workers.
     fn new_state(tier: TierConfig) -> BackendState {
-        let config = RuntimeConfig { tier, ..RuntimeConfig::default() };
+        let config = BackendConfig { tier, ..BackendConfig::default() };
         let inner = Arc::new(BackendShared {
             resident: ResidentMap::default(),
             jobs: JobMap::default(),
@@ -927,7 +930,6 @@ mod notifier_tests {
             pending_jobs: 0,
             generation: 0,
             last_sweep: Instant::now(),
-            on_compilation: None,
         }
     }
 

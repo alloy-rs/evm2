@@ -3,11 +3,12 @@
 use std::{
     cell::Cell,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 /// A counter that threads on several cores increment without moving one cache line between them.
 #[derive(Debug, Default)]
-pub(crate) struct Counter([Stripe; Counter::STRIPES]);
+pub(crate) struct Counter([Stripe; Self::STRIPES]);
 
 #[derive(Debug, Default)]
 #[repr(align(64))]
@@ -79,6 +80,8 @@ pub(crate) struct RuntimeStats {
     pub(crate) jit_helper_resume_failures: AtomicU64,
     /// Total compilation results discarded because the resident cache was cleared.
     pub(crate) compilations_discarded: AtomicU64,
+    /// Total wall-clock time spent compiling, in nanoseconds.
+    pub(crate) compile_nanos: AtomicU64,
 }
 
 /// Gauge values sampled at snapshot time.
@@ -161,6 +164,10 @@ pub struct RuntimeStatsSnapshot {
     pub jit_helper_resume_failures: u64,
     /// Total compilation results discarded because the resident cache was cleared while they ran.
     pub compilations_discarded: u64,
+    /// Total wall-clock time spent compiling, successful or not, summed over the workers.
+    pub compile_time: Duration,
+    /// Whether a [`PauseGuard`](crate::runtime::PauseGuard) is alive.
+    pub paused: bool,
 }
 
 impl RuntimeStatsSnapshot {
@@ -213,6 +220,8 @@ impl RuntimeStats {
             jit_helper_resume_requests: self.jit_helper_resume_requests.load(Ordering::Relaxed),
             jit_helper_resume_failures: self.jit_helper_resume_failures.load(Ordering::Relaxed),
             compilations_discarded: discarded,
+            compile_time: Duration::from_nanos(self.compile_nanos.load(Ordering::Relaxed)),
+            paused: false,
         }
     }
 }

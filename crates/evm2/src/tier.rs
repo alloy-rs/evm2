@@ -7,14 +7,14 @@
 //!   opcode sequences starts with a reserved *super opcode* byte. The super opcode runs the whole
 //!   sequence in one dispatch.
 //! - Tier 2 is compiled code that an [`InterpreterRunner`](crate::InterpreterRunner) installs in
-//!   the bytecode with [`Bytecode::set_compiled`](crate::bytecode::Bytecode::set_compiled).
+//!   the bytecode.
 //!
 //! A bytecode counts the work of its frames in a hotness counter, and the [`TierConfig`] of the
 //! execution config says how much hotness each tier takes. Tiers change only when a frame starts.
 
-use crate::{EvmTypesHost, OpcodeConfig, SpecId, interpreter::op};
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{any::Any, fmt, time::Duration};
+use crate::{EvmTypesHost, OpcodeConfig, interpreter::op};
+use alloc::{boxed::Box, vec::Vec};
+use core::time::Duration;
 
 /// How tier 2 compiles code that became hot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,25 +27,12 @@ pub enum Tier2Compile {
     Blocking,
 }
 
-/// Where one bytecode is on its way to tier 2.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Tier2State {
-    /// No frame has asked for compiled code.
-    #[default]
-    Idle = 0,
-    /// A frame asked for compiled code, which the bytecode awaits.
-    Requested = 1,
-    /// The bytecode never runs compiled code: it cannot be compiled, or compiling failed.
-    Failed = 2,
-}
-
 /// Every knob of the tiers.
 ///
 /// A frame adds [`entry_cost`](Self::entry_cost) plus the gas it spent, at most
 /// [`frame_gas_cap`](Self::frame_gas_cap), to the hotness of its bytecode when it exits. Frames
 /// start on the tier-1 copy at [`tier1_threshold`](Self::tier1_threshold), and ask for tier 2 at
-/// [`tier2_threshold`](Self::tier2_threshold).
+/// `tier2_base` plus `tier2_per_byte` for each byte of the bytecode.
 ///
 /// The policy fields are read by `evm2`, and the resource fields by the JIT runtime that compiles
 /// tier 2, so one value configures both. [`reth`](Self::reth) and [`tempo`](Self::tempo) are
@@ -201,33 +188,33 @@ impl TierConfig {
 
     /// Returns whether a frame that asks for tier 2 waits for it.
     #[inline]
-    pub const fn is_blocking(&self) -> bool {
+    pub(crate) const fn is_blocking(&self) -> bool {
         matches!(self.tier2_compile, Tier2Compile::Blocking)
     }
 
     /// Returns the hotness at which frames run the tier-1 copy of bytecode of `len` bytes.
     #[inline]
-    pub const fn tier1_threshold_for(&self, len: usize) -> u32 {
+    pub(crate) const fn tier1_threshold_for(&self, len: usize) -> u32 {
         self.tier1_threshold.saturating_add(self.tier1_per_byte.saturating_mul(clamp_len(len)))
     }
 
     /// Returns the hotness at which bytecode of `len` bytes is compiled.
     #[inline]
-    pub const fn tier2_threshold(&self, len: usize) -> u32 {
+    pub(crate) const fn tier2_threshold(&self, len: usize) -> u32 {
         self.tier2_base.saturating_add(self.tier2_per_byte.saturating_mul(clamp_len(len)))
     }
 
     /// Returns whether bytecode of `len` bytes is within the length limit of tier 2, which empty
     /// bytecode never is.
     #[inline]
-    pub const fn tier2_fits(&self, len: usize) -> bool {
+    pub(crate) const fn tier2_fits(&self, len: usize) -> bool {
         len != 0
             && (self.tier2_max_bytecode_len == 0 || len <= self.tier2_max_bytecode_len as usize)
     }
 
     /// Returns whether tier 2 is on and compiles bytecode of `len` bytes.
     #[inline]
-    pub const fn tier2_applies(&self, len: usize) -> bool {
+    pub(crate) const fn tier2_applies(&self, len: usize) -> bool {
         self.tier2_enabled && self.tier2_fits(len)
     }
 
@@ -267,75 +254,6 @@ impl Default for TierConfig {
     #[inline]
     fn default() -> Self {
         Self::reth()
-    }
-}
-
-/// Compiled code that a bytecode runs as tier 2.
-///
-/// The type erased function belongs to the runner that created the entry, which tells it apart
-/// from the entries of other runners by [`owner`](Self::owner).
-pub struct CompiledEntry {
-    owner: usize,
-    spec: SpecId,
-    func: *const (),
-    keepalive: Arc<dyn Any + Send + Sync>,
-}
-
-// SAFETY: `func` is an address of code that `keepalive` keeps alive, and no other field has
-// interior mutability.
-unsafe impl Send for CompiledEntry {}
-// SAFETY: See above.
-unsafe impl Sync for CompiledEntry {}
-
-impl CompiledEntry {
-    /// Creates an entry that runs `func`, which stays valid while `keepalive` lives, for frames of
-    /// `spec`.
-    ///
-    /// `owner` identifies what compiled `func`, such as the address of a backend, and `func` is the
-    /// address of a function that only that owner may call.
-    #[inline]
-    pub fn new(
-        owner: usize,
-        spec: SpecId,
-        func: *const (),
-        keepalive: Arc<dyn Any + Send + Sync>,
-    ) -> Self {
-        Self { owner, spec, func, keepalive }
-    }
-
-    /// Returns what compiled the function.
-    #[inline]
-    pub const fn owner(&self) -> usize {
-        self.owner
-    }
-
-    /// Returns the spec the function was compiled for.
-    #[inline]
-    pub const fn spec(&self) -> SpecId {
-        self.spec
-    }
-
-    /// Returns what keeps the function alive, which only the owner knows the type of.
-    #[inline]
-    pub fn keepalive(&self) -> &(dyn Any + Send + Sync) {
-        &*self.keepalive
-    }
-
-    /// Returns the address of the function, valid while this entry lives.
-    #[inline]
-    pub const fn func(&self) -> *const () {
-        self.func
-    }
-}
-
-impl fmt::Debug for CompiledEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompiledEntry")
-            .field("owner", &self.owner)
-            .field("spec", &self.spec)
-            .field("func", &self.func)
-            .field("keepalive_refs", &Arc::strong_count(&self.keepalive))
-            .finish()
     }
 }
 
@@ -557,12 +475,13 @@ const fn instruction_len(opcode: u8, dupn: bool) -> usize {
 mod tests {
     use super::*;
     use crate::{
-        BaseEvmConfig, BaseEvmConfigSelector, EvmConfig, ExecutionConfig, NoopInspector,
+        BaseEvmConfig, BaseEvmConfigSelector, EvmConfig, ExecutionConfig, NoopInspector, SpecId,
         bytecode::Bytecode,
         interpreter::{InstrStop, Interpreter, Message, Word},
+        jit_glue::{CompiledEntry, Tier2State},
         test_utils::{TestHost, TestTypes, legacy_bytecode, push, test_message},
     };
-    use alloc::vec;
+    use alloc::{sync::Arc, vec};
     use evm2_macros::instruction;
 
     const ALWAYS: TierConfig =
@@ -583,7 +502,7 @@ mod tests {
         TestHost {
             spec_id: spec,
             execution_config: ExecutionConfig::for_base_spec::<BaseEvmConfigSelector>(spec)
-                .with_tier_config(tier),
+                .with_tier(tier),
             ..TestHost::default()
         }
     }
@@ -1088,8 +1007,7 @@ mod tests {
 
         // A config without the patterns of the copy runs in tier 0 as well.
         let mut custom = host(SpecId::OSAKA, ALWAYS);
-        custom.execution_config =
-            ExecutionConfig::for_config::<OverridesPop>().with_tier_config(ALWAYS);
+        custom.execution_config = ExecutionConfig::for_config::<OverridesPop>().with_tier(ALWAYS);
         let (outcome, tier1) = run(&bytecode, &mut custom, 1_000);
         assert!(!tier1);
         assert_eq!(outcome.stop, InstrStop::Stop);
@@ -1153,7 +1071,7 @@ mod tests {
         // The instruction that the config set runs where the site was.
         let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::POP, op::POP, op::PUSH1, 1, op::STOP];
         let mut custom = host(SpecId::OSAKA, ALWAYS);
-        custom.execution_config = pop.with_tier_config(ALWAYS);
+        custom.execution_config = pop.with_tier(ALWAYS);
         let (outcome, tier1) = run(&legacy_bytecode(code), &mut custom, 1_000);
         assert!(tier1);
         assert_eq!(outcome.stop, InstrStop::Stop);
@@ -1163,7 +1081,7 @@ mod tests {
         // A config that defines a super opcode runs it, and runs no copy.
         let defined = ExecutionConfig::<TestTypes>::for_config::<DefinesSuperOpcode>();
         assert_eq!(defined.tier1_mask, 0);
-        custom.execution_config = defined.with_tier_config(ALWAYS);
+        custom.execution_config = defined.with_tier(ALWAYS);
         let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, SUPER_BASE + 3, op::STOP];
         let (outcome, tier1) = run(&legacy_bytecode(code), &mut custom, 1_000);
         assert!(!tier1);
@@ -1180,10 +1098,10 @@ mod tests {
         let (fused, tier1) = run(&legacy_bytecode(program), &mut base, 1_000);
         assert!(tier1);
         let mut dear = host(SpecId::OSAKA, ALWAYS);
-        dear.execution_config = ExecutionConfig::for_config::<DearJumpi>().with_tier_config(ALWAYS);
+        dear.execution_config = ExecutionConfig::for_config::<DearJumpi>().with_tier(ALWAYS);
         let (fused_dear, tier1) = run(&legacy_bytecode(program), &mut dear, 1_000);
         assert!(tier1);
-        dear.execution_config = ExecutionConfig::for_config::<DearJumpi>().with_tier_config(NEVER);
+        dear.execution_config = ExecutionConfig::for_config::<DearJumpi>().with_tier(NEVER);
         let (plain_dear, _) = run(&legacy_bytecode(program), &mut dear, 1_000);
         assert_eq!(fused_dear, plain_dear);
         assert_eq!(fused.gas_remaining - fused_dear.gas_remaining, 99 - 10);

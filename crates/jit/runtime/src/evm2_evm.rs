@@ -5,7 +5,8 @@ use evm2::{
     EvmTypesHost, ExecutionConfig, InterpreterRunner, SpecId,
     bytecode::Bytecode,
     interpreter::{Host, InstrStop, Interpreter},
-    tier::{CompiledEntry, Tier2State},
+    jit_glue::{BytecodeGlue, CompiledEntry, Tier2State, TierConfigGlue},
+    tier::TierConfig,
 };
 use evm2_jit_context::can_run_compiled;
 use std::{
@@ -17,7 +18,7 @@ use std::{
 ///
 /// A frame of bytecode that holds compiled code of this backend calls it. Other frames return to
 /// the interpreter without hashing the code or reading the resident map, unless tier 2 applies to
-/// them: the [`TierConfig`](evm2::tier::TierConfig) of the host enables it, the code fits its
+/// them: the [`TierConfig`] of the host enables it, the code fits its
 /// length limit, and its hotness reached the tier-2 threshold. Then the first frame of each
 /// bytecode instance reads the backend by code hash, and a bytecode that has no compiled code
 /// asks the backend to compile it.
@@ -31,14 +32,8 @@ pub struct JitInterpreterRunner {
 impl JitInterpreterRunner {
     /// Creates a runner from a JIT backend.
     #[inline]
-    pub const fn new(backend: JitBackend) -> Self {
+    pub(crate) const fn new(backend: JitBackend) -> Self {
         Self { backend }
-    }
-
-    /// Returns the JIT backend.
-    #[inline]
-    pub const fn backend(&self) -> &JitBackend {
-        &self.backend
     }
 }
 
@@ -62,6 +57,11 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for JitInterpreterRunner {
     fn supports(&self, config: &ExecutionConfig<T>) -> bool {
         self.backend.supports_host::<T>(config)
     }
+
+    #[inline]
+    fn tier_config(&self) -> Option<TierConfig> {
+        Some(*self.backend.tier_config())
+    }
 }
 
 /// Attempts to execute `interpreter` through a compiled evm2-compatible program.
@@ -72,8 +72,9 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for JitInterpreterRunner {
 /// Checks on every call that the backend supports the host's gas schedule and opcode table, and
 /// counts a rejected host as a fallback each time without logging it.
 /// [`InterpreterRunner::supports`] does that check once per runner or config change instead.
+#[cfg(test)]
 #[inline]
-pub fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
+pub(crate) fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
     backend: &JitBackend,
     interpreter: &mut Interpreter<'frame, 'host, T>,
     host: &mut T::Host<'host>,
@@ -88,7 +89,7 @@ pub fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
     run_supported(backend, interpreter, host)
 }
 
-/// Like [`run_interpreter`], for a host whose execution config the backend already supports.
+/// Like `run_interpreter`, for a host whose execution config the backend already supports.
 #[inline]
 fn run_supported<'frame, 'host, T: EvmTypesHost>(
     backend: &JitBackend,
@@ -237,6 +238,26 @@ fn run_program<'frame, 'host, T: EvmTypesHost>(
     Some(unsafe { program.func.call_with_interpreter(interpreter) })
 }
 
+/// A runner that runs nothing and applies a tier config to the EVM it is set on.
+#[cfg(test)]
+#[derive(Debug)]
+struct Tier(TierConfig);
+
+#[cfg(test)]
+impl<T: EvmTypesHost> InterpreterRunner<T> for Tier {
+    fn run<'frame, 'host>(
+        &self,
+        _interpreter: &mut Interpreter<'frame, 'host, T>,
+        _host: &mut T::Host<'host>,
+    ) -> Option<InstrStop> {
+        None
+    }
+
+    fn tier_config(&self) -> Option<TierConfig> {
+        Some(self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,7 +273,7 @@ mod tests {
     };
 
     #[cfg(feature = "llvm")]
-    use crate::runtime::RuntimeConfig;
+    use crate::runtime::{BackendConfig, RuntimeConfig};
     #[cfg(feature = "llvm")]
     use alloy_primitives::{Address, hex};
     #[cfg(feature = "llvm")]
@@ -272,8 +293,11 @@ mod tests {
 
     #[cfg(feature = "llvm")]
     pub(super) fn blocking_backend() -> JitBackend {
-        JitBackend::new(RuntimeConfig { tier: TierConfig::eager(), ..RuntimeConfig::default() })
-            .unwrap()
+        JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
+            ..BackendConfig::default()
+        })
+        .unwrap()
     }
 
     /// Runs `code` under `version` over `spec`, returning the stop reason, output, and gas spent.
@@ -286,10 +310,10 @@ mod tests {
         gas_limit: u64,
         with_jit: bool,
     ) -> (InstrStop, Bytes, u64) {
-        let backend = JitBackend::new(RuntimeConfig {
+        let backend = JitBackend::from_config(BackendConfig {
             tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..RuntimeConfig::default()
+            ..BackendConfig::default()
         })
         .unwrap();
         let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
@@ -300,7 +324,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         let message = MessageExt {
             gas_limit,
             code: Bytecode::new_legacy(Bytes::copy_from_slice(code)),
@@ -434,9 +458,16 @@ mod tests {
             EmptyDB::default(),
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
 
-        assert_eq!(run_interpreter(&JitBackend::disabled(), &mut interpreter, &mut host), None);
+        assert_eq!(
+            run_interpreter(
+                &JitBackend::from_config(BackendConfig::default()).unwrap(),
+                &mut interpreter,
+                &mut host
+            ),
+            None
+        );
     }
 
     #[test]
@@ -455,7 +486,7 @@ mod tests {
             EmptyDB::default(),
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
 
         let backend = blocking_backend();
         assert_eq!(run_interpreter(&backend, &mut interpreter, &mut host), None);
@@ -476,7 +507,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         let supports = |backend: &JitBackend| {
             InterpreterRunner::<BaseEvmTypes>::supports(
                 &JitInterpreterRunner::new(backend.clone()),
@@ -488,18 +519,59 @@ mod tests {
         assert!(!supports(&base));
         assert_eq!(base.stats().interpreter_fallbacks, 1);
 
-        let matching = JitBackend::new(RuntimeConfig {
+        let matching = JitBackend::from_config(BackendConfig {
             tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..RuntimeConfig::default()
+            ..BackendConfig::default()
         })
         .unwrap();
         assert!(supports(&matching));
         assert_eq!(matching.stats().interpreter_fallbacks, 0);
 
-        let disabled = JitBackend::disabled();
+        let disabled = JitBackend::from_config(BackendConfig::default()).unwrap();
         assert!(!supports(&disabled));
         assert_eq!(disabled.stats().interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "llvm")]
+    fn new_follows_the_gas_schedule_of_the_execution_config() {
+        let exec = |spec: SpecId, version: Version| {
+            ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(spec, version)
+        };
+        let base = exec(SpecId::CANCUN, Version::new(SpecId::CANCUN));
+        let mut version = Version::new(SpecId::CANCUN);
+        version.gas_params.set(GasId::SstoreStatic, 800);
+        let custom = exec(SpecId::CANCUN, version);
+        let backend = |exec: &ExecutionConfig<BaseEvmTypes>| {
+            let config = RuntimeConfig { tier: TierConfig::eager(), ..Default::default() };
+            JitBackend::new(config, exec).unwrap()
+        };
+        let supports = |backend: &JitBackend, exec: &ExecutionConfig<BaseEvmTypes>| {
+            InterpreterRunner::<BaseEvmTypes>::supports(&backend.runner(), exec)
+        };
+
+        let (from_base, from_custom) = (backend(&base), backend(&custom));
+        assert!(supports(&from_base, &base));
+        assert!(!supports(&from_base, &custom));
+        assert!(supports(&from_custom, &custom));
+        assert!(!supports(&from_custom, &base));
+        // The base schedule of every spec is the same host.
+        let prague = exec(SpecId::PRAGUE, Version::new(SpecId::PRAGUE));
+        assert!(supports(&from_base, &prague));
+        assert!(!supports(&from_custom, &prague));
+
+        // The runner brings the tier config of its backend to the EVM it is set on.
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            EmptyDB::default(),
+            Precompiles::base(SpecId::CANCUN),
+        );
+        assert_eq!(evm.execution_config().tier_config(), &TierConfig::default());
+        evm.set_interpreter_runner(from_base.runner());
+        assert_eq!(evm.execution_config().tier_config(), &TierConfig::eager());
     }
 
     #[test]
@@ -522,7 +594,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
         // The call output overwrites the word stored before it.
         let mut code = vec![op::PUSH1, 0x69, op::PUSH0, op::MSTORE];
@@ -569,7 +641,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
         let code = [
             op::PUSH10,
@@ -640,7 +712,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
         let code = vec![
             op::PUSH1,
@@ -710,7 +782,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
         let code = vec![
             op::PUSH1,
@@ -788,7 +860,7 @@ mod tests {
                 database,
                 Precompiles::base(SpecId::CANCUN),
             );
-            host.set_tier_config(TierConfig::eager());
+            host.set_interpreter_runner(Tier(TierConfig::eager()));
             host.tx_env_mut().gas_price = Word::from(10);
             host.state_mut().prewarm(&caller);
             host.state_mut().prewarm(&outer);
@@ -872,7 +944,7 @@ mod tests {
                         database,
                         Precompiles::base(SpecId::PRAGUE),
                     );
-                    host.set_tier_config(TierConfig::eager());
+                    host.set_interpreter_runner(Tier(TierConfig::eager()));
                     host.warm_precompiles();
                     host.state_mut().prewarm(&caller);
                     host.state_mut().prewarm(&parent);
@@ -925,10 +997,10 @@ mod tests {
         let spec = SpecId::CANCUN;
         let mut version = Version::new(spec);
         version.gas_params.set(GasId::ExpByte, u32::MAX);
-        let backend = JitBackend::new(RuntimeConfig {
+        let backend = JitBackend::from_config(BackendConfig {
             tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..RuntimeConfig::default()
+            ..BackendConfig::default()
         })
         .unwrap();
         let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
@@ -939,7 +1011,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         // `0 ** (2^256 - 1)`: the exponent's 32 bytes cost more than `u32::MAX` gas in one section.
         let mut code = vec![op::PUSH32];
         code.extend([0xff; 32]);
@@ -1032,7 +1104,7 @@ mod tests {
                             database,
                             Precompiles::base(spec),
                         );
-                        host.set_tier_config(TierConfig::eager());
+                        host.set_interpreter_runner(Tier(TierConfig::eager()));
                         host.set_initial_call_depth(initial_call_depth);
                         if with_jit {
                             host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
@@ -1090,7 +1162,7 @@ mod tests {
 #[cfg(all(test, feature = "llvm"))]
 mod slot_tests {
     use super::{tests::blocking_backend, *};
-    use crate::runtime::RuntimeConfig;
+    use crate::runtime::BackendConfig;
     use alloy_primitives::Bytes;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles,
@@ -1113,7 +1185,7 @@ mod slot_tests {
             EmptyDB::default(),
             Precompiles::base(spec),
         );
-        host.set_tier_config(tier);
+        host.set_interpreter_runner(Tier(tier));
         host
     }
 
@@ -1137,7 +1209,7 @@ mod slot_tests {
     }
 
     fn background_backend() -> JitBackend {
-        JitBackend::new(RuntimeConfig {
+        JitBackend::from_config(BackendConfig {
             tier: TierConfig { worker_count: 1, ..background() },
             ..Default::default()
         })
@@ -1256,7 +1328,7 @@ mod slot_tests {
         version.gas_params.set(evm2::version::GasId::ExpByte, u32::MAX);
         let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
             evm2::ExecutionConfig::for_spec_and_version(SpecId::CANCUN, version)
-                .with_tier_config(TierConfig::eager()),
+                .with_tier(TierConfig::eager()),
             SpecId::CANCUN,
             evm2::env::BlockEnv::<BaseEvmTypes>::default(),
             ethereum_tx_registry(SpecId::CANCUN),
@@ -1267,7 +1339,7 @@ mod slot_tests {
         code.extend([0xff; 32]);
         code.extend([op::PUSH0, op::EXP, op::STOP]);
         let code = Bytecode::new_legacy(code.into());
-        let backend = JitBackend::new(RuntimeConfig {
+        let backend = JitBackend::from_config(BackendConfig {
             tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
             ..Default::default()
@@ -1327,7 +1399,7 @@ mod slot_tests {
 
     #[test]
     fn running_a_program_stores_the_epoch() {
-        let backend = JitBackend::new(RuntimeConfig {
+        let backend = JitBackend::from_config(BackendConfig {
             tier: TierConfig {
                 eviction_sweep_interval: Duration::from_millis(5),
                 idle_evict: None,
@@ -1360,7 +1432,7 @@ mod slot_tests {
 #[cfg(all(test, feature = "llvm"))]
 mod custom_host_tests {
     use super::{tests::blocking_backend, *};
-    use crate::runtime::{HostConfig, RuntimeConfig};
+    use crate::runtime::{BackendConfig, HostConfig};
     use alloy_primitives::{Address, B256, Bytes, U256};
     use evm2::{
         BaseEvmConfig, Evm, EvmConfig, EvmConfigSelector, ExecutionConfig, ExecutionError,
@@ -1393,7 +1465,7 @@ mod custom_host_tests {
 
     #[test]
     fn custom_layout_matches_interpreter_and_rejects_wrong_backend() {
-        let backend = JitBackend::new(RuntimeConfig {
+        let backend = JitBackend::from_config(BackendConfig {
             tier: TierConfig::eager(),
             single_error: false,
             host: HostConfig::for_types::<CustomTypes>(),
@@ -1407,7 +1479,7 @@ mod custom_host_tests {
             EmptyDB::default(),
             NoPrecompiles::default(),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         // Exercise all direct message-field loads plus host and memory builtins.
         let message = MessageExt {
             gas_limit: 100_000,
@@ -1603,7 +1675,7 @@ mod custom_host_tests {
         Interpreter<'static, 'static, TableTypes>,
     ) {
         let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).try_init();
-        let backend = JitBackend::new(RuntimeConfig {
+        let backend = JitBackend::from_config(BackendConfig {
             tier: TierConfig::eager(),
             single_error: false,
             host: host_config,
@@ -1618,7 +1690,7 @@ mod custom_host_tests {
                 EmptyDB::default(),
                 NoPrecompiles::default(),
             );
-            host.set_tier_config(TierConfig::eager());
+            host.set_interpreter_runner(Tier(TierConfig::eager()));
             host
         };
         let message = Box::leak(Box::new(MessageExt {
@@ -1639,7 +1711,7 @@ mod custom_host_tests {
         host_config: HostConfig,
         code: &'static [u8],
     ) -> Result<MessageResult<TableTypes>, ExecutionError> {
-        let backend = JitBackend::new(RuntimeConfig {
+        let backend = JitBackend::from_config(BackendConfig {
             tier: TierConfig::eager(),
             single_error: false,
             host: host_config,
@@ -1653,7 +1725,7 @@ mod custom_host_tests {
             EmptyDB::default(),
             NoPrecompiles::default(),
         );
-        host.set_tier_config(TierConfig::eager());
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         host.set_interpreter_runner(JitInterpreterRunner::new(backend));
         let mut message = MessageExt {
             gas_limit: 100_000,
