@@ -348,8 +348,8 @@ impl JitBackend {
         }
     }
 
-    #[cfg(test)]
     /// Returns the compiled program of `code_hash` for `spec_id`, if it is resident.
+    #[cfg(test)]
     pub(crate) fn get_compiled(
         &self,
         code_hash: B256,
@@ -439,32 +439,32 @@ impl JitBackend {
         }
     }
 
-    #[cfg(test)]
     /// Enqueues a single AOT preparation request.
     ///
     /// Compilation happens asynchronously on the worker pool. The resulting artifact is
     /// persisted via [`ArtifactStore::store`] and loaded into the resident map.
     /// May block during startup or when the command channel is full. If startup fails,
     /// the request is dropped and a warning is logged.
+    #[cfg(test)]
     pub(crate) fn prepare_aot(&self, req: AotRequest) {
         self.prepare_aot_batch(vec![req]);
     }
 
-    #[cfg(test)]
     /// Enqueues a single AOT preparation request and blocks until it completes.
     ///
     /// Returns `Ok(())` when the preparation attempt completed, whether it
     /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
     /// the result after this returns.
+    #[cfg(test)]
     pub(crate) fn prepare_aot_sync(&self, req: AotRequest) -> eyre::Result<()> {
         self.prepare_aot_batch_sync(vec![req])
     }
 
-    #[cfg(test)]
     /// Enqueues a batch of AOT preparation requests.
     ///
     /// Blocks if the command channel is full to guarantee delivery. If the backend
     /// could not be started, the requests are dropped and a warning is logged.
+    #[cfg(test)]
     pub(crate) fn prepare_aot_batch(&self, reqs: Vec<AotRequest>) {
         if !self.ensure_started_for_enqueue() {
             return;
@@ -481,12 +481,12 @@ impl JitBackend {
         let _ = self.inner.tx.send(cmd);
     }
 
-    #[cfg(test)]
     /// Enqueues a batch of AOT preparation requests and blocks until they complete.
     ///
     /// Returns `Ok(())` when all preparation attempts completed, whether they
     /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
     /// the results after this returns.
+    #[cfg(test)]
     pub(crate) fn prepare_aot_batch_sync(&self, reqs: Vec<AotRequest>) -> eyre::Result<()> {
         self.ensure_started()?;
         if reqs.is_empty() {
@@ -511,7 +511,6 @@ impl JitBackend {
         Ok(())
     }
 
-    #[cfg(test)]
     /// Clears the in-memory resident compiled map.
     ///
     /// All compiled programs are removed from the map. Active references
@@ -519,24 +518,25 @@ impl JitBackend {
     ///
     /// Before startup, clears the map in place instead of queueing an undrained command.
     /// May block waiting for startup or for space in the running backend's command channel.
+    #[cfg(test)]
     pub(crate) fn clear_resident(&self) {
         self.send_clear(Command::ClearResident);
     }
 
-    #[cfg(test)]
     /// Clears persisted artifacts from the artifact store.
     ///
     /// Before startup, clears the store in place instead of queueing an undrained command.
     /// May block on store I/O, startup, or the running backend's command channel.
+    #[cfg(test)]
     pub(crate) fn clear_persisted(&self) {
         self.send_clear(Command::ClearPersisted);
     }
 
-    #[cfg(test)]
     /// Clears both the resident map and persisted artifacts.
     ///
     /// Before startup, clears both in place instead of queueing an undrained command.
     /// May block on store I/O, startup, or the running backend's command channel.
+    #[cfg(test)]
     pub(crate) fn clear_all(&self) {
         self.send_clear(Command::ClearAll);
     }
@@ -729,9 +729,9 @@ impl JitBackend {
         Ok(out)
     }
 
-    #[cfg(test)]
     /// Applies a clear before startup, or queues it after the backend takes ownership.
     /// The startup lock serializes this decision with AOT preload and thread creation.
+    #[cfg(test)]
     fn send_clear(&self, command: Command) {
         let guard = self.inner.lazy_spawn.lock().unwrap();
         let Some(lazy) = guard.as_ref() else {

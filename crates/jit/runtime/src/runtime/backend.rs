@@ -54,7 +54,7 @@ pub(crate) enum JobPhase {
 pub(crate) type JobMap = DashMap<RuntimeCacheKey, JobPhase, DefaultHashBuilder>;
 
 /// Returns the total bytes of JIT-allocated memory via the memory plugin.
-fn jit_total_bytes() -> usize {
+pub(crate) fn jit_total_bytes() -> usize {
     #[cfg(feature = "llvm")]
     {
         jit_memory_usage().map(|u| u.total_bytes()).unwrap_or(0)
@@ -761,7 +761,8 @@ impl BackendState {
             }
         }
 
-        // Phase 3: enforce memory budget by evicting the least recently used programs.
+        // Phase 3: enforce memory budget by evicting the least recently used programs that no slot
+        // holds.
         if budget > 0 && jit_total_bytes() > budget {
             // AOT entries count too: their linked objects are part of `jit_total_bytes()`, and an
             // evicted one reloads from the store.
@@ -769,6 +770,9 @@ impl BackendState {
                 .inner
                 .resident
                 .iter()
+                // A program that a slot of some bytecode holds stays in memory after eviction, so
+                // evicting it frees nothing.
+                .filter(|entry| Arc::strong_count(entry.value()) == 1)
                 .map(|entry| {
                     let unused = epoch.wrapping_sub(entry.last_used.load(Ordering::Relaxed));
                     (*entry.key(), unused, entry.serial)

@@ -1184,6 +1184,32 @@ fn memory_budget_eviction() {
 
 #[test]
 #[cfg(feature = "llvm")]
+fn memory_budget_eviction_leaves_programs_that_something_holds() {
+    // Another backend's program, which stays alive, fixes the size of one program in memory.
+    let first = TestBackend::default_1w();
+    let _alive = first.trigger_jit_cancun(BYTECODE_RET42);
+    let one = backend::jit_total_bytes();
+
+    // The budget fits two programs of that size.
+    let tb = TestBackend::with_tier(TierConfig {
+        code_cache_bytes: one * 2 + one / 4,
+        eviction_sweep_interval: std::time::Duration::from_millis(50),
+        ..on()
+    });
+    let _held = tb.trigger_jit_cancun(BYTECODE_RET42);
+    assert_eq!(tb.stats().evictions, 0);
+
+    // A third program goes over the budget. The held one frees nothing when evicted, so the
+    // sweep evicts the new one.
+    poll_until(std::time::Duration::from_secs(10), || {
+        tb.request(BYTECODE_ADD);
+        (tb.stats().evictions >= 1).then_some(())
+    });
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Ready(_)));
+}
+
+#[test]
+#[cfg(feature = "llvm")]
 fn memory_budget_evicts_aot_entries() {
     let tb = TestBackend::new(BackendConfig {
         tier: TierConfig {

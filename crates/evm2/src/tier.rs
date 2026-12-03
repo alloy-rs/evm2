@@ -40,6 +40,10 @@ pub enum Tier2Compile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierConfig {
     /// Whether frames run the tier-1 copy of hot bytecode.
+    ///
+    /// The copy is built by walking the code with the instruction lengths of the base opcodes, so
+    /// an opcode that a custom config adds must not read immediate bytes after itself. A config
+    /// with such an opcode turns this off.
     pub tier1_enabled: bool,
     /// Whether hot bytecode is compiled for tier 2. The runner that runs compiled code must be
     /// set on the EVM as well.
@@ -885,10 +889,10 @@ mod tests {
         assert_eq!(tier.hotness_cap(100), 10_240 + 3_200);
         // Tier 2 does not apply to code over the limit, nor when it is off.
         let limited = TierConfig { tier2_max_bytecode_len: 99, ..tier };
-        assert_eq!(limited.hotness_cap(100), 1_000 + 4 * 100);
+        assert_eq!(limited.hotness_cap(100), 1_000 + 16 * 100);
         assert_eq!(limited.hotness_cap(99), 10_240 + 99 * 32);
         let off = TierConfig { tier2_enabled: false, ..tier };
-        assert_eq!(off.hotness_cap(100), 1_000 + 4 * 100);
+        assert_eq!(off.hotness_cap(100), 1_000 + 16 * 100);
         // Nothing counts when no tier applies.
         assert_eq!(TierConfig { tier1_enabled: false, ..off }.hotness_cap(100), 0);
         // An explicit cap wins.
@@ -902,7 +906,7 @@ mod tests {
     fn tier1_threshold_grows_with_the_length() {
         let tier = TierConfig::reth();
         assert_eq!(tier.tier1_threshold_for(0), 1_000);
-        assert_eq!(tier.tier1_threshold_for(20_000), 1_000 + 4 * 20_000);
+        assert_eq!(tier.tier1_threshold_for(20_000), 1_000 + 16 * 20_000);
         assert_eq!(
             TierConfig { tier1_per_byte: u32::MAX, ..tier }.tier1_threshold_for(2),
             u32::MAX

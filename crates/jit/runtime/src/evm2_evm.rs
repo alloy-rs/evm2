@@ -105,10 +105,8 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
     if let Some(entry) = bytecode.compiled()
         && entry.owner() == backend.owner()
         && entry.spec() == spec_id
+        && let Some(program) = entry.keepalive().downcast_ref::<CompiledProgram>()
     {
-        // SAFETY: The backend creates every entry with its address as owner and a program as
-        // keepalive, and the bytecode keeps the entry, so the program, alive.
-        let program = unsafe { &*(entry.keepalive() as *const dyn Any as *const CompiledProgram) };
         return run_program(backend, program, interpreter, host);
     }
     let program =
@@ -509,10 +507,7 @@ mod tests {
         );
         host.set_interpreter_runner(Tier(TierConfig::eager()));
         let supports = |backend: &JitBackend| {
-            InterpreterRunner::<BaseEvmTypes>::supports(
-                &JitInterpreterRunner::new(backend.clone()),
-                host.execution_config(),
-            )
+            InterpreterRunner::<BaseEvmTypes>::supports(&backend.runner(), host.execution_config())
         };
 
         let base = blocking_backend();
@@ -594,8 +589,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         // The call output overwrites the word stored before it.
         let mut code = vec![op::PUSH1, 0x69, op::PUSH0, op::MSTORE];
         code.extend([op::PUSH1, 0x20, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0]);
@@ -641,8 +635,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         let code = [
             op::PUSH10,
             0x60,
@@ -712,8 +705,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         let code = vec![
             op::PUSH1,
             0x20,
@@ -782,8 +774,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         let code = vec![
             op::PUSH1,
             0x69,
@@ -865,7 +856,7 @@ mod tests {
             host.state_mut().prewarm(&caller);
             host.state_mut().prewarm(&outer);
             if with_jit {
-                host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+                host.set_interpreter_runner(backend.runner());
             }
             let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
             let stop = if with_jit {
@@ -949,7 +940,7 @@ mod tests {
                     host.state_mut().prewarm(&caller);
                     host.state_mut().prewarm(&parent);
                     if with_jit {
-                        host.set_interpreter_runner(JitInterpreterRunner::new(blocking_backend()));
+                        host.set_interpreter_runner(blocking_backend().runner());
                     }
                     Host::execute_message(&mut host, &mut message.clone()).unwrap()
                 };
@@ -1107,7 +1098,7 @@ mod tests {
                         host.set_interpreter_runner(Tier(TierConfig::eager()));
                         host.set_initial_call_depth(initial_call_depth);
                         if with_jit {
-                            host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+                            host.set_interpreter_runner(backend.runner());
                         }
                         let mut message = MessageExt {
                             depth: initial_call_depth + descendants,
@@ -1411,11 +1402,8 @@ mod slot_tests {
         let mut host = host(SpecId::CANCUN, TierConfig::eager());
         let code = code();
         assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
-        let program = || {
-            let entry = code.compiled().unwrap();
-            // SAFETY: The backend made the entry.
-            unsafe { &*(entry.keepalive() as *const dyn Any as *const CompiledProgram) }
-        };
+        let program =
+            || code.compiled().unwrap().keepalive().downcast_ref::<CompiledProgram>().unwrap();
 
         let first = program().last_used.load(Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1528,19 +1516,12 @@ mod custom_host_tests {
         assert_eq!(run_interpreter(&wrong, &mut fresh, &mut host), None);
         let config = host.execution_config();
         let supports = |backend: &JitBackend| {
-            InterpreterRunner::<CustomTypes>::supports(
-                &JitInterpreterRunner::new(backend.clone()),
-                config,
-            )
+            InterpreterRunner::<CustomTypes>::supports(&backend.runner(), config)
         };
         assert!(supports(&backend));
         assert!(!supports(&wrong));
         assert_eq!(
-            InterpreterRunner::<CustomTypes>::run(
-                &JitInterpreterRunner::new(wrong.clone()),
-                &mut fresh,
-                &mut host,
-            ),
+            InterpreterRunner::<CustomTypes>::run(&wrong.runner(), &mut fresh, &mut host,),
             None
         );
         assert_eq!(fresh.run(&mut host).unwrap(), InstrStop::Return);
@@ -1725,8 +1706,7 @@ mod custom_host_tests {
             EmptyDB::default(),
             NoPrecompiles::default(),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend));
+        host.set_interpreter_runner(backend.runner());
         let mut message = MessageExt {
             gas_limit: 100_000,
             code: Bytecode::new_legacy(Bytes::from_static(code)),

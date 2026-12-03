@@ -106,44 +106,6 @@ impl Default for RuntimeConfig {
     }
 }
 
-impl BackendConfig {
-    /// Derives the config of a backend for hosts like `exec`, whose gas schedule and opcode table
-    /// the compiled code follows.
-    pub(crate) fn for_config<T: EvmTypesHost>(
-        config: RuntimeConfig,
-        exec: &ExecutionConfig<T>,
-    ) -> eyre::Result<Self> {
-        let base = Version::base(exec.base_spec_id()).gas_params;
-        let gas_params = (exec.version().gas_params != base).then_some(exec.version().gas_params);
-        let store = config
-            .aot
-            .then(|| {
-                RuntimeArtifactStore::new().map(|store| Arc::new(store) as Arc<dyn ArtifactStore>)
-            })
-            .transpose()?;
-        Ok(Self {
-            tier: config.tier,
-            store,
-            tuning: Tuning {
-                jit_helper_memory_limit_bytes: config.helper_memory_limit_bytes,
-                jit_helper_cpu_count: config.helper_cpu_count,
-                jit_opt_level: config.opt_level,
-                aot_opt_level: config.opt_level,
-                ..Default::default()
-            },
-            dump_dir: config.dump_dir,
-            debug_assertions: config.debug,
-            single_error: config.single_error,
-            gas_params,
-            host: HostConfig::for_config(exec),
-            aot: config.aot,
-            jit_mode: config.mode,
-            jit_helper_path: config.helper_path,
-            ..Self::default()
-        })
-    }
-}
-
 /// The settings of a backend: the [`RuntimeConfig`] and what the backend derives from the host.
 ///
 /// Tests set the fields that `RuntimeConfig` does not expose.
@@ -192,6 +154,44 @@ pub(crate) struct BackendConfig {
 
     /// Helper executable used when `jit_mode` is [`JitMode::OutOfProcess`].
     pub(crate) jit_helper_path: Option<PathBuf>,
+}
+
+impl BackendConfig {
+    /// Derives the config of a backend for hosts like `exec`, whose gas schedule and opcode table
+    /// the compiled code follows.
+    pub(crate) fn for_config<T: EvmTypesHost>(
+        config: RuntimeConfig,
+        exec: &ExecutionConfig<T>,
+    ) -> eyre::Result<Self> {
+        let base = Version::base(exec.base_spec_id()).gas_params;
+        let gas_params = (exec.version().gas_params != base).then_some(exec.version().gas_params);
+        let store = config
+            .aot
+            .then(|| {
+                RuntimeArtifactStore::new().map(|store| Arc::new(store) as Arc<dyn ArtifactStore>)
+            })
+            .transpose()?;
+        Ok(Self {
+            tier: config.tier,
+            store,
+            tuning: Tuning {
+                jit_helper_memory_limit_bytes: config.helper_memory_limit_bytes,
+                jit_helper_cpu_count: config.helper_cpu_count,
+                jit_opt_level: config.opt_level,
+                aot_opt_level: config.opt_level,
+                ..Default::default()
+            },
+            dump_dir: config.dump_dir,
+            debug_assertions: config.debug,
+            single_error: config.single_error,
+            gas_params,
+            host: HostConfig::for_config(exec),
+            aot: config.aot,
+            jit_mode: config.mode,
+            jit_helper_path: config.helper_path,
+            ..Self::default()
+        })
+    }
 }
 
 /// The kind of compilation that was performed.
