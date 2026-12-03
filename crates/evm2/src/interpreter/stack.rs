@@ -239,7 +239,7 @@ impl<'a> RawStack<'a> {
 
     /// Returns a pointer to the first stack word.
     #[inline(always)]
-    #[cfg(feature = "tos")]
+    #[cfg(all(tco, feature = "tos"))]
     pub(crate) const fn word_ptr(self) -> *mut Word {
         self.stack.cast()
     }
