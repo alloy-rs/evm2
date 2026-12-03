@@ -86,7 +86,9 @@ impl Cache {
 impl Default for Cache {
     #[inline]
     fn default() -> Self {
-        let mut contracts = B256Map::default();
+        // Sized for the empty code and a few contracts, so neither the first insert nor the first
+        // loaded contract grows the table.
+        let mut contracts = B256Map::with_capacity_and_hasher(4, Default::default());
         contracts.insert(KECCAK256_EMPTY, Bytecode::default());
         Self {
             accounts: AddressMap::default(),
