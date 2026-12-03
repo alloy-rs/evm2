@@ -54,9 +54,14 @@ pub struct TierConfig {
     pub tier1_threshold: u32,
     /// What each byte of bytecode adds to the tier-1 threshold, in gas, since building the copy
     /// costs time in proportion to the bytecode: about 1.7 ns per byte, measured on the build of a
-    /// 20 KB contract. Zero promotes at the second entry whatever the length, which made the
-    /// first run of large contracts in the `evm` bench slower by a geometric mean of 1.18 (up to
-    /// 2.9 times for contracts that a transaction enters twice).
+    /// 20 KB contract.
+    ///
+    /// The `evm` bench measured the first run of its 31 transactions, on bytecode that no tier has
+    /// counted, against the interpreter alone, as a geometric mean over the cases (the worst case
+    /// in brackets). Zero, the second entry whatever the length, took 1.13 (2.94), 4 took 1.05
+    /// (1.71) and 16 took 1.00 (1.04), which is the noise of the bench. 64 and 256 took 1.01. The
+    /// repeated runs of the same bytecode took 0.93 to 0.96 of the time of the interpreter at
+    /// every value, so the knob only delays promotion.
     pub tier1_per_byte: u32,
     /// The tier-2 threshold of empty bytecode, in gas.
     pub tier2_base: u32,
@@ -104,6 +109,8 @@ impl TierConfig {
     ///   not promote code. Not yet swept.
     /// - `tier1_threshold`: one entry cost, the second entry, like CPython's specialization of the
     ///   second execution.
+    /// - `tier1_per_byte`: 16 gas, the lowest value that left the first run of the `evm` bench
+    ///   contracts within its noise.
     /// - `tier2_base` and `tier2_per_byte`: Monad's compile rule, `10 KiB + 32` gas per byte, which
     ///   is about eight frames of 20,000 to 50,000 gas for a 10 KB contract, the 8 misses that
     ///   reth's JIT used.
@@ -120,7 +127,7 @@ impl TierConfig {
             entry_cost: 1_000,
             frame_gas_cap: 100_000,
             tier1_threshold: 1_000,
-            tier1_per_byte: 4,
+            tier1_per_byte: 16,
             tier2_base: 10_240,
             tier2_per_byte: 32,
             max_hotness: 0,
