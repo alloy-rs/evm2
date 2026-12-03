@@ -11,9 +11,9 @@ use alloy_primitives::ruint::Uint;
 use blst::{
     MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
     blst_fp_from_bendian, blst_fp_from_uint64, blst_fp_mul, blst_fp_sqr, blst_fp2, blst_fp2_mul,
-    blst_fp2_sqr, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
-    blst_p1, blst_p1_add_or_double_affine, blst_p1_affine, blst_p1_affine_in_g1,
-    blst_p1_affine_on_curve, blst_p1_from_affine, blst_p1_mult, blst_p2,
+    blst_fp2_sqr, blst_fp12, blst_fp12_is_one, blst_fp12_one, blst_map_to_g1, blst_map_to_g2,
+    blst_miller_loop_n, blst_p1, blst_p1_add_or_double_affine, blst_p1_affine,
+    blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine, blst_p1_mult, blst_p2,
     blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_in_g2, blst_p2_affine_on_curve,
     blst_p2_from_affine, blst_p2_mult, blst_scalar, blst_scalar_from_be_bytes,
     blst_scalar_from_bendian, blst_uint64_from_fp,
@@ -35,22 +35,17 @@ const SCALAR_MODULUS_REPR: [u8; 32] = [
 /// The base field modulus.
 const MODULUS: Uint<384, 6> = Uint::from_be_bytes(MODULUS_REPR);
 
-/// One in Montgomery form, `2^384 mod p`, as blst stores it.
-const FP_ONE: blst_fp = blst_fp {
-    l: [
-        0x760900000002fffd,
-        0xebf4000bc40c0002,
-        0x5f48985753c758ba,
-        0x77ce585370525745,
-        0x5c071a97a256ec6d,
-        0x15f65ec3fa80e493,
-    ],
-};
+/// One in Fp2, as blst stores it. Its first component is one in Fp.
+#[inline]
+fn fp2_one() -> blst_fp2 {
+    // SAFETY: `blst_fp12_one` returns a pointer to a static valid value.
+    unsafe { (*blst_fp12_one()).fp6[0].fp2[0] }
+}
 
 /// Returns `1 / a`, or zero if `a` is zero, as blst's own inversion does.
 ///
 /// blst inverts in constant time, which precompiles do not need since their inputs are public.
-/// Lehmer's extended GCD is about three times faster for this modulus.
+/// Lehmer's extended GCD from ruint is faster for this modulus.
 #[inline]
 fn fp_inverse_vartime(a: &blst_fp) -> blst_fp {
     let mut limbs = [0u64; 6];
@@ -91,7 +86,7 @@ fn fp2_inverse_vartime(a: &blst_fp2) -> blst_fp2 {
 /// `blst_p1_to_affine`, which maps infinity to `(0, 0)`, but with a variable-time inversion.
 #[inline]
 fn p1_to_affine(p: &blst_p1) -> blst_p1_affine {
-    if p.z == FP_ONE {
+    if p.z == fp2_one().fp[0] {
         return blst_p1_affine { x: p.x, y: p.y };
     }
     let z_inverse = fp_inverse_vartime(&p.z);
@@ -128,7 +123,7 @@ fn p1_add_or_double(p: &blst_p1, p_affine: &blst_p1_affine) -> blst_p1 {
 /// `(0, 0)`, but with a variable-time inversion.
 #[inline]
 fn p2_to_affine(p: &blst_p2) -> blst_p2_affine {
-    if p.z.fp[0] == FP_ONE && p.z.fp[1] == blst_fp::default() {
+    if p.z == fp2_one() {
         return blst_p2_affine { x: p.x, y: p.y };
     }
     let z_inverse = fp2_inverse_vartime(&p.z);
@@ -820,8 +815,9 @@ mod tests {
     use super::*;
     use alloc::vec;
     use blst::{
-        blst_fp_inverse, blst_p1_add_or_double, blst_p1_cneg, blst_p1_generator, blst_p1_to_affine,
-        blst_p2_add_or_double, blst_p2_cneg, blst_p2_generator, blst_p2_to_affine,
+        blst_fp_inverse, blst_fp2_inverse, blst_p1_add_or_double, blst_p1_cneg, blst_p1_generator,
+        blst_p1_to_affine, blst_p2_add_or_double, blst_p2_cneg, blst_p2_generator,
+        blst_p2_to_affine,
     };
 
     /// Deterministic xorshift64 test inputs.
@@ -915,21 +911,33 @@ mod tests {
     }
 
     #[test]
-    fn fp_one_is_montgomery_one() {
-        assert_eq!(FP_ONE, fp_from_u64(1));
-    }
-
-    #[test]
     fn fp_inverse_vartime_matches_blst() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut minus_one = blst_fp::default();
-        unsafe { blst_fp_cneg(&mut minus_one, &FP_ONE, true) };
-        let mut inputs = vec![blst_fp::default(), FP_ONE, fp_from_u64(2), minus_one];
+        unsafe { blst_fp_cneg(&mut minus_one, &fp_from_u64(1), true) };
+        let mut inputs = vec![blst_fp::default(), fp_from_u64(1), fp_from_u64(2), minus_one];
         inputs.extend((0..2000).map(|_| rng.fp()));
         for a in inputs {
             let mut expected = blst_fp::default();
             unsafe { blst_fp_inverse(&mut expected, &a) };
             assert_eq!(fp_inverse_vartime(&a), expected, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn fp2_inverse_vartime_matches_blst() {
+        let mut rng = Rng(0x1b87_3593_9e37_79b1);
+        let (zero, one) = (blst_fp::default(), fp_from_u64(1));
+        // Zero, one, and elements with one zero component.
+        let mut inputs = vec![[zero, zero], [one, zero], [zero, one], [one, one]];
+        inputs.extend((0..500).map(|_| [rng.fp(), rng.fp()]));
+        inputs.extend((0..100).map(|_| [rng.fp(), zero]));
+        inputs.extend((0..100).map(|_| [zero, rng.fp()]));
+        for fp in inputs {
+            let a = blst_fp2 { fp };
+            let mut expected = blst_fp2::default();
+            unsafe { blst_fp2_inverse(&mut expected, &a) };
+            assert_eq!(fp2_inverse_vartime(&a), expected, "{a:?}");
         }
     }
 
