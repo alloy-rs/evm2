@@ -302,7 +302,8 @@ const MAX_SEGS_BELOW: usize = 64;
 /// every path. The number of words is not capped: dropping a word to make room for another would
 /// make the transfer non-monotone (a more precise state could forget a word that a less precise
 /// one keeps), which lets the fixpoint reach a block that the committed jump resolutions no
-/// longer justify.
+/// longer justify. Instead, [`Bytecode::run_fixpoint`] charges the words it copies, joins, and
+/// scans against its budget.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MemWords {
     words: SmallVec<[(u32, AbsValue); 4]>,
@@ -315,6 +316,24 @@ impl MemWords {
     /// stack.
     fn entry(stack_observed: bool) -> Self {
         Self { words: SmallVec::new(), pristine: !stack_observed }
+    }
+
+    /// Returns whether [`Self::transfer`] may clear words for `opcode`, which scans every word.
+    const fn is_write(opcode: u8) -> bool {
+        matches!(
+            opcode,
+            op::MSTORE
+                | op::MSTORE8
+                | op::CODECOPY
+                | op::CALLDATACOPY
+                | op::RETURNDATACOPY
+                | op::MCOPY
+                | op::EXTCODECOPY
+                | op::CALL
+                | op::CALLCODE
+                | op::DELEGATECALL
+                | op::STATICCALL
+        )
     }
 
     /// Applies the memory effect of `opcode` with the given `inputs` (TOS last), where `code` is
@@ -592,8 +611,8 @@ struct Budget {
     /// Segments leave many pops of short stacks, which then cost about as much as the few pops
     /// of long stacks without them.
     pop_work: u64,
-    /// Worklist pops, interpreted instructions, propagated edges, joined stack entries, and
-    /// merged set constants.
+    /// Worklist pops, interpreted instructions, propagated edges, joined stack entries, merged
+    /// set constants, and the memory words that pops, joins, and memory writes go through.
     work: u64,
 }
 
@@ -1600,7 +1619,7 @@ impl Bytecode<'_> {
             };
 
             let insts = self.cfg.blocks[bid].insts();
-            work += insts.len() as u64;
+            work += (insts.len() + mem_buf.words.len()) as u64;
             if !below_buf.is_empty() {
                 work += budget.pop_work;
             }
@@ -1620,6 +1639,9 @@ impl Bytecode<'_> {
                 if !below_buf.is_empty() && self.insts[i].flags.contains(InstFlags::HOST) {
                     converged = false;
                     break 'fixpoint;
+                }
+                if MemWords::is_write(self.insts[i].opcode) {
+                    work += mem_buf.words.len() as u64;
                 }
                 if self.interpret_inst(i, &mut stack_buf, truncated, &mut mem_buf, Record::Skip) {
                     if dynamic_jump
@@ -1656,7 +1678,9 @@ impl Bytecode<'_> {
                     stack_buf.extend_from_slice(&input_buf);
                     let key =
                         self.context_key(mode, &stack_buf, *truncated, !below.is_empty(), &mem_buf);
-                    work += budget.pop_work + 1 + stack_buf.len().min(MAX_ABS_STACK_DEPTH) as u64;
+                    work += budget.pop_work
+                        + 1
+                        + (stack_buf.len().min(MAX_ABS_STACK_DEPTH) + mem_buf.words.len()) as u64;
                     if !parts.join(
                         bid,
                         key,
@@ -1694,12 +1718,22 @@ impl Bytecode<'_> {
                         if unresolved {
                             let len = targets.len();
                             let found = narrowest.and_then(|(split, range)| {
-                                // Each value copies the stack and runs the rest of the block.
+                                // Each value copies the stack and memory words and runs the
+                                // rest of the block, whose memory writes scan the words.
                                 let values = u64::from(range.last - range.start + 1);
                                 let rest = term_inst.index() - split.index();
-                                let copy = stack_buf.len().min(MAX_ABS_STACK_DEPTH);
+                                let writes = (self.cfg.blocks[bid].insts())
+                                    .filter(|&i| {
+                                        i > split && MemWords::is_write(self.insts[i].opcode)
+                                    })
+                                    .count();
+                                let copy = stack_buf.len().min(MAX_ABS_STACK_DEPTH)
+                                    + (1 + writes) * mem_buf.words.len();
                                 work += self.cfg.blocks[bid].insts().len() as u64
                                     + values * (rest + copy) as u64;
+                                if work + const_sets.merged > budget.work {
+                                    return None;
+                                }
                                 // The runs repeat folds that the analysis keeps, so they must not
                                 // drain that budget, but their cost counts as work.
                                 let gas = self.compiler_gas_used;
@@ -1821,7 +1855,7 @@ impl Bytecode<'_> {
                         (stack, key) = (&refined_buf, refined);
                     }
                 }
-                work += 1 + stack.len().min(MAX_ABS_STACK_DEPTH) as u64;
+                work += 1 + (stack.len().min(MAX_ABS_STACK_DEPTH) + mem_buf.words.len()) as u64;
                 if !parts.join(
                     succ,
                     key,
@@ -4242,6 +4276,53 @@ mod tests_edge_cases {
 
         let bytecode = analyze_asm(&lines.join("\n"));
         assert!(bytecode.has_dynamic_jumps());
+    }
+
+    /// Memory words count against the fixpoint budget: a function analyzed once per caller
+    /// context copies and scans every known word, so many distinct words, stored before the calls
+    /// or by the function itself, must run out of budget rather than converge.
+    #[test]
+    fn memory_word_work_is_bounded() {
+        // Stores `words` before calling a function that stores `body` words and runs through
+        // `chain` blocks from `callers` call sites, each at a distinct offset or all at offset 0.
+        let fan_in = |words: usize, body: usize, callers: usize, chain: usize, distinct: bool| {
+            let store = |w: usize| {
+                let offset = if distinct { 32 * w } else { 0 };
+                format!("PUSH0\nPUSH2 {offset:#06x}\nMSTORE")
+            };
+            let mut lines: Vec<_> = (0..words).map(store).collect();
+            for i in 0..callers {
+                lines.extend([format!("PUSH %ret{i}"), "PUSH %func".into(), "JUMP".into()]);
+                lines.extend([format!("ret{i}:"), "JUMPDEST".into()]);
+            }
+            lines.extend(["STOP", "func:", "JUMPDEST"].map(String::from));
+            lines.extend((words..words + body).map(store));
+            lines.extend(std::iter::repeat_n("JUMPDEST".to_string(), chain));
+            lines.push("JUMP".into());
+            analyze_asm(&lines.join("\n"))
+        };
+        assert!(!fan_in(600, 0, 8, 600, false).has_dynamic_jumps());
+        assert!(fan_in(600, 0, 8, 600, true).has_dynamic_jumps());
+        assert!(!fan_in(0, 300, 100, 0, false).has_dynamic_jumps());
+        assert!(fan_in(0, 300, 100, 0, true).has_dynamic_jumps());
+
+        // Enumerating the values of a jump operand, `tbl + x * x`, runs the stores of the
+        // block for each value.
+        let enumerated = |distinct: bool| {
+            let mut lines = vec!["PUSH0\nCALLDATALOAD\nPUSH1 0xff\nAND".to_string()];
+            lines.extend((0..200).map(|w| {
+                let offset = if distinct { 32 * w } else { 0 };
+                format!("PUSH0\nPUSH2 {offset:#06x}\nMSTORE")
+            }));
+            lines.push("DUP1\nMUL\nPUSH %tbl\nADD\nJUMP\ntbl:".into());
+            // Valid targets for `x < 16`; larger values are invalid jumps.
+            lines.extend((0..16 * 16).map(|pc| {
+                if (0..16).any(|x| x * x == pc) { "JUMPDEST" } else { "STOP" }.to_string()
+            }));
+            analyze_asm(&lines.join("\n"))
+        };
+        assert!(!enumerated(false).has_dynamic_jumps());
+        assert!(enumerated(true).has_dynamic_jumps());
     }
 
     /// Snapshots inside a function analyzed once per caller context must join the values of

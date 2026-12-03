@@ -446,6 +446,20 @@ impl JsInspector {
         self.active_call()
     }
 
+    /// Only step logs and nested enter callbacks expose the message input. The result
+    /// context gets the top-level input directly from the transaction.
+    fn frame_input<T: EvmTypes>(
+        &self,
+        interp: &Interpreter<'_, '_, T>,
+        message: &Message<T>,
+    ) -> Bytes {
+        if self.step_fn.is_some() || (self.enter_fn.is_some() && !self.call_stack.is_empty()) {
+            message.input.to_bytes(interp.memory())
+        } else {
+            Bytes::new()
+        }
+    }
+
     /// Sets the active precompiles read by `isPrecompiled`.
     fn register_precompiles<T: EvmTypes>(&mut self, host: &Evm<'_, T>) {
         if !self.precompiles.is_set() {
@@ -619,10 +633,14 @@ impl JsInspector {
     /// including the gas forwarded to the child, and the child has not returned any gas yet.
     /// `step_end` then skips the step. A `step` error is recorded like on any other step and does
     /// not affect the child.
+    ///
+    /// A call step costs the gas it forwards, a create step does not, so a create passes the gas it
+    /// forwards in `forwarded` to leave it out of the cost.
     fn end_call_step<T: EvmTypes>(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
+        forwarded: u64,
     ) {
         // The top-level message has no parent step.
         if self.step_fn.is_none()
@@ -635,6 +653,7 @@ impl JsInspector {
         if let Some(pending) = self.pending_steps.get_mut(index)
             && core::mem::take(&mut pending.active)
         {
+            pending.gas_spent_before = pending.gas_spent_before.saturating_add(forwarded);
             self.invoke_step_hook(interp, false, None);
         }
     }
@@ -691,7 +710,8 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
         if !core::mem::take(&mut pending.active) {
             return;
         }
-        let result = interp.result().err();
+        // Geth reports REVERT only through the exit hook: its step sees no error and no fault runs.
+        let result = interp.result().err().filter(|stop| !stop.is_revert());
         // A failed stack check leaves the stack as the opcode found it.
         let is_fault = result
             .is_some_and(|stop| should_fault(stop, pending.instruction.op, interp.stack().len()));
@@ -717,7 +737,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             return None;
         }
         self.register_precompiles(interp.host());
-        self.end_call_step(interp, message);
+        self.end_call_step(interp, message, 0);
 
         // determine contract and caller based on the call scheme
         let (caller, contract) = match message.kind {
@@ -733,7 +753,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
                 caller,
                 contract,
                 value: message.value,
-                input: message.input.to_bytes(interp.memory()),
+                input: self.frame_input(interp, message),
             },
             message.kind.into(),
             message.gas_limit,
@@ -788,14 +808,14 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             return None;
         }
         self.register_precompiles(interp.host());
-        self.end_call_step(interp, message);
+        self.end_call_step(interp, message, message.gas_limit);
         self.push_call(
             message.depth,
             Contract {
                 caller: message.caller,
                 contract: message.destination,
                 value: message.value,
-                input: message.input.to_bytes(interp.memory()),
+                input: self.frame_input(interp, message),
             },
             message.kind.into(),
             message.gas_limit,
@@ -1681,11 +1701,11 @@ mod tests {
         let code = r#"{
             res: [],
             step: function(log) {
-                // Test slicing a hex string
-                var hex = '0xdeadbeefcafe';
-                this.res.push(toHex(slice(hex, 0, 2)));
-                this.res.push(toHex(slice(hex, 2, 4)));
-                this.res.push(toHex(slice(hex, 4, 6)));
+                // Test slicing a byte array
+                var bytes = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe];
+                this.res.push(toHex(slice(bytes, 0, 2)));
+                this.res.push(toHex(slice(bytes, 2, 4)));
+                this.res.push(toHex(slice(bytes, 4, 6)));
 
                 // Test slicing an array
                 var arr = [0x01, 0x02, 0x03, 0x04, 0x05];

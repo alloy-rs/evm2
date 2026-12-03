@@ -1,7 +1,7 @@
 use crate::tracing::{
-    Erc7562Inspector, FourByteInspector, KECCAK256_PREIMAGE_TRACER, Keccak256PreimageInspector,
-    MuxInspector, TraceLimits, TracingInspector, TracingInspectorConfig, TransactionContext,
-    utils::transaction_info,
+    Erc7562Inspector, FourByteInspector, GethTraceBuilder, KECCAK256_PREIMAGE_TRACER,
+    Keccak256PreimageInspector, MuxInspector, RawDefaultFrame, RawStructLogInspector, TraceLimits,
+    TracingInspector, TracingInspectorConfig, TransactionContext, utils::transaction_info,
 };
 use alloc::vec::Vec;
 use alloy_consensus::{Transaction, transaction::Recovered};
@@ -30,7 +30,8 @@ use alloc::boxed::Box;
 ///
 /// This inspector can be re-used for tracing multiple transactions. This is supported by
 /// requiring caller to invoke [`DebugInspector::fuse`] after each transaction. See method
-/// documentation for more details.
+/// documentation for more details. Inspectors created for `onlyTopCall` retain the root frame;
+/// those created for `prestateTracer` derive their output from the finalized state changes.
 #[derive(Debug)]
 pub enum DebugInspector {
     /// FourByte tracer
@@ -53,6 +54,8 @@ pub enum DebugInspector {
     Keccak256Preimage(Keccak256PreimageInspector),
     /// Default tracer
     Default(TracingInspector, GethDefaultTracingOptions),
+    /// Default tracer that writes its struct logs as JSON, see [`StructLogMode::Raw`]
+    RawDefault(RawStructLogInspector),
     /// JS tracer
     #[cfg(feature = "js-tracer")]
     Js(Box<crate::tracing::js::JsInspector>),
@@ -76,6 +79,7 @@ impl DebugInspector {
             Self::Erc7562Tracer(inspector) => Self::Erc7562Tracer(inspector.clone()),
             Self::Keccak256Preimage(inspector) => Self::Keccak256Preimage(inspector.clone()),
             Self::Default(inspector, config) => Self::Default(inspector.clone(), *config),
+            Self::RawDefault(inspector) => Self::RawDefault(inspector.fresh()),
             #[cfg(feature = "js-tracer")]
             Self::Js(inspector) => Self::Js(inspector.try_clone()?.into()),
         })
@@ -83,6 +87,15 @@ impl DebugInspector {
 
     /// Create a new `DebugInspector` from the given tracing options.
     pub fn new(opts: GethDebugTracingOptions) -> Result<Self, DebugInspectorError> {
+        Self::new_with_struct_log_mode(opts, StructLogMode::Typed)
+    }
+
+    /// Create a new `DebugInspector` from the given tracing options, with the default struct
+    /// logger producing its struct logs as `mode` says. Other tracers are not affected.
+    pub fn new_with_struct_log_mode(
+        opts: GethDebugTracingOptions,
+        mode: StructLogMode,
+    ) -> Result<Self, DebugInspectorError> {
         let GethDebugTracingOptions { config, tracer, tracer_config, .. } = opts;
 
         // Normalize an empty tracer name to None so it selects DebugInspector::Default below,
@@ -100,18 +113,13 @@ impl DebugInspector {
                     GethDebugBuiltInTracerType::CallTracer => {
                         let config = tracer_config.into_call_config()?;
 
-                        Self::CallTracer(
-                            TracingInspector::new(TracingInspectorConfig::from_geth_call_config(
-                                &config,
-                            )),
-                            config,
-                        )
+                        Self::call_tracer(config)
                     }
                     GethDebugBuiltInTracerType::PreStateTracer => {
                         let config = tracer_config.into_pre_state_config()?;
 
                         Self::PreStateTracer(
-                            TracingInspector::new(
+                            TracingInspector::for_rpc_root(
                                 TracingInspectorConfig::from_geth_prestate_config(&config),
                             ),
                             config,
@@ -169,13 +177,26 @@ impl DebugInspector {
                 }
             }
         } else {
-            Self::Default(
-                TracingInspector::new(TracingInspectorConfig::from_geth_config(&config)),
-                config,
-            )
+            match mode {
+                StructLogMode::Typed => Self::Default(
+                    TracingInspector::new(TracingInspectorConfig::from_geth_config(&config)),
+                    config,
+                ),
+                StructLogMode::Raw => Self::RawDefault(RawStructLogInspector::new(config)),
+            }
         };
 
         Ok(this)
+    }
+
+    fn call_tracer(config: CallConfig) -> Self {
+        let recording = TracingInspectorConfig::from_geth_call_config(&config);
+        let inspector = if config.only_top_call.unwrap_or_default() {
+            TracingInspector::for_rpc_root(recording)
+        } else {
+            TracingInspector::new(recording)
+        };
+        Self::CallTracer(inspector, config)
     }
 
     /// Applies the limits to the tracers that record trace data, see [`Self::set_limits`].
@@ -199,6 +220,7 @@ impl DebugInspector {
             | Self::PreStateTracer(inspector, _)
             | Self::FlatCallTracer(inspector, _)
             | Self::Default(inspector, _) => inspector.set_limits(limits),
+            Self::RawDefault(inspector) => inspector.set_limits(limits),
             Self::Erc7562Tracer(inspector) => inspector.set_call_limits(limits),
             Self::Mux(inspector, _) => inspector.set_limits(limits),
             Self::FourByte(_)
@@ -207,6 +229,30 @@ impl DebugInspector {
             | Self::StateGasTracer(_) => {}
             #[cfg(feature = "js-tracer")]
             Self::Js(_) => {}
+        }
+    }
+
+    /// Returns the bytes counted against the limits since the last [`Self::fuse`], see
+    /// [`Self::set_limits`].
+    ///
+    /// A mux tracer returns the sum of its tracers, and tracers that ignore the limits return
+    /// zero. A caller that traces several transactions can pass what is left of a limit to the
+    /// next one, to bound them together.
+    pub fn recorded_bytes(&self) -> usize {
+        match self {
+            Self::CallTracer(inspector, _)
+            | Self::PreStateTracer(inspector, _)
+            | Self::FlatCallTracer(inspector, _)
+            | Self::Default(inspector, _) => inspector.recorded_bytes(),
+            Self::RawDefault(inspector) => inspector.recorded_bytes(),
+            Self::Erc7562Tracer(inspector) => inspector.recorded_call_bytes(),
+            Self::Mux(inspector, _) => inspector.recorded_bytes(),
+            Self::FourByte(_)
+            | Self::Keccak256Preimage(_)
+            | Self::Noop(_)
+            | Self::StateGasTracer(_) => 0,
+            #[cfg(feature = "js-tracer")]
+            Self::Js(_) => 0,
         }
     }
 
@@ -223,6 +269,7 @@ impl DebugInspector {
             | Self::PreStateTracer(inspector, _)
             | Self::FlatCallTracer(inspector, _)
             | Self::Default(inspector, _) => inspector.fuse(),
+            Self::RawDefault(inspector) => inspector.fuse(),
             Self::Erc7562Tracer(inspector) => inspector.fuse(),
             Self::Keccak256Preimage(inspector) => inspector.clear(),
             Self::Noop(_) | Self::StateGasTracer(_) => {}
@@ -267,6 +314,8 @@ impl DebugInspector {
     ///
     /// The default struct logger moves the recorded stack snapshots into the result, so calling
     /// this again before [`Self::fuse`] returns struct logs without stacks.
+    ///
+    /// Use [`Self::get_trace`] for raw output.
     pub fn get_result<T: EvmTypesHost<Tx: Transaction>>(
         &mut self,
         tx_context: Option<TransactionContext>,
@@ -287,11 +336,8 @@ impl DebugInspector {
                     .geth_call_traces_with_result_gas(*config, &res.result)
                     .into()
             }
-            Self::PreStateTracer(inspector, config) => {
-                inspector.set_transaction_gas_limit(tx.gas_limit());
-                inspector
-                    .geth_builder()
-                    .geth_prestate_traces(res, config, db)
+            Self::PreStateTracer(_, config) => {
+                GethTraceBuilder::prestate_from_state(res, config, db)
                     .map_err(DebugInspectorError::Database)?
                     .into()
             }
@@ -309,12 +355,13 @@ impl DebugInspector {
             Self::FlatCallTracer(inspector, config) => {
                 inspector.set_transaction_gas_limit(tx.gas_limit());
                 inspector.set_transaction_caller(tx.signer());
-                inspector
-                    .clone()
-                    .into_flat_call_builder(config)
-                    .with_transaction_gas_used(res.result.tx_gas_used())
-                    .into_localized_transaction_traces(tx_info)
-                    .into()
+                super::parity::flat_call_traces(
+                    inspector.traces().nodes(),
+                    config,
+                    res.result.tx_gas_used(),
+                    tx_info,
+                )
+                .into()
             }
             Self::Erc7562Tracer(inspector) => inspector.frame(tx, &res.result)?.into(),
             Self::Keccak256Preimage(inspector) => GethTrace::JS(inspector.json_result()?),
@@ -338,6 +385,7 @@ impl DebugInspector {
                     .geth_builder()
                     .geth_traces_inner(
                         gas.tx_gas_used(),
+                        !gas.is_success(),
                         Some((
                             gas.execution_gas_spent(),
                             gas.state_gas_spent(),
@@ -349,6 +397,7 @@ impl DebugInspector {
                     )
                     .into()
             }
+            Self::RawDefault(_) => return Err(DebugInspectorError::RawStructLogs),
             #[cfg(feature = "js-tracer")]
             Self::Js(inspector) => {
                 inspector.set_transaction_context(tx_context.unwrap_or_default());
@@ -358,17 +407,38 @@ impl DebugInspector {
 
         Ok(res)
     }
+
+    /// Should be invoked after each transaction to obtain the resulting [`DebugTrace`].
+    ///
+    /// This is [`Self::get_result`] for every tracer but the default struct logger in
+    /// raw mode, which returns its frame with the struct logs as JSON. It takes the
+    /// struct logs, so calling this again before [`Self::fuse`] returns a frame without them.
+    pub fn get_trace<T: EvmTypesHost<Tx: Transaction>>(
+        &mut self,
+        tx_context: Option<TransactionContext>,
+        tx: &Recovered<T::Tx>,
+        block_env: &BlockEnv<T>,
+        res: &TxResultWithState<T>,
+        db: &mut dyn DynDatabase,
+    ) -> Result<DebugTrace, DebugInspectorError> {
+        if let Self::RawDefault(inspector) = self {
+            return Ok(DebugTrace::RawDefault(inspector.take_frame(&res.result)));
+        }
+        self.get_result(tx_context, tx, block_env, res, db).map(DebugTrace::Geth)
+    }
 }
 
 macro_rules! delegate {
     ($self:expr => $insp:ident.$method:ident($($arg:expr),*)) => {
         match $self {
+            Self::PreStateTracer($insp, _) if $insp.rpc_only => Inspector::<T>::$method(&mut NoopInspector::default(), $($arg),*),
             Self::FourByte($insp) => Inspector::<T>::$method($insp, $($arg),*),
-            Self::CallTracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
+            Self::CallTracer($insp, config) => call_tracer_hook!($insp, config.only_top_call.unwrap_or_default(), T, $method($($arg),*)),
             Self::PreStateTracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
             Self::FlatCallTracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Erc7562Tracer($insp) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Default($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
+            Self::RawDefault($insp) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Keccak256Preimage($insp) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Noop($insp) => Inspector::<T>::$method($insp, $($arg),*),
             Self::StateGasTracer($insp) => Inspector::<T>::$method($insp, $($arg),*),
@@ -473,4 +543,36 @@ pub enum DebugInspectorError {
     /// Database operation failed
     #[error("database error {0:?}")]
     Database(DatabaseError),
+    /// The struct logs are JSON, which a [`GethTrace`] cannot hold, see
+    /// [`DebugInspector::get_trace`]
+    #[error("raw struct logs are only returned by `get_trace`")]
+    RawStructLogs,
+}
+
+/// How the default struct logger of a [`DebugInspector`] produces its struct logs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StructLogMode {
+    /// Record the steps and build typed
+    /// [`StructLog`](alloy_rpc_types_trace::geth::StructLog)s from them.
+    #[default]
+    Typed,
+    /// Write the struct logs as JSON during execution, see [`RawStructLogInspector`]. The trace
+    /// serializes to the same JSON, several times faster, but its struct logs cannot be inspected.
+    Raw,
+}
+
+/// The trace of a transaction, as returned by [`DebugInspector::get_trace`].
+///
+/// It serializes like the [`GethTrace`] of the tracer.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(untagged))]
+// A trace is built once per transaction, so the size of the typed frames does not matter.
+#[allow(clippy::large_enum_variant)]
+pub enum DebugTrace {
+    /// A trace with typed frames
+    Geth(GethTrace),
+    /// The frame of the default struct logger with its struct logs as JSON, see
+    /// [`StructLogMode::Raw`]
+    RawDefault(RawDefaultFrame),
 }
