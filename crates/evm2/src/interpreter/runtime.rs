@@ -147,7 +147,10 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.is_static = is_static;
         self.lends_memory = false;
         self.frame = 0;
-        self.return_data = Bytes::new();
+        // Most frames make no calls, so their return data is already empty.
+        if !self.return_data.is_empty() {
+            self.return_data = Bytes::new();
+        }
     }
 
     /// Points the interpreter at `bytecode` and resets the program counter and the cached view.
