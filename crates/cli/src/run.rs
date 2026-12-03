@@ -176,10 +176,10 @@ impl RunArgs {
         let mut aot_dir = None;
         let mut pending_jit = None;
         let entry_bytecode = bench_entry.entry_bytecode()?;
-        // The directory is named after the code it holds, so that no other benchmark can reuse it.
-        // The name is cut short to keep the component under the filename length limit.
+        // The directory is named after the symbol and code it holds, so that no other benchmark can
+        // reuse it. The name is cut short to keep the component under the filename length limit.
         let default_aot_dir = || -> eyre::Result<_> {
-            let hash = keccak256(&entry_bytecode);
+            let hash = keccak256([name.as_bytes(), entry_bytecode.as_slice()].concat());
             let short_name = name.chars().take(48).collect::<String>();
             Ok(default_out_dir(&std::env::temp_dir())?
                 .join(format!("{short_name}-{}", hex::encode(&hash[..8]))))
