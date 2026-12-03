@@ -28,7 +28,7 @@ use boa_engine::{
 use boa_gc::{Finalize, Trace, empty_trace};
 use core::{
     cell::{OnceCell, Ref, RefCell, RefMut},
-    marker::PhantomData,
+    mem::DropGuard,
     ops::Range,
 };
 use evm2::{
@@ -225,7 +225,18 @@ impl ReusableStepLog {
             }
         }
 
-        let _scope = StepScope { state: &self.state, snapshot };
+        // Revokes the JS log object's access to the interpreter's stack and memory.
+        let _scope = DropGuard::new((&self.state, snapshot), |(state, snapshot)| {
+            let mut state = state.borrow_mut();
+            state.stack.post = None;
+            state.memory.post = None;
+            // Keep the last scalar fields available through retained log objects, while
+            // returning the reusable stack/memory buffers to their call depth.
+            snapshot.pc = state.pc;
+            snapshot.op = state.op;
+            snapshot.gas_remaining = state.gas_remaining;
+            core::mem::swap(&mut state.snapshot, snapshot);
+        });
         f()
     }
 
@@ -256,7 +267,7 @@ pub(crate) struct PreStep<'a> {
 pub(crate) struct StepInfo<'a> {
     /// Gas cost of step execution
     pub(crate) cost: u64,
-    /// Execution refund, excluding EIP-7702 authorization refunds.
+    /// Transaction-wide refund counter, including the pre-Amsterdam EIP-7702 authorization refund.
     pub(crate) refund: u64,
     /// Call depth
     pub(crate) depth: u64,
@@ -289,28 +300,6 @@ impl Default for StepInfo<'_> {
             input: &NO_INPUT,
             call_id: 0,
         }
-    }
-}
-
-/// Revokes the JS log object's access to the interpreter's stack and memory when dropped.
-#[derive(Debug)]
-#[must_use]
-struct StepScope<'a> {
-    state: &'a Shared<StepLogState>,
-    snapshot: &'a mut StepSnapshot,
-}
-
-impl Drop for StepScope<'_> {
-    fn drop(&mut self) {
-        let mut state = self.state.borrow_mut();
-        state.stack.post = None;
-        state.memory.post = None;
-        // Keep the last scalar fields available through retained log objects, while returning
-        // the reusable stack/memory buffers to their call depth.
-        self.snapshot.pc = state.pc;
-        self.snapshot.op = state.op;
-        self.snapshot.gas_remaining = state.gas_remaining;
-        core::mem::swap(&mut state.snapshot, self.snapshot);
     }
 }
 
@@ -496,7 +485,7 @@ impl ReusableEvmDb {
     /// Access is revoked on return or unwind; callers cannot retain or forget the guard.
     fn with_scope<'a, R>(&'a self, reader: &'a mut dyn EvmDbReader, f: impl FnOnce() -> R) -> R {
         assert!(self.state.borrow().reader.is_none(), "database scope is already active");
-        // SAFETY: The reader is borrowed throughout f, and DbScope clears the reference on
+        // SAFETY: The reader is borrowed throughout f, and the guard clears the reference on
         // return or unwind before the reader or any of its borrowed inputs can be dropped.
         let reader = unsafe {
             core::mem::transmute::<
@@ -505,27 +494,13 @@ impl ReusableEvmDb {
             >(reader)
         };
         self.state.borrow_mut().reader = Some(reader);
-        let _scope = DbScope { state: &self.state, _borrow: PhantomData };
+        // Revokes the JS database object's access to the state and database.
+        let _scope = DropGuard::new(&self.state, |state| state.borrow_mut().reader = None);
         f()
     }
 
     pub(crate) fn value(&self) -> JsValue {
         self.object.clone().into()
-    }
-}
-
-/// Revokes the JS database object's access to the state and database when dropped.
-#[derive(Debug)]
-#[must_use]
-struct DbScope<'a> {
-    state: &'a Shared<EvmDbState>,
-    _borrow: PhantomData<&'a mut dyn EvmDbReader>,
-}
-
-impl Drop for DbScope<'_> {
-    fn drop(&mut self) {
-        let mut state = self.state.borrow_mut();
-        state.reader = None;
     }
 }
 
@@ -828,22 +803,39 @@ impl MemoryView {
 
     /// Returns pre-execution bytes, padding beyond the original memory length with zeros.
     fn bytes(&self, range: Range<usize>) -> JsResult<AlignedVec<u8>> {
-        let Some(post) = self.post else {
-            return Err(type_error("tracer accessed memory outside of a callback".to_string()));
-        };
-        let patch = self.patch_offset..self.patch_offset + self.patch.len();
-        Ok(AlignedVec::from_iter(
-            0,
-            range.map(|i| {
-                if i >= self.len {
-                    0
-                } else if patch.contains(&i) {
-                    self.patch[i - self.patch_offset]
-                } else {
-                    post.get(i).copied().unwrap_or_default()
-                }
-            }),
-        ))
+        let post = self.post_bytes(range.clone())?;
+        let mut bytes = AlignedVec::with_capacity(0, range.len());
+        bytes.extend_from_slice(post);
+        bytes.resize(range.len(), 0);
+        self.restore_patch(range, &mut bytes);
+        Ok(bytes)
+    }
+
+    fn word(&self, offset: usize) -> JsResult<U256> {
+        let range = offset..offset + 32;
+        let mut bytes = [0; 32];
+        let post = self.post_bytes(range.clone())?;
+        bytes[..post.len()].copy_from_slice(post);
+        self.restore_patch(range, &mut bytes);
+        Ok(U256::from_be_bytes(bytes))
+    }
+
+    /// The part of the read that was already in memory before the opcode.
+    fn post_bytes(&self, range: Range<usize>) -> JsResult<&[u8]> {
+        let post = self.post.ok_or_else(|| {
+            type_error("tracer accessed memory outside of a callback".to_string())
+        })?;
+        let end = range.end.min(self.len).min(post.len());
+        Ok(&post[range.start.min(end)..end])
+    }
+
+    fn restore_patch(&self, range: Range<usize>, bytes: &mut [u8]) {
+        let start = range.start.max(self.patch_offset);
+        let end = range.end.min(self.patch_offset + self.patch.len());
+        if start < end {
+            bytes[start - range.start..end - range.start]
+                .copy_from_slice(&self.patch[start - self.patch_offset..end - self.patch_offset]);
+        }
     }
 }
 
@@ -949,9 +941,7 @@ fn build_step_memory_object(state: Shared<StepLogState>, ctx: &mut Context) -> J
                 "tracer accessed out of bound memory: available {len}, offset {offset}, size 32"
             )));
         }
-        let offset = offset as usize;
-        let bytes = state.borrow().memory.bytes(offset..offset + 32)?;
-        Ok(to_bigint(U256::from_be_slice(bytes.as_slice())))
+        Ok(to_bigint(state.borrow().memory.word(offset as usize)?))
     });
 
     obj.set(js_string!("slice"), slice, false, ctx)?;
@@ -988,7 +978,7 @@ fn build_step_contract_object(
 ///
 /// NaN and infinities become 0, fractions truncate toward zero and values outside the `int64`
 /// range become `i64::MIN`, as Go's float conversion does on amd64.
-fn to_int64(value: &JsValue, ctx: &mut Context) -> JsResult<i64> {
+pub(crate) fn to_int64(value: &JsValue, ctx: &mut Context) -> JsResult<i64> {
     // Boa's `ToNumber` rejects BigInt, but stack-derived tracer values are BigInt. Geth's bigint
     // objects reach goja through their `Number` value, so go through a float as well.
     let number = match value.as_bigint() {
@@ -1263,7 +1253,7 @@ mod tests {
         let state = PendingState::default();
         let reusable_db = ReusableEvmDb::new(&mut context).unwrap();
         {
-            let addr = JsValue::from(js_string!(Address::default().to_string()));
+            let addr = to_uint8_array_value(Address::default(), &mut context).unwrap();
             let db_value = reusable_db.value();
             reusable_db.with_changes_scope(&state, &mut db, || {
                 let res = f.call(&result, &[db_value.clone(), addr.clone()], &mut context).unwrap();
@@ -1277,7 +1267,7 @@ mod tests {
         db.insert_account_info(&addr, Default::default());
 
         {
-            let addr = JsValue::from(js_string!(addr.to_string()));
+            let addr = to_uint8_array_value(addr, &mut context).unwrap();
             let db_value = reusable_db.value();
             reusable_db.with_changes_scope(&state, &mut db, || {
                 let res = f.call(&result, &[db_value.clone(), addr.clone()], &mut context).unwrap();
@@ -1316,7 +1306,7 @@ mod tests {
         let state = PendingState::default();
         {
             let reusable_db = ReusableEvmDb::new(&mut context).unwrap();
-            let addr = JsValue::from(js_string!(Address::default().to_string()));
+            let addr = to_uint8_array_value(Address::default(), &mut context).unwrap();
             reusable_db.with_changes_scope(&state, &mut db, || {
                 let _res = setup_fn
                     .call(&(obj.clone().into()), &[reusable_db.value()], &mut context)
@@ -1324,7 +1314,7 @@ mod tests {
                 assert!(obj.get(js_string!("db"), &mut context).unwrap().is_object());
 
                 let addr = Address::default();
-                let addr = JsValue::from(js_string!(addr.to_string()));
+                let addr = to_uint8_array_value(addr, &mut context).unwrap();
                 let res = result_fn
                     .call(&(obj.clone().into()), core::slice::from_ref(&addr), &mut context)
                     .unwrap();
@@ -1385,8 +1375,8 @@ mod tests {
         let reusable_db = ReusableEvmDb::new(&mut context).unwrap();
         reusable_db.with_changes_scope(&changes, &mut db, || {
             let js_db = reusable_db.value().as_object().unwrap();
-            let js_addr = JsValue::from(js_string!(address.to_string()));
-            let js_slot = JsValue::from(js_string!(B256::from(slot).to_string()));
+            let js_addr = to_uint8_array_value(address, &mut context).unwrap();
+            let js_slot = to_uint8_array_value(B256::from(slot), &mut context).unwrap();
 
             let exists = js_db
                 .get(js_string!("exists"), &mut context)
@@ -1438,6 +1428,29 @@ mod tests {
                 bytes_from_value(state, &mut context).unwrap(),
                 B256::from(value).as_slice()
             );
+
+            // Geth's db methods read their buffers with `allowString` false.
+            let js_hex = JsValue::from(js_string!(address.to_string()));
+            for method in ["exists", "getBalance", "getNonce", "getCode", "getState"] {
+                let err = js_db
+                    .get(js_string!(method), &mut context)
+                    .unwrap()
+                    .as_callable()
+                    .unwrap()
+                    .call(&JsValue::undefined(), &[js_hex.clone(), js_hex.clone()], &mut context)
+                    .unwrap_err();
+                assert_eq!(err.as_native().unwrap().message(), "invalid buffer type", "{method}");
+            }
+
+            let js_addr = to_uint8_array_value(address, &mut context).unwrap();
+            let err = js_db
+                .get(js_string!("getState"), &mut context)
+                .unwrap()
+                .as_callable()
+                .unwrap()
+                .call(&JsValue::undefined(), &[js_addr, js_hex], &mut context)
+                .unwrap_err();
+            assert_eq!(err.as_native().unwrap().message(), "invalid buffer type");
         });
     }
 
@@ -1564,7 +1577,7 @@ mod tests {
                 db.with_changes_scope(&state, &mut database, || {
                     with_step(&log, opcode::STOP, &stack, &memory, &contract, || {
                         assert!(ctx.eval(Source::from_bytes(
-                            "savedLog.stack.peek(0) === 42n && savedLog.memory.getUint(0) >> 248n === 7n && savedDb.getBalance('00') === 0n"
+                            "savedLog.stack.peek(0) === 42n && savedLog.memory.getUint(0) >> 248n === 7n && savedDb.getBalance([0]) === 0n"
                         )).unwrap().as_boolean().unwrap());
                         match outcome {
                             0 => Ok(JsValue::undefined()),
@@ -1583,7 +1596,7 @@ mod tests {
             drop((stack, memory, state, database));
             // Retained JS objects must not access the now-dropped backing storage.
             for expression in
-                ["savedLog.stack.peek(0)", "savedLog.memory.getUint(0)", "savedDb.getBalance('00')"]
+                ["savedLog.stack.peek(0)", "savedLog.memory.getUint(0)", "savedDb.getBalance([0])"]
             {
                 assert!(ctx.eval(Source::from_bytes(expression)).is_err(), "{expression}");
             }
@@ -1629,7 +1642,7 @@ mod tests {
         // MSTORE at offset 16, expanding memory to 96 bytes
         let mut post = pre.clone();
         post[16..48].copy_from_slice(&[0xff; 32]);
-        post.resize(96, 0);
+        post.resize(96, 0xcc);
         let stack = [U256::from(16)];
 
         let mut view = MemoryView::default();
@@ -1641,6 +1654,18 @@ mod tests {
         assert_eq!(view.len(), 64);
         assert_eq!(view.bytes(0..64).unwrap().as_slice(), pre);
         assert_eq!(view.bytes(10..20).unwrap().as_slice(), &pre[10..20]);
+
+        // Compare every overlap with the saved write, including reads padded on the right.
+        let mut padded = pre.clone();
+        padded.resize(96, 0);
+        for start in 0..=96 {
+            for end in start..=96 {
+                assert_eq!(view.bytes(start..end).unwrap().as_slice(), &padded[start..end]);
+            }
+            if start + 32 <= pre.len() {
+                assert_eq!(view.word(start).unwrap(), U256::from_be_slice(&pre[start..start + 32]));
+            }
+        }
 
         // writes beyond the pre-execution length only expand memory
         let mut view = MemoryView::default();

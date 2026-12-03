@@ -73,9 +73,9 @@ fn test_parity_selfdestruct(spec_id: SpecId) {
     let node = &evm.inspector().traces().nodes()[0];
     assert!(node.is_selfdestruct(), "{node:#?}");
     assert_eq!(node.trace.address, addr);
-    assert_eq!(node.trace.selfdestruct_address, Some(addr));
-    assert_eq!(node.trace.selfdestruct_refund_target, Some(deployer));
-    assert_eq!(node.trace.selfdestruct_transferred_value, Some(value));
+    assert_eq!(node.trace.selfdestruct_address(), Some(addr));
+    assert_eq!(node.trace.selfdestruct_refund_target(), Some(deployer));
+    assert_eq!(node.trace.selfdestruct_transferred_value(), Some(value));
 
     let traces = evm
         .into_inspector()
@@ -1260,7 +1260,7 @@ fn call_step_funded(
         gas_limit,
     )
     .geth_builder()
-    .geth_traces(0, Default::default(), Default::default());
+    .geth_traces(0, false, Default::default(), Default::default());
     let log = geth.struct_logs.iter().rev().find(|log| log.gas == step.0).unwrap();
     assert_eq!(cost_without_deltas, cost);
     assert_eq!(log.gas_cost, cost);

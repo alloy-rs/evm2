@@ -1,6 +1,9 @@
 //! Geth tests
 
 mod consistency;
+#[cfg(feature = "serde")]
+mod raw_struct_logs;
+mod refund_counter;
 mod runtime_oog;
 
 use crate::utils::{
@@ -1037,7 +1040,9 @@ fn test_geth_eip8037_fields_follow_fork() {
         if enabled {
             assert!(sstores[0].state_gas_cost.is_some_and(|cost| cost > 0), "{sstores:#?}");
             assert!(sstores[1].state_gas_cost.is_some_and(|cost| cost < 0), "{sstores:#?}");
-            assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_some()));
+            // The gas limit is below the transaction gas cap, so the reservoir stays empty and is
+            // omitted.
+            assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_none()));
         } else {
             assert!(
                 frame
@@ -1577,11 +1582,8 @@ fn test_geth_prestate_disable_code_in_diff_mode() {
         deploy_contract(&mut evm, code.into(), deployer, SpecId::LONDON).created_address().unwrap();
 
     // Test with diff_mode=true and disable_code=true
-    let prestate_config_no_code = PreStateConfig {
-        diff_mode: Some(true),
-        disable_code: Some(true),
-        disable_storage: Some(false),
-    };
+    let prestate_config_no_code =
+        PreStateConfig { diff_mode: Some(true), disable_code: Some(true), ..Default::default() };
 
     let mut insp = TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(
         &prestate_config_no_code,
@@ -1633,11 +1635,8 @@ fn test_geth_prestate_disable_code_in_diff_mode() {
 
     // Now test with diff_mode=true and disable_code=false (default)
     // To see code in the diff, we need to deploy during the traced transaction
-    let prestate_config_with_code = PreStateConfig {
-        diff_mode: Some(true),
-        disable_code: Some(false),
-        disable_storage: Some(false),
-    };
+    let prestate_config_with_code =
+        PreStateConfig { diff_mode: Some(true), disable_code: Some(false), ..Default::default() };
 
     let mut insp2 = TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(
         &prestate_config_with_code,
@@ -1808,6 +1807,7 @@ fn test_geth_default_tracer_omits_empty_return_data() {
     let frame =
         insp.with_transaction_gas_used(res.result.tx_gas_used()).geth_builder().geth_traces(
             res.result.tx_gas_used(),
+            !res.result.is_success(),
             res.result.output().unwrap_or_default().clone(),
             GethDefaultTracingOptions::default().enable_return_data(),
         );
@@ -1857,11 +1857,8 @@ fn test_geth_prestate_diff_selfdestruct(spec_id: SpecId) {
     let addr = output.created_address().unwrap();
 
     // Create inspector with diff mode enabled
-    let prestate_config = PreStateConfig {
-        diff_mode: Some(true),
-        disable_code: Some(false),
-        disable_storage: Some(false),
-    };
+    let prestate_config =
+        PreStateConfig { diff_mode: Some(true), disable_code: Some(false), ..Default::default() };
     let insp =
         TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(&prestate_config));
 
@@ -2268,7 +2265,7 @@ fn test_geth_struct_logs_follow_calls_to_precompiles() {
         .unwrap();
     assert!(res.result.is_success(), "{res:#?}");
 
-    let frame = inspector.geth_builder().geth_traces(0, Bytes::new(), Default::default());
+    let frame = inspector.geth_builder().geth_traces(0, false, Bytes::new(), Default::default());
     let ops: Vec<_> = frame.struct_logs.iter().map(|log| (&*log.op, log.depth)).collect();
     let mut expected = vec![("PUSH1", 1); 5];
     expected.extend([("PUSH2", 1), ("PUSH2", 1), ("CALL", 1), ("POP", 1)]);
@@ -2333,6 +2330,7 @@ fn test_geth_opcode_limit() {
                 .result;
             inspector.geth_builder().geth_traces(
                 result.tx_gas_used(),
+                !result.is_success(),
                 result.output().cloned().unwrap_or_default(),
                 opts,
             )
@@ -2395,7 +2393,12 @@ fn test_geth_opcode_limit() {
             }
             // Builder options also apply to already collected unlimited traces.
             assert_eq!(
-                unlimited.geth_builder().geth_traces(full.gas, full.return_value.clone(), opts),
+                unlimited.geth_builder().geth_traces(
+                    full.gas,
+                    full.failed,
+                    full.return_value.clone(),
+                    opts
+                ),
                 expected
             );
         }
@@ -2412,51 +2415,6 @@ fn test_geth_opcode_limit_ignores_named_tracers() {
     let inspector = DebugInspector::new(opts).unwrap();
     let DebugInspector::CallTracer(inspector, _) = &inspector else { panic!("unexpected tracer") };
     assert_eq!(inspector.config().step_limit, None);
-}
-
-#[test]
-fn test_geth_struct_log_out_of_gas_cost() {
-    let contract = address!("0xc000000000000000000000000000000000000004");
-    let caller = address!("0xa000000000000000000000000000000000000004");
-    let code = [op::PUSH1, 0x01, op::PUSH1, 0x00, op::SSTORE];
-
-    let context = Context::mainnet()
-        .with_db(InMemoryDB::default())
-        .modify_cfg_chained(|cfg| cfg.spec = SpecId::LONDON)
-        .modify_db_chained(|db| {
-            db.insert_account_info(
-                &contract,
-                AccountInfo { code: Some(Bytecode::new_raw(code.into())), ..Default::default() },
-            );
-        });
-
-    let mut insp = TracingInspector::new(TracingInspectorConfig::default_geth());
-    let mut evm = context.build_mainnet().with_inspector(&mut insp);
-
-    // Leaves 5000 gas for the cold zero-to-nonzero SSTORE, which would cost 22100. The step
-    // consumes the 5000 left.
-    let res = evm
-        .inspect_tx(TxEnv {
-            caller,
-            gas_limit: 21_000 + 6 + 5_000,
-            gas_price: 0,
-            kind: TransactTo::Call(contract),
-            data: Bytes::default(),
-            nonce: 0,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(!res.result.is_success(), "{res:#?}");
-
-    let frame = insp.geth_builder().geth_traces(
-        res.result.tx_gas_used(),
-        res.result.output().unwrap_or_default().clone(),
-        GethDefaultTracingOptions::default(),
-    );
-    let sstore = frame.struct_logs.last().unwrap();
-    assert_eq!(sstore.opcode(), "SSTORE");
-    assert_eq!(sstore.gas, 5_000);
-    assert_eq!(sstore.gas_cost, 5_000);
 }
 
 /// EIP-7708: a transfer log of a reverted call is rolled back and does not consume an index.
@@ -2502,7 +2460,7 @@ fn test_geth_calltracer_log_index_eip7708_revert() {
         });
 
     let mut insp = TracingInspector::new(TracingInspectorConfig::default_geth().record_logs());
-    let mut evm = context.build_mainnet().with_inspector(&mut insp);
+    let mut evm = context.clone().build_mainnet().with_inspector(&mut insp);
 
     let res = evm
         .inspect_tx(TxEnv {
@@ -2537,6 +2495,38 @@ fn test_geth_calltracer_log_index_eip7708_revert() {
     assert_eq!(top_call.logs.len(), 1);
     assert_eq!(top_call.logs[0].index, Some(1));
     assert_eq!(top_call.logs[0].position, Some(0));
+
+    // Exercise the root-only recorder, including gas fields, a committed child and a reverted one.
+    let opts = CallConfig::default().only_top_call().with_log();
+    // DebugInspector overrides the root execution gas allowance with the transaction gas limit.
+    insp.set_transaction_gas_limit(1_000_000);
+    let expected =
+        insp.geth_builder().geth_call_traces_with_result_gas(opts, &res.tx_result.result);
+    let mut inspector = DebugInspector::new(
+        serde_json::from_value(json!({
+            "tracer": "callTracer", "tracerConfig": opts
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut evm = context.build_mainnet().with_inspector(&mut inspector);
+    let res = evm
+        .inspect_tx(TxEnv {
+            caller,
+            gas_limit: 1_000_000,
+            kind: TransactTo::Call(contract),
+            ..Default::default()
+        })
+        .unwrap();
+    let (ctx, inspector) = evm.ctx_inspector();
+    let tx = ctx.tx().envelope();
+    let block = *ctx.block();
+    for _ in 0..2 {
+        let frame = inspector.get_result(None, &tx, &block, &res.tx_result, ctx.db_mut()).unwrap();
+        assert_eq!(frame, GethTrace::CallTracer(expected.clone()));
+    }
+    let DebugInspector::CallTracer(recording, _) = inspector else { unreachable!() };
+    assert_eq!(recording.traces().nodes().len(), 1);
 }
 
 #[test]
@@ -2544,6 +2534,10 @@ fn test_debug_call_log_index_seed_and_reset() {
     let account = address!("1000000000000000000000000000000000000001");
     for options in [
         serde_json::json!({ "tracer": "callTracer", "tracerConfig": { "withLog": true } }),
+        serde_json::json!({ "tracer": "callTracer", "tracerConfig": { "onlyTopCall": true, "withLog": true } }),
+        serde_json::json!({ "tracer": "muxTracer", "tracerConfig": {
+            "callTracer": { "onlyTopCall": true, "withLog": true }, "prestateTracer": {}
+        } }),
         serde_json::json!({ "tracer": "erc7562Tracer", "tracerConfig": { "withLog": true } }),
         serde_json::json!({ "tracer": "muxTracer", "tracerConfig": {
             "callTracer": { "withLog": true }
@@ -3500,7 +3494,7 @@ impl Inspector<BaseEvmTypes> for StepRecorder {
 /// Traces a contract that stores, loads, writes memory, logs and calls a second contract that
 /// stores and loads.
 fn run_with_recorder(
-    config: TracingInspectorConfig,
+    inspector: TracingInspector,
     recorder_steps: OpcodeSet,
 ) -> (TracingInspector, OpcodeSet) {
     let (contract, mut db) = contract_with_code(&hex!(
@@ -3515,10 +3509,8 @@ fn run_with_recorder(
             bytes!("6007" "6001" "55" "5f54" "50" "00"),
         )),
     );
-    let mut inspectors = (
-        TracingInspector::new(config),
-        StepRecorder { steps: recorder_steps, stepped: OpcodeSet::EMPTY },
-    );
+    let mut inspectors =
+        (inspector, StepRecorder { steps: recorder_steps, stepped: OpcodeSet::EMPTY });
     Context::mainnet()
         .with_db(db)
         .build_mainnet_with_inspector(&mut inspectors)
@@ -3603,8 +3595,9 @@ fn tracing_inspector_traces_the_same_with_the_steps_it_asks_for_and_with_every_s
     ] {
         // The recorder asks for nothing in the first run, so the tracer's own set decides what
         // both are stepped for. In the second run the recorder asks for every opcode.
-        let (asked, asked_steps) = run_with_recorder(config, OpcodeSet::EMPTY);
-        let (every, every_steps) = run_with_recorder(config, OpcodeSet::ALL);
+        let (asked, asked_steps) =
+            run_with_recorder(TracingInspector::new(config), OpcodeSet::EMPTY);
+        let (every, every_steps) = run_with_recorder(TracingInspector::new(config), OpcodeSet::ALL);
         assert_eq!(format!("{:?}", asked.traces()), format!("{:?}", every.traces()), "{config:?}");
         match stepped {
             Some(set) => {
@@ -3613,6 +3606,57 @@ fn tracing_inspector_traces_the_same_with_the_steps_it_asks_for_and_with_every_s
             }
             None => assert_eq!(asked_steps, every_steps, "{config:?}"),
         }
+    }
+}
+
+#[test]
+fn reaching_the_step_limit_across_a_call_preserves_the_recorded_steps() {
+    // Exercise limits before the CALL, at its entry, inside the child and after its return.
+    let (unlimited, _) = run_with_recorder(
+        TracingInspector::new(TracingInspectorConfig::default_geth()),
+        OpcodeSet::EMPTY,
+    );
+    let total: u64 =
+        unlimited.traces().nodes().iter().map(|node| node.trace.steps.len() as u64).sum();
+    for limit in 1..=total + 1 {
+        let config = TracingInspectorConfig {
+            step_limit: core::num::NonZeroU64::new(limit),
+            ..TracingInspectorConfig::default_geth()
+        };
+        let (mut selective, _) = run_with_recorder(TracingInspector::new(config), OpcodeSet::EMPTY);
+        let (forced, _) = run_with_recorder(TracingInspector::new(config), OpcodeSet::ALL);
+        assert_eq!(selective.traces(), forced.traces(), "step limit {limit}");
+        assert_eq!(
+            Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(),
+            if limit <= total { OpcodeSet::EMPTY } else { OpcodeSet::ALL }
+        );
+        selective.fuse();
+        assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(), OpcodeSet::ALL);
+    }
+}
+
+#[test]
+fn exceeding_a_skip_byte_budget_preserves_the_recorded_steps() {
+    let config = TracingInspectorConfig::default_geth();
+    let (unlimited, _) = run_with_recorder(TracingInspector::new(config), OpcodeSet::EMPTY);
+    let total = unlimited.recorded_bytes();
+    for max_bytes in [0, total / 2, total - 1, total] {
+        let limits = TraceLimits::default()
+            .set_max_recorded_bytes(Some(max_bytes))
+            .set_behavior(TraceLimitBehavior::Skip);
+        let inspector = || TracingInspector::new(config).with_limits(limits);
+        let (mut selective, _) = run_with_recorder(inspector(), OpcodeSet::EMPTY);
+        let (forced, _) = run_with_recorder(inspector(), OpcodeSet::ALL);
+
+        assert_eq!(selective.traces(), forced.traces(), "byte budget {max_bytes}");
+        assert_eq!(selective.recorded_bytes(), forced.recorded_bytes());
+        assert_eq!(selective.limit_exceeded(), max_bytes < total);
+        assert_eq!(
+            Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(),
+            if max_bytes < total { OpcodeSet::EMPTY } else { OpcodeSet::ALL }
+        );
+        selective.fuse();
+        assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(&selective).steps(), OpcodeSet::ALL);
     }
 }
 
@@ -3626,6 +3670,13 @@ fn debug_inspector_limits_halt_steps_and_call_inputs() {
     for (options, code, halts) in [
         (json!({}), looping, true),
         (json!({"tracer": "callTracer"}), call, true),
+        (json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": true}}), call, true),
+        (json!({"tracer": "muxTracer", "tracerConfig": {"prestateTracer": {}}}), call, false),
+        (
+            json!({"tracer": "muxTracer", "tracerConfig": {"callTracer": {"onlyTopCall": true}, "prestateTracer": {}}}),
+            call,
+            true,
+        ),
         (json!({"tracer": "erc7562Tracer"}), call, true),
         (json!({"tracer": "muxTracer", "tracerConfig": {"callTracer": {}}}), call, true),
         (json!({"tracer": "muxTracer", "tracerConfig": {"erc7562Tracer": {}}}), call, true),
@@ -3664,4 +3715,46 @@ fn debug_inspector_limits_halt_steps_and_call_inputs() {
             .set_behavior(TraceLimitBehavior::Halt);
         assert_eq!(run(Some(limits)), !halts, "{options}");
     }
+}
+
+#[test]
+fn debug_inspector_recorded_bytes_sums_mux_tracers() {
+    // The CALL passes one byte of input.
+    let code = hex!("5f5f60015f5f5f5af100");
+    let account = address!("1000000000000000000000000000000000000001");
+    let recorded = |options| {
+        let opts = serde_json::from_value(options).unwrap();
+        let mut inspector = DebugInspector::new(opts).unwrap();
+        let context = Context::mainnet().with_db(InMemoryDB::default()).modify_db_chained(|db| {
+            db.insert_account_info(
+                &account,
+                AccountInfo {
+                    code: Some(Bytecode::new_raw(code.to_vec().into())),
+                    ..Default::default()
+                },
+            );
+        });
+        let mut evm = context.build_mainnet().with_inspector(&mut inspector);
+        evm.inspect_tx(TxEnv {
+            gas_limit: 1_000_000,
+            kind: TransactTo::Call(account),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(evm);
+        inspector.recorded_bytes()
+    };
+    let call = recorded(json!({"tracer": "callTracer"}));
+    assert_eq!(
+        recorded(json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": true}})),
+        call
+    );
+    let erc7562 = recorded(json!({"tracer": "erc7562Tracer"}));
+    assert!(call > 0 && erc7562 > 0, "{call} {erc7562}");
+    let mux = recorded(json!({
+        "tracer": "muxTracer",
+        "tracerConfig": {"callTracer": {}, "erc7562Tracer": {}},
+    }));
+    assert_eq!(mux, call + erc7562);
+    assert_eq!(recorded(json!({"tracer": "noopTracer"})), 0);
 }

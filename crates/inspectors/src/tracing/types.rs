@@ -18,9 +18,12 @@ use alloy_rpc_types_trace::{
     },
 };
 use core::ops::Range;
-use evm2::interpreter::{
-    InstrStop, MessageKind,
-    opcode::{OpCode, op},
+use evm2::{
+    EvmFeatures, EvmTypesHost,
+    interpreter::{
+        Host, InstrStop, Interpreter, MessageKind,
+        opcode::{OpCode, op},
+    },
 };
 
 /// Decoded call data.
@@ -47,7 +50,7 @@ pub struct DecodedCallTrace {
 
 /// A trace of a call with optional decoded data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(from = "trace_serde::CallTraceDe"))]
 pub struct CallTrace {
     /// The inspector-visible depth of the call.
     ///
@@ -55,7 +58,7 @@ pub struct CallTrace {
     /// they are children of an empty root at depth zero.
     ///
     /// The depth of a call's steps is the depth of the call plus one.
-    pub depth: usize,
+    pub depth: u16,
     /// Whether the call was successful.
     pub success: bool,
     /// The caller address.
@@ -72,22 +75,8 @@ pub struct CallTrace {
     /// [`TracingInspectorConfig::record_precompile_calls`](crate::tracing::TracingInspectorConfig::record_precompile_calls)
     /// is set, otherwise `None`.
     pub maybe_precompile: Option<bool>,
-    /// The address of the selfdestructed contract.
-    pub selfdestruct_address: Option<Address>,
-    /// Holds the target for the selfdestruct refund target.
-    ///
-    /// This is only `Some` if a selfdestruct was executed and the call is executed before the
-    /// Cancun hardfork.
-    ///
-    /// See [`is_selfdestruct`](Self::is_selfdestruct) for more information.
-    pub selfdestruct_refund_target: Option<Address>,
-    /// The value transferred on a selfdestruct.
-    ///
-    /// This is only `Some` if a selfdestruct was executed and the call is executed before the
-    /// Cancun hardfork.
-    ///
-    /// See [`is_selfdestruct`](Self::is_selfdestruct) for more information.
-    pub selfdestruct_transferred_value: Option<U256>,
+    /// The selfdestruct this call executed, `None` for the calls that executed none.
+    pub selfdestruct: Option<Box<SelfdestructTrace>>,
     /// The kind of call.
     pub kind: CallKind,
     /// The value transferred in the call.
@@ -105,13 +94,12 @@ pub struct CallTrace {
     /// `None` if recording is disabled or the frame never initializes an interpreter.
     /// `Some` contains the recorded bytes, which may be empty.
     /// See [`TracingInspectorConfig::record_bytecode`](crate::tracing::TracingInspectorConfig::record_bytecode).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub bytecode: Option<Bytes>,
     /// The total gas cost of the call.
     pub gas_used: u64,
     /// The gas limit of the call.
     pub gas_limit: u64,
-    /// The cumulative refund counter for the entire transaction context at the end of this call.
+    /// The refund counter of this call's frame at its end.
     pub gas_refund_counter: u64,
     /// The final status of the call.
     pub status: Option<InstrStop>,
@@ -123,7 +111,6 @@ pub struct CallTrace {
     /// and storage require [`record_step_deltas`]; gas balances are recorded independently.
     ///
     /// [`record_step_deltas`]: crate::tracing::TracingInspectorConfig::record_step_deltas
-    #[cfg_attr(feature = "serde", serde(default))]
     pub step_deltas: Vec<StepDelta>,
     /// Optional complementary decoded call data.
     pub decoded: Option<Box<DecodedCallTrace>>,
@@ -158,7 +145,44 @@ impl CallTrace {
     #[inline]
     pub const fn is_selfdestruct(&self) -> bool {
         matches!(self.status, Some(InstrStop::SelfDestruct))
-            || self.selfdestruct_refund_target.is_some()
+            || self.selfdestruct_refund_target().is_some()
+    }
+
+    /// Returns the address of the selfdestructed contract.
+    #[inline]
+    pub const fn selfdestruct_address(&self) -> Option<Address> {
+        match &self.selfdestruct {
+            Some(selfdestruct) => selfdestruct.address,
+            None => None,
+        }
+    }
+
+    /// Returns the selfdestruct refund target.
+    ///
+    /// This is only `Some` if a selfdestruct was executed and the call is executed before the
+    /// Cancun hardfork.
+    ///
+    /// See [`is_selfdestruct`](Self::is_selfdestruct) for more information.
+    #[inline]
+    pub const fn selfdestruct_refund_target(&self) -> Option<Address> {
+        match &self.selfdestruct {
+            Some(selfdestruct) => selfdestruct.refund_target,
+            None => None,
+        }
+    }
+
+    /// Returns the value transferred on a selfdestruct.
+    ///
+    /// This is only `Some` if a selfdestruct was executed and the call is executed before the
+    /// Cancun hardfork.
+    ///
+    /// See [`is_selfdestruct`](Self::is_selfdestruct) for more information.
+    #[inline]
+    pub const fn selfdestruct_transferred_value(&self) -> Option<U256> {
+        match &self.selfdestruct {
+            Some(selfdestruct) => selfdestruct.transferred_value,
+            None => None,
+        }
     }
 
     /// Returns the error message if it is an erroneous result.
@@ -187,6 +211,19 @@ impl CallTrace {
     pub(crate) fn decoded_return_data(&self) -> Option<&str> {
         self.decoded.as_ref()?.return_data.as_deref()
     }
+}
+
+/// The selfdestruct a call executed, see [`CallTrace::selfdestruct`].
+///
+/// Boxed in the [`CallTrace`], since most calls execute no selfdestruct.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelfdestructTrace {
+    /// The address of the selfdestructed contract.
+    pub address: Option<Address>,
+    /// The selfdestruct refund target.
+    pub refund_target: Option<Address>,
+    /// The value transferred on the selfdestruct.
+    pub transferred_value: Option<U256>,
 }
 
 /// Additional decoded data enhancing the [CallLog].
@@ -272,6 +309,10 @@ pub struct CallTraceNode {
     pub logs: Vec<CallLog>,
     /// Ordering of child calls and logs
     pub ordering: Vec<TraceMemberOrder>,
+    /// The message destination when it differs from the execution address implied by the trace.
+    /// An inspector can redirect a message on entry or override the returned CREATE address.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub execution_address_override: Option<Address>,
 }
 
 impl CallTraceNode {
@@ -279,7 +320,13 @@ impl CallTraceNode {
     ///
     /// See `Inspector::call` impl of [TracingInspector](crate::tracing::TracingInspector)
     pub const fn execution_address(&self) -> Address {
-        if self.trace.kind.is_delegate() { self.trace.caller } else { self.trace.address }
+        if let Some(address) = self.execution_address_override {
+            address
+        } else if self.trace.kind.is_delegate() {
+            self.trace.caller
+        } else {
+            self.trace.address
+        }
     }
 
     /// Iterates over steps in execution order, pairing each step with the child it called.
@@ -323,7 +370,7 @@ impl CallTraceNode {
 
     /// Returns the call context's 4 byte selector
     pub fn selector(&self) -> Option<FixedBytes<4>> {
-        (self.trace.data.len() >= 4).then(|| FixedBytes::from_slice(&self.trace.data[..4]))
+        self.trace.data.first_chunk().map(|chunk| FixedBytes::new(*chunk))
     }
 
     /// Returns `true` if this trace was a selfdestruct.
@@ -336,13 +383,30 @@ impl CallTraceNode {
 
     /// Converts this node into a parity `TransactionTrace`
     pub fn parity_transaction_trace(&self, trace_address: Vec<usize>) -> TransactionTrace {
-        let action = self.parity_action();
-        let result = if self.trace.is_error() && !self.trace.is_revert() {
-            // if the trace is a selfdestruct or an error that is not a revert, the result is None
-            None
-        } else {
-            Some(self.parity_trace_output())
-        };
+        self.parity_transaction_trace_with(trace_address, self.trace.data.clone(), || {
+            self.trace.output.clone()
+        })
+    }
+
+    /// Moves a consumed node's byte buffers into the RPC trace.
+    pub(super) fn take_parity_transaction_trace(
+        &mut self,
+        trace_address: Vec<usize>,
+    ) -> TransactionTrace {
+        let data = core::mem::take(&mut self.trace.data);
+        let output = core::mem::take(&mut self.trace.output);
+        self.parity_transaction_trace_with(trace_address, data, || output)
+    }
+
+    fn parity_transaction_trace_with(
+        &self,
+        trace_address: Vec<usize>,
+        data: Bytes,
+        output: impl FnOnce() -> Bytes,
+    ) -> TransactionTrace {
+        let action = self.parity_action_with(data);
+        let result = (!self.trace.is_error() || self.trace.is_revert())
+            .then(|| self.parity_trace_output_with(output()));
         let error = self.trace.as_error_msg(TraceStyle::Parity);
         TransactionTrace { action, error, result, trace_address, subtraces: self.children.len() }
     }
@@ -352,17 +416,18 @@ impl CallTraceNode {
     /// A reverted creation reports its gas and revert data like a call, since no contract exists
     /// at the address it would have created.
     pub fn parity_trace_output(&self) -> TraceOutput {
+        self.parity_trace_output_with(self.trace.output.clone())
+    }
+
+    fn parity_trace_output_with(&self, output: Bytes) -> TraceOutput {
         if self.kind().is_any_create() && !self.trace.is_revert() {
             TraceOutput::Create(CreateOutput {
                 gas_used: self.trace.gas_used,
-                code: self.trace.output.clone(),
+                code: output,
                 address: self.trace.address,
             })
         } else {
-            TraceOutput::Call(CallOutput {
-                gas_used: self.trace.gas_used,
-                output: self.trace.output.clone(),
-            })
+            TraceOutput::Call(CallOutput { gas_used: self.trace.gas_used, output })
         }
     }
 
@@ -370,9 +435,9 @@ impl CallTraceNode {
     pub fn parity_selfdestruct_action(&self) -> Option<Action> {
         self.is_selfdestruct().then(|| {
             Action::Selfdestruct(SelfdestructAction {
-                address: self.trace.selfdestruct_address.unwrap_or_default(),
-                refund_address: self.trace.selfdestruct_refund_target.unwrap_or_default(),
-                balance: self.trace.selfdestruct_transferred_value.unwrap_or_default(),
+                address: self.trace.selfdestruct_address().unwrap_or_default(),
+                refund_address: self.trace.selfdestruct_refund_target().unwrap_or_default(),
+                balance: self.trace.selfdestruct_transferred_value().unwrap_or_default(),
             })
         })
     }
@@ -381,9 +446,9 @@ impl CallTraceNode {
     pub fn geth_selfdestruct_call_trace(&self) -> Option<CallFrame> {
         self.is_selfdestruct().then(|| CallFrame {
             typ: "SELFDESTRUCT".to_string(),
-            from: self.trace.selfdestruct_address.unwrap_or_default(),
-            to: self.trace.selfdestruct_refund_target,
-            value: self.trace.selfdestruct_transferred_value,
+            from: self.trace.selfdestruct_address().unwrap_or_default(),
+            to: self.trace.selfdestruct_refund_target(),
+            value: self.trace.selfdestruct_transferred_value(),
             ..Default::default()
         })
     }
@@ -405,6 +470,10 @@ impl CallTraceNode {
     /// Caution: This does not include the selfdestruct action, if the trace is a selfdestruct,
     /// since those are handled in addition to the call action.
     pub fn parity_action(&self) -> Action {
+        self.parity_action_with(self.trace.data.clone())
+    }
+
+    fn parity_action_with(&self, input: Bytes) -> Action {
         match self.kind() {
             CallKind::Call
             | CallKind::StaticCall
@@ -415,14 +484,14 @@ impl CallTraceNode {
                 to: self.trace.address,
                 value: self.trace.value,
                 gas: self.trace.gas_limit,
-                input: self.trace.data.clone(),
+                input,
                 call_type: self.kind().into(),
             }),
             CallKind::Create | CallKind::Create2 => Action::Create(CreateAction {
                 from: self.trace.caller,
                 value: self.trace.value,
                 gas: self.trace.gas_limit,
-                init: self.trace.data.clone(),
+                init: input,
                 creation_method: self.kind().into(),
             }),
         }
@@ -431,7 +500,7 @@ impl CallTraceNode {
     /// Converts this call trace into an _empty_ geth [CallFrame]
     pub fn geth_empty_call_frame(&self, include_logs: bool) -> CallFrame {
         let mut call_frame = CallFrame {
-            typ: self.trace.kind.to_string(),
+            typ: self.trace.kind.to_str().into(),
             from: self.trace.caller,
             to: Some(self.trace.address),
             value: Some(self.trace.value),
@@ -646,14 +715,19 @@ pub enum DecodedTraceStep {
 
 /// Represents a tracked call step during execution
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(from = "step_serde::CallTraceStepDe")
+)]
 pub struct CallTraceStep {
     // Fields filled in `step`
     /// Program counter before step execution
-    pub pc: usize,
+    pub pc: u32,
     /// Opcode to be executed
-    #[cfg_attr(feature = "serde", serde(with = "opcode_serde"))]
     pub op: OpCode,
+    /// How the fork of the block names [`op`](Self::op) in a struct log.
+    pub op_naming: OpNaming,
     /// Stack before step execution
     pub stack: Option<Box<[U256]>>,
     /// The new stack items placed by this step if any
@@ -662,32 +736,26 @@ pub struct CallTraceStep {
     ///
     /// This will be `None` only if memory capture is disabled.
     pub memory: Option<RecordedMemory>,
-    /// Returndata before step execution
-    pub returndata: Bytes,
     /// Remaining gas before step execution
     pub gas_remaining: u64,
-    /// Gas refund counter before step execution
+    /// Transaction-wide refund counter before step execution.
+    ///
+    /// Geth reads it after the gas function of the opcode, so its `SSTORE` and `SELFDESTRUCT`
+    /// steps already include their own refund.
     pub gas_refund_counter: u64,
     /// The storage access of an SLOAD/SSTORE. Only set if state diffs are recorded.
     pub storage_change: Option<Box<StorageChange>>,
     // Fields filled in `step_end`
     /// Gas cost of step execution
     pub gas_cost: u64,
-    /// Net state-gas change caused by this step.
-    pub state_gas_cost: Option<i64>,
     /// State-gas reservoir before this step.
     pub state_gas_reservoir: Option<u64>,
-    /// State-gas spent before this step, used to calculate `state_gas_cost`.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub state_gas_spent: i64,
     /// Final status of the step
     ///
     /// This is set after the step was executed.
     pub status: Option<InstrStop>,
-    /// Immediate bytes of the step
-    pub immediate_bytes: Option<Bytes>,
-    /// Optional complementary decoded step data.
-    pub decoded: Option<Box<DecodedTraceStep>>,
+    /// The data that most steps do not have, `None` if the step has none of it.
+    pub extra: Option<Box<CallTraceStepExtra>>,
 }
 
 impl CallTraceStep {
@@ -700,19 +768,22 @@ impl CallTraceStep {
         depth: u64,
         stack: Option<Vec<U256>>,
     ) -> StructLog {
+        // A step that halts exceptionally costs 0, like geth and ethereum/execution-apis#986: the
+        // attempted cost depends on where each client detects the failure.
+        let halted = self.is_error();
         StructLog {
             depth,
             error: self.as_error(),
             gas: self.gas_remaining,
-            gas_cost: self.gas_cost,
-            state_gas_cost: self.state_gas_cost,
-            state_gas_reservoir: self.state_gas_reservoir,
-            op: if self.op.is_valid() {
-                self.op.as_str().into()
-            } else {
-                format!("opcode {:#x} not defined", self.op.get()).into()
+            gas_cost: if halted { 0 } else { self.gas_cost },
+            state_gas_cost: self.state_gas_cost().filter(|_| !halted),
+            // Like geth and ethereum/execution-apis#852, an empty reservoir is omitted.
+            state_gas_reservoir: self.state_gas_reservoir.filter(|reservoir| *reservoir != 0),
+            op: match self.op_naming.name(self.op) {
+                Some(name) => name.into(),
+                None => format!("opcode {:#x} not defined", self.op.get()).into(),
             },
-            pc: self.pc as u64,
+            pc: self.pc.into(),
             // geth omits a zero refund and empty memory and return data.
             refund_counter: (self.gas_refund_counter != 0).then_some(self.gas_refund_counter),
             stack,
@@ -739,10 +810,7 @@ impl CallTraceStep {
     /// CALL, CALLCODE, DELEGATECALL, STATICCALL, CREATE, CREATE2
     #[inline]
     pub(crate) const fn is_call_like_op(&self) -> bool {
-        matches!(
-            self.op.get(),
-            op::CALL | op::DELEGATECALL | op::STATICCALL | op::CREATE | op::CALLCODE | op::CREATE2
-        )
+        is_call_like(self.op)
     }
 
     // Reverts are control flow; only exceptional halts populate a step error.
@@ -760,10 +828,116 @@ impl CallTraceStep {
         self.is_error().then(|| format!("{:?}", self.status))
     }
 
+    /// Returns the returndata before step execution, empty if it was not recorded.
+    #[inline]
+    pub fn returndata(&self) -> &Bytes {
+        static EMPTY: Bytes = Bytes::new();
+        self.extra.as_deref().map_or(&EMPTY, |extra| &extra.returndata)
+    }
+
+    /// Returns the net state-gas change caused by this step.
+    #[inline]
+    pub fn state_gas_cost(&self) -> Option<i64> {
+        self.extra.as_deref()?.state_gas_cost
+    }
+
+    /// Returns the immediate bytes of the step.
+    #[inline]
+    pub fn immediate_bytes(&self) -> Option<&Bytes> {
+        self.extra.as_deref()?.immediate_bytes.as_ref()
+    }
+
+    /// Returns the complementary decoded step data.
+    #[inline]
+    pub fn decoded(&self) -> Option<&DecodedTraceStep> {
+        self.extra.as_deref()?.decoded.as_deref()
+    }
+
     /// Returns `DecodedTraceStep` from `CallTraceStep`.
     pub fn decoded_mut(&mut self) -> &mut DecodedTraceStep {
-        self.decoded.get_or_insert_with(|| Box::new(DecodedTraceStep::Line(String::new())))
+        self.extra
+            .get_or_insert_default()
+            .decoded
+            .get_or_insert_with(|| Box::new(DecodedTraceStep::Line(String::new())))
     }
+}
+
+// A trace holds one step per executed opcode and one call trace per call.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<CallTraceStep>() == 128);
+    assert!(size_of::<CallTrace>() == 264);
+};
+
+/// The data of a [`CallTraceStep`] that most steps do not have.
+///
+/// Boxed in the step, so that a step without it does not pay for its size.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallTraceStepExtra {
+    /// Returndata before step execution
+    pub returndata: Bytes,
+    /// Net state-gas change caused by this step.
+    pub state_gas_cost: Option<i64>,
+    /// Immediate bytes of the step
+    pub immediate_bytes: Option<Bytes>,
+    /// Optional complementary decoded step data.
+    pub decoded: Option<Box<DecodedTraceStep>>,
+}
+
+impl CallTraceStepExtra {
+    /// Boxes the data for [`CallTraceStep::extra`], `None` if all of it is empty.
+    #[inline]
+    pub fn boxed(self) -> Option<Box<Self>> {
+        let empty = self.returndata.is_empty()
+            && self.state_gas_cost.is_none()
+            && self.immediate_bytes.is_none()
+            && self.decoded.is_none();
+        (!empty).then(|| Box::new(self))
+    }
+}
+
+/// How the fork of a block names an opcode in a struct log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum OpNaming {
+    /// The opcode has the name of the opcode table.
+    Table,
+    /// The opcode is `PREVRANDAO`, which [EIP-4399](https://eips.ethereum.org/EIPS/eip-4399)
+    /// renames from `DIFFICULTY` at Paris.
+    PrevRandao,
+    /// The fork does not define the opcode, even if a later fork does.
+    Undefined,
+}
+
+impl OpNaming {
+    /// Returns how the fork that `interp` runs names `op`.
+    pub(crate) fn new<T: EvmTypesHost>(interp: &mut Interpreter<'_, '_, T>, op: OpCode) -> Self {
+        let defined = interp.host().execution_config().opcode_config().is_defined(op.get());
+        if op.get() != op::INVALID && !defined {
+            Self::Undefined
+        } else if op.get() == op::DIFFICULTY && interp.version().feature(EvmFeatures::EIP4399) {
+            Self::PrevRandao
+        } else {
+            Self::Table
+        }
+    }
+
+    /// Returns the name of `op`, or `None` if it is not defined.
+    pub(crate) fn name(self, op: OpCode) -> Option<&'static str> {
+        match self {
+            Self::Table => op.is_valid().then(|| op.as_str()),
+            Self::PrevRandao => Some("PREVRANDAO"),
+            Self::Undefined => None,
+        }
+    }
+}
+
+/// Whether the geth struct logger follows a child message started by this opcode.
+pub(super) const fn is_call_like(op: OpCode) -> bool {
+    matches!(
+        op.get(),
+        op::CALL | op::DELEGATECALL | op::STATICCALL | op::CREATE | op::CALLCODE | op::CREATE2
+    )
 }
 
 /// The deltas a [`CallTraceStep`] produced, as reported by parity's `vmTrace`.
@@ -849,10 +1023,6 @@ pub struct RecordedMemory(pub(crate) Bytes);
 impl RecordedMemory {
     #[inline]
     pub(crate) fn new(mem: &[u8]) -> Self {
-        if mem.is_empty() {
-            return Self(Bytes::new());
-        }
-
         Self(Bytes::copy_from_slice(mem))
     }
 
@@ -895,6 +1065,227 @@ impl AsRef<[u8]> for RecordedMemory {
     }
 }
 
+/// Serializes a [`CallTrace`] as one flat struct, independently of its in-memory layout.
+#[cfg(feature = "serde")]
+mod trace_serde {
+    use super::*;
+    use serde::{Deserialize, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    #[serde(rename = "CallTrace")]
+    struct CallTraceSer<'a> {
+        depth: usize,
+        success: bool,
+        caller: &'a Address,
+        address: &'a Address,
+        maybe_precompile: Option<bool>,
+        selfdestruct_address: Option<Address>,
+        selfdestruct_refund_target: Option<Address>,
+        selfdestruct_transferred_value: Option<U256>,
+        kind: CallKind,
+        value: &'a U256,
+        data: &'a Bytes,
+        output: &'a Bytes,
+        bytecode: &'a Option<Bytes>,
+        gas_used: u64,
+        gas_limit: u64,
+        gas_refund_counter: u64,
+        status: Option<InstrStop>,
+        steps: &'a [CallTraceStep],
+        step_deltas: &'a [StepDelta],
+        decoded: &'a Option<Box<DecodedCallTrace>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "CallTrace")]
+    pub(super) struct CallTraceDe {
+        depth: usize,
+        success: bool,
+        caller: Address,
+        address: Address,
+        maybe_precompile: Option<bool>,
+        selfdestruct_address: Option<Address>,
+        selfdestruct_refund_target: Option<Address>,
+        selfdestruct_transferred_value: Option<U256>,
+        kind: CallKind,
+        value: U256,
+        data: Bytes,
+        output: Bytes,
+        #[serde(default)]
+        bytecode: Option<Bytes>,
+        gas_used: u64,
+        gas_limit: u64,
+        gas_refund_counter: u64,
+        status: Option<InstrStop>,
+        steps: Vec<CallTraceStep>,
+        #[serde(default)]
+        step_deltas: Vec<StepDelta>,
+        decoded: Option<Box<DecodedCallTrace>>,
+    }
+
+    impl Serialize for CallTrace {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            CallTraceSer {
+                depth: self.depth.into(),
+                success: self.success,
+                caller: &self.caller,
+                address: &self.address,
+                maybe_precompile: self.maybe_precompile,
+                selfdestruct_address: self.selfdestruct_address(),
+                selfdestruct_refund_target: self.selfdestruct_refund_target(),
+                selfdestruct_transferred_value: self.selfdestruct_transferred_value(),
+                kind: self.kind,
+                value: &self.value,
+                data: &self.data,
+                output: &self.output,
+                bytecode: &self.bytecode,
+                gas_used: self.gas_used,
+                gas_limit: self.gas_limit,
+                gas_refund_counter: self.gas_refund_counter,
+                status: self.status,
+                steps: &self.steps,
+                step_deltas: &self.step_deltas,
+                decoded: &self.decoded,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl From<CallTraceDe> for CallTrace {
+        fn from(trace: CallTraceDe) -> Self {
+            let selfdestruct = SelfdestructTrace {
+                address: trace.selfdestruct_address,
+                refund_target: trace.selfdestruct_refund_target,
+                transferred_value: trace.selfdestruct_transferred_value,
+            };
+            Self {
+                // A depth above the call depth limit is not a recorded trace.
+                depth: trace.depth.try_into().unwrap_or(u16::MAX),
+                success: trace.success,
+                caller: trace.caller,
+                address: trace.address,
+                maybe_precompile: trace.maybe_precompile,
+                selfdestruct: (selfdestruct != SelfdestructTrace::default())
+                    .then(|| Box::new(selfdestruct)),
+                kind: trace.kind,
+                value: trace.value,
+                data: trace.data,
+                output: trace.output,
+                bytecode: trace.bytecode,
+                gas_used: trace.gas_used,
+                gas_limit: trace.gas_limit,
+                gas_refund_counter: trace.gas_refund_counter,
+                status: trace.status,
+                steps: trace.steps,
+                step_deltas: trace.step_deltas,
+                decoded: trace.decoded,
+            }
+        }
+    }
+}
+
+/// Serializes a [`CallTraceStep`] as one flat struct, independently of its in-memory layout.
+#[cfg(feature = "serde")]
+mod step_serde {
+    use super::*;
+    use serde::{Deserialize, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    #[serde(rename = "CallTraceStep")]
+    struct CallTraceStepSer<'a> {
+        pc: usize,
+        #[serde(with = "opcode_serde")]
+        op: OpCode,
+        op_naming: OpNaming,
+        stack: &'a Option<Box<[U256]>>,
+        push_stack: &'a Option<Box<[U256]>>,
+        memory: &'a Option<RecordedMemory>,
+        returndata: &'a Bytes,
+        gas_remaining: u64,
+        gas_refund_counter: u64,
+        storage_change: &'a Option<Box<StorageChange>>,
+        gas_cost: u64,
+        state_gas_cost: Option<i64>,
+        state_gas_reservoir: Option<u64>,
+        status: Option<InstrStop>,
+        immediate_bytes: Option<&'a Bytes>,
+        decoded: Option<&'a DecodedTraceStep>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "CallTraceStep")]
+    pub(super) struct CallTraceStepDe {
+        pc: usize,
+        #[serde(with = "opcode_serde")]
+        op: OpCode,
+        op_naming: OpNaming,
+        stack: Option<Box<[U256]>>,
+        push_stack: Option<Box<[U256]>>,
+        memory: Option<RecordedMemory>,
+        returndata: Bytes,
+        gas_remaining: u64,
+        gas_refund_counter: u64,
+        storage_change: Option<Box<StorageChange>>,
+        gas_cost: u64,
+        state_gas_cost: Option<i64>,
+        state_gas_reservoir: Option<u64>,
+        status: Option<InstrStop>,
+        immediate_bytes: Option<Bytes>,
+        decoded: Option<Box<DecodedTraceStep>>,
+    }
+
+    impl Serialize for CallTraceStep {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            CallTraceStepSer {
+                pc: self.pc as usize,
+                op: self.op,
+                op_naming: self.op_naming,
+                stack: &self.stack,
+                push_stack: &self.push_stack,
+                memory: &self.memory,
+                returndata: self.returndata(),
+                gas_remaining: self.gas_remaining,
+                gas_refund_counter: self.gas_refund_counter,
+                storage_change: &self.storage_change,
+                gas_cost: self.gas_cost,
+                state_gas_cost: self.state_gas_cost(),
+                state_gas_reservoir: self.state_gas_reservoir,
+                status: self.status,
+                immediate_bytes: self.immediate_bytes(),
+                decoded: self.decoded(),
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl From<CallTraceStepDe> for CallTraceStep {
+        fn from(step: CallTraceStepDe) -> Self {
+            Self {
+                // Code that large cannot be executed.
+                pc: step.pc.try_into().unwrap_or(u32::MAX),
+                op: step.op,
+                op_naming: step.op_naming,
+                stack: step.stack,
+                push_stack: step.push_stack,
+                memory: step.memory,
+                gas_remaining: step.gas_remaining,
+                gas_refund_counter: step.gas_refund_counter,
+                storage_change: step.storage_change,
+                gas_cost: step.gas_cost,
+                state_gas_reservoir: step.state_gas_reservoir,
+                status: step.status,
+                extra: CallTraceStepExtra {
+                    returndata: step.returndata,
+                    state_gas_cost: step.state_gas_cost,
+                    immediate_bytes: step.immediate_bytes,
+                    decoded: step.decoded,
+                }
+                .boxed(),
+            }
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 mod opcode_serde {
     use super::*;
@@ -912,6 +1303,6 @@ mod opcode_serde {
         D: Deserializer<'de>,
     {
         let op = u8::deserialize(deserializer)?;
-        Ok(OpCode::new(op).unwrap_or_else(|| OpCode::new(op::INVALID).unwrap()))
+        Ok(OpCode::new_or_unknown(op))
     }
 }

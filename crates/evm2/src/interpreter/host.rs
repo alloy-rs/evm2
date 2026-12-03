@@ -66,9 +66,10 @@ impl<E> MessageResultExt<E> {
     }
 
     /// Calculates the final refund amount for a top-level transaction.
+    /// A zero refund quotient disables refunds.
     #[inline]
     pub const fn final_refund(&self, gas_limit: u64, max_refund_quotient: u64) -> u64 {
-        if self.gas.refunded() <= 0 {
+        if self.gas.refunded() <= 0 || max_refund_quotient == 0 {
             return 0;
         }
         // EIP-8037: the unused state-gas reservoir is reimbursed to the caller, so it
@@ -186,6 +187,35 @@ pub trait Host<T: EvmTypesHost> {
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError>;
 
+    /// Executes a call message from outside an interpreter frame, such as from a precompile, with
+    /// the charges of the call opcode of its kind.
+    ///
+    /// Fill in [`MessageExt::kind`](super::MessageExt::kind) (a call kind), the target,
+    /// destination, caller, value, input, depth,
+    /// [`caller_is_static`](super::MessageExt::caller_is_static) and extension as the opcode does,
+    /// with the gas to forward in [`gas_limit`](super::MessageExt::gas_limit). This charges `gas`
+    /// for the opcode's static gas, a value transfer, the account access of the target and of its
+    /// EIP-7702 delegate and a new account, forwards at most all but one 64th of the remaining gas,
+    /// sets the message's code, code address, gas limit and reservoir, executes it and merges the
+    /// child's gas into `gas`, as [`call_with`](super::instructions::call_with) does.
+    ///
+    /// A child that reverts or halts returns a result that is not a success. A charge that runs
+    /// out of gas, a value transfer inside a static frame and a fatal child stop return
+    /// [`HostError::Halt`].
+    ///
+    /// Implementations should not override this, so that it keeps charging as the opcodes do.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the message kind is not a call kind.
+    fn execute_call(
+        &mut self,
+        gas: &mut GasTracker,
+        message: &mut Message<T>,
+    ) -> Result<MessageResult<T>, HostError> {
+        super::instructions::execute_call(self, gas, message)
+    }
+
     /// Registers the current contract for self-destruction.
     fn selfdestruct(
         &mut self,
@@ -230,5 +260,8 @@ mod tests {
         assert_eq!(result.final_refund(100, 2), 40);
         assert_eq!(result.final_refund(100, 5), 16);
         assert_eq!(result.final_refund(100, 1), 60);
+        assert_eq!(result.final_refund(100, 0), 0);
+        assert_eq!(result.gas_remaining_after_final_refund(100, 0), 20);
+        assert_eq!(result.gas_used_after_final_refund(100, 0), 80);
     }
 }

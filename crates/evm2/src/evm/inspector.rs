@@ -8,6 +8,7 @@ use crate::{
 use alloc::boxed::Box;
 use alloy_primitives::{Address, Log, U256};
 use auto_impl::auto_impl;
+use core::{mem::ManuallyDrop, ptr};
 
 /// Set of opcodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -225,10 +226,19 @@ pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
     }
 }
 
+/// Erases `inspector` into a box, reusing the box when it already is a `Box<dyn Inspector<T>>`, so
+/// an inspector passed in as one stays downcastable to its concrete type.
 #[inline]
-pub(crate) fn boxed_inspector<'a, T: EvmTypesHost>(
-    inspector: impl Inspector<T> + 'a,
+pub(crate) fn boxed_inspector<'a, T: EvmTypesHost, I: Inspector<T> + 'a>(
+    inspector: I,
 ) -> Box<dyn Inspector<T> + 'a> {
+    if typeid::of::<I>() == typeid::of::<Box<dyn Inspector<T> + 'a>>() {
+        let inspector = ManuallyDrop::new(inspector);
+        // SAFETY: The type IDs match up to lifetimes, so `I` is a `Box<dyn Inspector<U> + 'b>` with
+        // `U` equal to `T` up to lifetimes. `EvmTypesHost: 'static` holds for both, so `U` is `T`,
+        // and `I: 'a` gives `'b: 'a`. `inspector` is not dropped after this move.
+        return unsafe { ptr::read((&raw const *inspector).cast::<Box<dyn Inspector<T> + 'a>>()) };
+    }
     Box::new(inspector)
 }
 
@@ -1219,6 +1229,43 @@ mod tests {
             MessageExt { gas_limit: 100_000, code: legacy_bytecode(code), ..Default::default() };
         let result = Host::execute_message(&mut evm, &mut message).unwrap();
         (result, *evm.clear_inspector_as::<ConfigInspector>().unwrap())
+    }
+
+    /// `OSAKA` with the opcodes of `SHANGHAI`, so `CLZ` is undefined.
+    struct ShanghaiOpcodesConfig;
+
+    impl EvmConfig<BaseEvmTypes> for ShanghaiOpcodesConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> =
+            <BaseEvmConfig<{ SpecId::SHANGHAI as u32 }> as EvmConfig<BaseEvmTypes>>::OPCODE_CONFIG;
+    }
+
+    #[test]
+    fn config_that_starts_from_another_spec_agrees_with_and_without_an_inspector() {
+        let run = |inspector: Option<ConfigInspector>| {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                ExecutionConfig::for_config::<ShanghaiOpcodesConfig>(),
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            if let Some(inspector) = inspector {
+                evm.set_inspector(inspector);
+            }
+            let code = vec![op::PUSH1, 1, op::CLZ, op::POP, op::STOP];
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode(code),
+                ..Default::default()
+            };
+            Host::execute_message(&mut evm, &mut message).unwrap()
+        };
+
+        let plain = run(None);
+        assert!(!plain.is_success());
+        assert_eq!(run(Some(ConfigInspector::new(OpcodeSet::ALL))), plain);
     }
 
     /// Asserts that the frame steps the set that the child message of [`CUSTOM_CALL`] switches to,
