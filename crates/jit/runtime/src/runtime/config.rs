@@ -60,6 +60,9 @@ pub struct RuntimeConfig {
     /// Compile ahead-of-time objects and link them, instead of compiling in memory. Incompatible
     /// with [`JitMode::OutOfProcess`].
     ///
+    /// For tests and tooling: the object files of every compiled bytecode stay in a temporary
+    /// directory, with no quota, until the last handle of the backend drops.
+    ///
     /// Defaults to `false`.
     pub aot: bool,
 
