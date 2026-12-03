@@ -23,7 +23,9 @@ pub fn jump(cx: _, [target]: [Word]) -> Result {
 
 #[instruction]
 pub fn jumpi(cx: _, [target, cond]: [Word]) -> Result {
-    if !cond.is_zero() {
+    // With the top word in registers, a full-width test would store the word to memory first.
+    let zero = if cfg!(feature = "tos") { cond.is_zero_limbs() } else { cond.is_zero() };
+    if !zero {
         jump_inner(target, &mut cx)?;
     } else {
         unsafe { cx.pc.advance_unchecked(1) };

@@ -1,4 +1,4 @@
-use super::i256::{i256_div, i256_mod};
+use super::i256::{i256_div, i256_mod, is_zero};
 use crate::{interpreter::Word, utils::WordExt};
 use evm2_macros::instruction;
 
@@ -19,7 +19,7 @@ pub fn sub([a, b]: [Word]) -> out {
 
 #[instruction]
 pub fn div([a, b]: [Word]) -> out {
-    out.write(if b.is_zero() { Word::ZERO } else { a.wrapping_div(*b) });
+    out.write(if is_zero(b) { Word::ZERO } else { a.wrapping_div(*b) });
 }
 
 #[instruction]
@@ -29,7 +29,7 @@ pub fn sdiv([a, b]: [Word]) -> out {
 
 #[instruction]
 pub fn rem([a, b]: [Word]) -> out {
-    out.write(if b.is_zero() { Word::ZERO } else { a.wrapping_rem(*b) });
+    out.write(if is_zero(b) { Word::ZERO } else { a.wrapping_rem(*b) });
 }
 
 #[instruction]

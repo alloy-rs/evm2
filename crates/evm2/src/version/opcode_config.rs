@@ -5,6 +5,9 @@ use crate::{
         private::{Instruction, InstructionFlags, InstructionImplFn, InstructionLogic},
     },
 };
+
+#[cfg(feature = "tos")]
+use crate::interpreter::private::TosImplFn;
 use core::fmt;
 
 /// Type-specific opcode configuration.
@@ -134,6 +137,8 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
                 instrs: self.instruction_impls.instrs,
                 flags: self.instruction_impls.flags,
                 logic: self.instruction_impls.logic,
+                #[cfg(feature = "tos")]
+                tos: self.instruction_impls.tos,
             },
             revisions: self.revisions,
             instruction_sets: self.instruction_sets,
@@ -169,6 +174,14 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         self.instruction_impls.logic[opcode as usize]
     }
 
+    /// Returns the run with the top stack word held apart of the instruction for `opcode`, if it
+    /// has one.
+    #[cfg(all(tco, feature = "tos"))]
+    #[inline(always)]
+    pub(crate) const fn instruction_tos(&self, opcode: u8) -> Option<TosImplFn<T>> {
+        self.instruction_impls.tos[opcode as usize]
+    }
+
     /// Returns whether `opcode` has no instruction implementation in this config.
     #[inline(always)]
     pub(crate) const fn is_unknown_opcode(&self, opcode: u8) -> bool {
@@ -187,6 +200,10 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         #[cfg(feature = "sx")]
         {
             self.instruction_impls.logic[opcode as usize] = I::LOGIC;
+        }
+        #[cfg(feature = "tos")]
+        {
+            self.instruction_impls.tos[opcode as usize] = I::TOS;
         }
         if self.instruction_impls.set(opcode, I::execute, I::FLAGS) {
             self.bump_revision(opcode);
@@ -271,6 +288,8 @@ struct InstructionImplTable<T: EvmTypesHost> {
     flags: [InstructionFlags; 256],
     #[cfg(feature = "sx")]
     logic: [Option<InstructionLogic<T>>; 256],
+    #[cfg(feature = "tos")]
+    tos: [Option<TosImplFn<T>>; 256],
 }
 
 impl<T: EvmTypesHost> InstructionImplTable<T> {
@@ -282,6 +301,8 @@ impl<T: EvmTypesHost> InstructionImplTable<T> {
             flags: [InstructionFlags::empty(); 256],
             #[cfg(feature = "sx")]
             logic: [None; 256],
+            #[cfg(feature = "tos")]
+            tos: [None; 256],
         }
     }
 

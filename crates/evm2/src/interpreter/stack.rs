@@ -237,6 +237,13 @@ impl<'a> RawStack<'a> {
         self.len = self.len.wrapping_add(len.wrapping_sub(self.len()).wrapping_mul(RAW_LEN_SCALE));
     }
 
+    /// Returns a pointer to the first stack word.
+    #[inline(always)]
+    #[cfg(all(tco, feature = "tos"))]
+    pub(crate) const fn word_ptr(self) -> *mut Word {
+        self.stack.cast()
+    }
+
     /// Borrows the stack backing.
     ///
     /// # Safety

@@ -45,7 +45,12 @@ use crate::{
     utils::WordExt,
 };
 use core::{hint::cold_path, marker::PhantomData};
-use patterns::{PATTERNS, Sx};
+
+#[cfg(feature = "tos")]
+use super::private::TosImplFn;
+#[cfg(feature = "tos")]
+use crate::utils::{load_word_limbs, store_word_limbs};
+use patterns::{PATTERNS, Sx, has_variant};
 pub(crate) use translate::{MAX_LEN, Matcher, Ops, translate};
 
 macro_rules! for_each_pattern {
@@ -151,6 +156,9 @@ impl<T: EvmTypesHost, C: EvmConfig<T>, const I: usize> Instruction<T> for SxInst
     ) -> Result {
         run::<T, C, I>(pc, stack, state)
     }
+
+    #[cfg(feature = "tos")]
+    const TOS: Option<TosImplFn<T>> = Some(run_tos::<T, C, I>);
 }
 
 const fn flags<T: EvmTypesHost, C: EvmConfig<T>>(sx: Sx) -> InstructionFlags {
@@ -261,10 +269,18 @@ const fn plan(sx: Sx) -> Plan {
     p
 }
 
+/// Returns the size of the PUSH of `sx`'s constant jump target, or 0.
+const fn target_size(sx: Sx) -> usize {
+    match sx.static_jump() {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
 /// Reads the `n`-byte big-endian immediate at `p`. Code is padded past its end, so reading up to
 /// 32 bytes past an instruction stays in bounds.
 #[inline(always)]
-unsafe fn immediate(p: *const u8, n: usize) -> Word {
+pub(crate) unsafe fn immediate(p: *const u8, n: usize) -> Word {
     if n == 0 {
         return Word::ZERO;
     }
@@ -298,6 +314,8 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     let out_len = const { plan(PATTERNS[I]).out_len };
     let len = const { PATTERNS[I].len() };
     let span = const { PATTERNS[I].offsets()[PATTERNS[I].len()] };
+    // The PUSH of a constant jump target, which a PUSH1 variant of the pattern makes 1 byte long.
+    let target_push = const { PATTERNS[I].offsets()[PATTERNS[I].len().saturating_sub(2)] };
 
     // SAFETY: Words below the length are initialized, and the checks keep every access in bounds.
     let (base, stack_len) = unsafe { stack.into_raw_parts() };
@@ -313,6 +331,13 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     // The stack slots the sequence reads and writes, from `input` deep.
     let window = unsafe { base.add(height - input) };
     let code = pc.as_ptr();
+    let target_len = if const { has_variant(I) } {
+        // SAFETY: The PUSH is in the code.
+        (unsafe { *code.add(target_push) } - op::PUSH0) as usize
+    } else {
+        const { target_size(PATTERNS[I]) }
+    };
+    let span = span + target_len - const { target_size(PATTERNS[I]) };
     let mut v = [Word::ZERO; VALS];
 
     macro_rules! inputs {
@@ -333,7 +358,12 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
                 let [a, b, out] = [step.inputs[0], step.inputs[1], step.output].map(|k| k as usize % VALS);
                 if let op::PUSH0..=op::PUSH32 = op {
                     // SAFETY: The immediate is in the padded code.
-                    v[out] = unsafe { immediate(code.add(step.imm as usize), (op - op::PUSH0) as usize) };
+                    let n = if const { has_variant(I) && $i + 2 == PATTERNS[I].len() } {
+                        target_len
+                    } else {
+                        (op - op::PUSH0) as usize
+                    };
+                    v[out] = unsafe { immediate(code.add(step.imm as usize), n) };
                 } else if !is_structural(op) {
                     let Some(logic) = (const { C::OPCODE_CONFIG.instruction_logic(PATTERNS[I].op($i)) }) else {
                         unreachable!()
@@ -383,6 +413,172 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     match const { PATTERNS[I].static_jump() } {
         // Translation fused this jump only because its constant target is a jump destination.
         Some(n) if n <= 8 => {
+            let n = if const { has_variant(I) } { target_len } else { n };
+            let at = const { PATTERNS[I].offsets()[PATTERNS[I].len() - 2] + 1 };
+            // SAFETY: The immediate is in the padded code.
+            let target = (unsafe {
+                u64::from_be_bytes(code.add(at).cast::<[u8; 8]>().read_unaligned()) >> (8 * (8 - n))
+            }) as usize;
+            // SAFETY: `target` is a jump destination.
+            unsafe { pc.set_unchecked(state.bytecode(), target) };
+        }
+        _ => {
+            // The jump's own logic checks the target and moves `pc`; the condition holds.
+            let Some(jump) = (const {
+                C::OPCODE_CONFIG.instruction_logic(PATTERNS[I].op(PATTERNS[I].len() - 1))
+            }) else {
+                unreachable!()
+            };
+            let mut slots = [v[cond as usize % VALS], v[target as usize % VALS]];
+            let slots = if cond == NONE { &mut slots[1..] } else { &mut slots[..] };
+            (jump.run)(pc, state, slots)?;
+        }
+    }
+    // Run the JUMPDEST the jump lands on, unless translation fused it with what follows, and
+    // continue after it: the table backends then save a hard-to-predict dispatch.
+    // SAFETY: `pc` is at a jump destination, in the code.
+    let skip = (unsafe { *pc.as_ptr() } == op::JUMPDEST) as usize;
+    // SAFETY: `state` is valid for the call.
+    let (gas, _) = unsafe { split_gas_state(&raw mut *state) };
+    // JUMPDEST costs 1 gas in every spec.
+    gas.spend(skip as u64)?;
+    // SAFETY: Past a JUMPDEST is the next instruction.
+    unsafe { pc.advance_unchecked(skip) };
+    Ok(())
+}
+
+/// Runs superinstruction `I` with `C`'s instructions on a stack whose top word is in `top`; see
+/// [`TosImplFn`].
+#[cfg(feature = "tos")]
+#[inline(always)]
+fn run_tos<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
+    pc: &mut Pc,
+    base: *mut Word,
+    stack_len: &mut usize,
+    top: &mut Word,
+    state: &mut InterpreterState<'_, '_, T>,
+) -> Result {
+    let input = const { plan(PATTERNS[I]).input };
+    let growth = const { PATTERNS[I].stack_bounds().1 };
+    let out_len = const { plan(PATTERNS[I]).out_len };
+    let len = const { PATTERNS[I].len() };
+    let span = const { PATTERNS[I].offsets()[PATTERNS[I].len()] };
+    // The PUSH of a constant jump target, which a PUSH1 variant of the pattern makes 1 byte long.
+    let target_push = const { PATTERNS[I].offsets()[PATTERNS[I].len().saturating_sub(2)] };
+
+    let height = *stack_len;
+    if height < input {
+        cold_path();
+        return Err(InstrStop::StackUnderflow);
+    }
+    if height + growth > STACK_LIMIT {
+        cold_path();
+        return Err(InstrStop::StackOverflow);
+    }
+    // The stack slots the sequence reads and writes, from `input` deep.
+    let window = unsafe { base.add(height - input) };
+    let code = pc.as_ptr();
+    let target_len = if const { has_variant(I) } {
+        // SAFETY: The PUSH is in the code.
+        (unsafe { *code.add(target_push) } - op::PUSH0) as usize
+    } else {
+        const { target_size(PATTERNS[I]) }
+    };
+    let span = span + target_len - const { target_size(PATTERNS[I]) };
+    let mut v = [Word::ZERO; VALS];
+
+    macro_rules! inputs {
+        ($($k:literal)*) => {$(
+            if $k == 0 && input > 0 {
+                v[0] = *top;
+            } else if $k < input {
+                // SAFETY: The value is within the stack's length.
+                v[$k] = unsafe { load_word_limbs(window.add(input - 1 - $k)) };
+            }
+        )*};
+    }
+    inputs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+
+    macro_rules! steps {
+        ($($i:literal)*) => {$(
+            if $i < len {
+                let op = const { PATTERNS[I].op($i) };
+                let step = const { plan(PATTERNS[I]).steps[$i] };
+                let [a, b, out] = [step.inputs[0], step.inputs[1], step.output].map(|k| k as usize % VALS);
+                if let op::PUSH0..=op::PUSH32 = op {
+                    // SAFETY: The immediate is in the padded code.
+                    let n = if const { has_variant(I) && $i + 2 == PATTERNS[I].len() } {
+                        target_len
+                    } else {
+                        (op - op::PUSH0) as usize
+                    };
+                    v[out] = unsafe { immediate(code.add(step.imm as usize), n) };
+                } else if !is_structural(op) {
+                    let Some(logic) = (const { C::OPCODE_CONFIG.instruction_logic(PATTERNS[I].op($i)) }) else {
+                        unreachable!()
+                    };
+                    // The opcode's stack slots, deepest first.
+                    let mut slots = match logic.inputs {
+                        2 => [v[b], v[a]],
+                        1 => [v[a], Word::ZERO],
+                        _ => [Word::ZERO; 2],
+                    };
+                    let used = logic.inputs.max(logic.outputs) as usize;
+                    (logic.run)(pc, state, &mut slots[..used])?;
+                    if logic.outputs == 1 {
+                        v[out] = slots[0];
+                    }
+                }
+            }
+        )*};
+    }
+    steps!(0 1 2 3 4 5 6 7);
+
+    macro_rules! outputs {
+        ($($k:literal)*) => {$(
+            if $k + 1 < out_len {
+                let id = const { plan(PATTERNS[I]).out[$k] as usize % VALS };
+                // A slot keeps its word when it holds the input that was there, except the old
+                // top's slot, which is stale.
+                if !(id < input && input - 1 - id == $k && $k + 1 != input) {
+                    // SAFETY: The slot is below the checked limit.
+                    unsafe { store_word_limbs(window.add($k), v[id]) };
+                }
+            }
+        )*};
+    }
+    if input == 0 && out_len > 0 && height > 0 {
+        // The old top stays below the words the sequence pushes.
+        // SAFETY: The slot is below the length.
+        unsafe { store_word_limbs(base.add(height - 1), *top) };
+    }
+    outputs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    let new_len = height - input + out_len;
+    *stack_len = new_len;
+    if out_len > 0 {
+        *top = v[const {
+            let p = plan(PATTERNS[I]);
+            p.out[p.out_len.saturating_sub(1)] as usize % VALS
+        }];
+    } else if input > 0 && new_len > 0 {
+        // SAFETY: The word below the length is initialized.
+        *top = unsafe { load_word_limbs(base.add(new_len - 1)) };
+    }
+
+    let [target, cond] = const { plan(PATTERNS[I]).jump };
+    let taken = target != NONE && (cond == NONE || !v[cond as usize % VALS].is_zero_limbs());
+    if !taken {
+        if target != NONE {
+            cold_path();
+        }
+        // SAFETY: The sequence is in the code.
+        unsafe { pc.advance_unchecked(span) };
+        return Ok(());
+    }
+    match const { PATTERNS[I].static_jump() } {
+        // Translation fused this jump only because its constant target is a jump destination.
+        Some(n) if n <= 8 => {
+            let n = if const { has_variant(I) } { target_len } else { n };
             let at = const { PATTERNS[I].offsets()[PATTERNS[I].len() - 2] + 1 };
             // SAFETY: The immediate is in the padded code.
             let target = (unsafe {
@@ -512,7 +708,7 @@ mod tests {
                 }
             }
         }
-        // Point some PUSH2 immediates at JUMPDESTs.
+        // Point some PUSH2 and PUSH1 immediates at JUMPDESTs.
         let mut pc = 0;
         while pc < code.len() {
             let op = code[pc];
@@ -523,6 +719,17 @@ mod tests {
             {
                 let t = targets[(next() as usize) % targets.len()] as u16;
                 code[pc + 1..pc + 3].copy_from_slice(&t.to_be_bytes());
+            }
+            // And PUSH1 immediates, for the variants of jumps to PUSH2 targets.
+            if op == op::PUSH1
+                && pc + 1 < code.len()
+                && !targets.is_empty()
+                && next().is_multiple_of(2)
+            {
+                let t = targets[(next() as usize) % targets.len()];
+                if t < 256 {
+                    code[pc + 1] = t as u8;
+                }
             }
             pc += if (op::PUSH1..=op::PUSH32).contains(&op) {
                 (op - op::PUSH1) as usize + 2

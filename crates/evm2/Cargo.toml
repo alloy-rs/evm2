@@ -112,6 +112,8 @@ doc-scrape-examples = true
 [features]
 # Stack superinstructions, off until `ExecutionConfig::set_superinstructions`.
 sx = []
+# Keeps the top stack word in registers on the tail-call dispatch; implies `sx`.
+tos = ["sx"]
 default = [
     "std",
     "map-foldhash",
