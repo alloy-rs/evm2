@@ -184,6 +184,8 @@ fn mainnet_parallel_replay_matches_sequential() {
     }
 }
 
+type FinalState = (BTreeMap<Address, AccountInfo>, BTreeMap<Address, BTreeMap<U256, U256>>);
+
 /// The accounts and nonzero storage slots a database holds, without the cache entries that only
 /// record a read of an absent account or an empty slot.
 fn final_state(database: &InMemoryDB) -> FinalState {
@@ -206,8 +208,6 @@ fn final_state(database: &InMemoryDB) -> FinalState {
         .collect();
     (accounts, storage)
 }
-
-type FinalState = (BTreeMap<Address, AccountInfo>, BTreeMap<Address, BTreeMap<U256, U256>>);
 
 /// The replay loops commit every block; a fixture that expects an invalid block
 /// must be rejected up front rather than replayed as if it were canonical.

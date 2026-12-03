@@ -33,7 +33,7 @@ use execution::{
 };
 
 #[cfg(feature = "std")]
-mod parallel;
+pub mod parallel;
 #[cfg(feature = "std")]
 pub use parallel::ParallelExecutionStats;
 

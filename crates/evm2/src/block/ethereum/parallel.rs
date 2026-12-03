@@ -36,11 +36,8 @@
 //! - Contracts such as wrapped ether or a pool manager hold a balance that many transactions change
 //!   but few read. A transaction that only credits an account, or debits it after checking that it
 //!   covers the debit, does not depend on the exact balance: the state records which balances
-//!   execution read exactly (see [`State::set_track_balance_reads`]), and an earlier change to any
-//!   other balance leaves the execution valid. Its own change is then applied as a delta over the
-//!   balance earlier transactions left.
-//!
-//! [`State::set_track_balance_reads`]: crate::evm::State::set_track_balance_reads
+//!   execution read exactly, and an earlier change to any other balance leaves the execution valid.
+//!   Its own change is then applied as a delta over the balance earlier transactions left.
 
 use super::{
     EthBlockExecutor, EthTransactionResultWithState,
@@ -71,7 +68,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence},
 };
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Mutex, RwLock},
     thread::Thread,
 };
@@ -156,6 +153,9 @@ where
         let workers = threads.get().min(txs.len());
         let results = Results::new(workers, txs.len());
         std::thread::scope(|scope| {
+            // Workers wait for the committer when they are done: stop them when this scope ends,
+            // even if the committer panics or a worker cannot be spawned.
+            let _stop = StopOnDrop(&abort);
             for _ in 0..workers {
                 scope.spawn(|| {
                     run_worker(
@@ -169,12 +169,7 @@ where
                     );
                 });
             }
-            // Workers wait for the committer when they are done, so stop them even if it panics.
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                self.commit_in_order(&store, &evm_txs, &txs, &results, &mut stats)
-            }));
-            abort.store(true, Ordering::Relaxed);
-            result.unwrap_or_else(|panic| resume_unwind(panic))
+            self.commit_in_order(&store, &evm_txs, &txs, &results, &mut stats)
         })?;
         Ok(stats)
     }
@@ -192,7 +187,7 @@ where
             let Speculative { outcome, reward, mut reads, writes } =
                 results.take(index).expect("parallel execution workers exited without a result");
             let tx = tx.borrow();
-            let version = version(index);
+            let version = tx_version(index);
 
             self.set_transaction_block_access_index();
             self.validate_transaction_gas_limit(tx.gas_limit())?;
@@ -222,8 +217,7 @@ where
                     stats.reexecuted += 1;
                     let result = execute_transaction_without_commit(&mut self.evm, evm_tx)
                         .map_err(|error| map_transaction_error(error, *tx.tx_hash()))?;
-                    let mut committed = Vec::new();
-                    store.publish(version, &result.pending_state, &mut committed);
+                    let committed = store.publish(version, &result.pending_state);
                     store.unpublish_except(version, &writes, &committed);
                     // Later results may have read the stale writes: have idle workers check
                     // them again.
@@ -329,7 +323,7 @@ fn credit_reward(
 /// Returns the multi-version store version holding the writes of the transaction at `index`.
 /// Version 0 is the state before the first transaction.
 #[inline]
-fn version(index: usize) -> u32 {
+fn tx_version(index: usize) -> u32 {
     u32::try_from(index + 1).expect("block has fewer than 2^32 transactions")
 }
 
@@ -413,7 +407,7 @@ fn run_worker<T, F, H>(
         }
         let mut stop = false;
         results.update(index, |speculative| {
-            let version = version(index);
+            let version = tx_version(index);
             if let Some(outcome) = &speculative.outcome
                 && speculative.reads.validate_at(
                     store,
@@ -455,7 +449,7 @@ where
     T: EvmTypes<Tx: Typed2718>,
     H: Fn(usize, TxStateChanges<'_>),
 {
-    let version = version(index);
+    let version = tx_version(index);
     // Values cached at the previous transaction's version are stale; code is content-addressed
     // and stays valid.
     let cache = &mut evm.overlay_db_mut().cache;
@@ -473,7 +467,7 @@ where
     let outcome = executed.ok()?;
     let mut writes = Vec::new();
     if let Some(outcome) = &outcome {
-        store.publish(version, &outcome.pending_state, &mut writes);
+        writes = store.publish(version, &outcome.pending_state);
         on_speculative(index, outcome.pending_state.changes());
     }
     Some(Speculative { outcome, reward: evm.deferred_beneficiary_reward(), reads, writes })
@@ -494,7 +488,9 @@ struct Speculative<T: EvmTypes> {
 /// The values one speculative execution read.
 #[derive(Debug, Default)]
 struct ReadSet {
+    /// Each account read, as served, and with a zero code hash mapped to the empty one.
     accounts: Vec<(Address, Option<AccountInfo>)>,
+    /// Each storage slot read: the account, the key and the value.
     storage: Vec<(Address, Word, Word)>,
     /// Accounts whose committed balance differs from the one read, which the execution did not
     /// read exactly: the balance read and the committed one, filled by [`Self::validate`].
@@ -548,9 +544,7 @@ impl ReadSet {
         }
         Ok(true)
     }
-}
 
-impl ReadSet {
     /// Returns whether every read still sees the same value in `store` at `version`: the latest
     /// writes of earlier transactions, committed or speculative.
     fn validate_at<B: DynDatabaseRef + Sync + ?Sized>(
@@ -621,10 +615,15 @@ struct MvStore<'s, B: ?Sized> {
     initial: Cache,
     /// Backing database beneath the overlay.
     base: &'s B,
+    /// Account versions, sharded by address.
     accounts: Box<[CachePadded<AccountShard>]>,
+    /// Storage slot versions, sharded by address and key.
     storage: Box<[CachePadded<StorageShard>]>,
+    /// The versions at which each account's storage was wiped.
     wipes: RwLock<AddressMap<BTreeSet<u32>>>,
+    /// Whether any wipe was published, so reads skip the lock of `wipes` until one is.
     has_wipes: AtomicBool,
+    /// Code deployed in the block, by hash.
     contracts: RwLock<B256Map<Bytecode>>,
 }
 
@@ -727,14 +726,14 @@ impl<'s, B: DynDatabaseRef + Sync + ?Sized> MvStore<'s, B> {
     }
 
     /// Publishes a transaction's writes at `version`, as [`CacheDB`](crate::evm::CacheDB) commits
-    /// them, and appends the keys written to `writes`.
-    fn publish(&self, version: u32, pending: &PendingState, writes: &mut Vec<WriteKey>) {
+    /// them, and returns the keys written.
+    fn publish(&self, version: u32, pending: &PendingState) -> Vec<WriteKey> {
+        let mut writes = Vec::new();
         for (&address, account) in &pending.accounts {
             let storage = &account.storage;
-            let mut wiped = storage.wiped || account.discards_storage();
-            if account.is_changed() && account.present.is_none() {
-                wiped = true;
-            }
+            let wiped = storage.wiped
+                || account.discards_storage()
+                || (account.is_changed() && account.present.is_none());
             if wiped {
                 self.has_wipes.store(true, Ordering::Release);
                 self.wipes
@@ -762,6 +761,7 @@ impl<'s, B: DynDatabaseRef + Sync + ?Sized> MvStore<'s, B> {
                 writes.push(WriteKey::Account(address));
             }
         }
+        writes
     }
 
     /// Removes the writes a speculative execution published at `version`.
@@ -940,6 +940,15 @@ struct ResultSlot<S> {
 impl<S> Default for ResultSlot<S> {
     fn default() -> Self {
         Self { ready: AtomicBool::new(false), value: Mutex::new(None) }
+    }
+}
+
+/// Stops the block when dropped.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 

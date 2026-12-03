@@ -208,6 +208,7 @@ pub(crate) struct BalanceReads {
 }
 
 impl BalanceReads {
+    /// Forgets every recorded read.
     pub(crate) fn clear(&mut self) {
         self.observed.clear();
         self.floors.clear();

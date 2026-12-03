@@ -133,7 +133,7 @@ use crate::{
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec, vec::Vec};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip2718::Typed2718;
-use alloy_primitives::{Address, B256, Bytes, Log, U256};
+use alloy_primitives::{Address, B256, Bytes, Log};
 use core::ptr::NonNull;
 #[cfg(feature = "async")]
 use core::{any::TypeId, future::Future};
@@ -240,7 +240,7 @@ pub struct Evm<'a, T: EvmTypesHost> {
     /// beneficiary reward instead of crediting it.
     defers_beneficiary_reward: bool,
     /// The reward the last settlement withheld.
-    deferred_beneficiary_reward: Option<U256>,
+    deferred_beneficiary_reward: Option<Word>,
     #[derive_where(skip)]
     interpreter_runner: Option<Arc<dyn InterpreterRunner<T>>>,
     /// Whether `interpreter_runner` is set and supports `execution_config`.
@@ -1194,14 +1194,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// or `None` when it withheld none: deferral is off, or the transaction was settled without the
     /// default settlement or without a fee. See [`Self::set_defer_beneficiary_reward`].
     #[inline]
-    pub const fn deferred_beneficiary_reward(&self) -> Option<U256> {
+    pub const fn deferred_beneficiary_reward(&self) -> Option<Word> {
         self.deferred_beneficiary_reward
     }
 
     /// Records the beneficiary reward withheld by the default gas settlement. Returns `false` when
     /// deferral is off and the caller must credit the beneficiary.
     #[inline]
-    pub(crate) const fn defer_beneficiary_reward(&mut self, reward: U256) -> bool {
+    pub(crate) const fn defer_beneficiary_reward(&mut self, reward: Word) -> bool {
         if self.defers_beneficiary_reward {
             self.deferred_beneficiary_reward = Some(reward);
         }

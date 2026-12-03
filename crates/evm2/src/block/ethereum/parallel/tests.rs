@@ -9,14 +9,13 @@ use crate::{
     ethereum::ethereum_tx_registry,
     evm::{BEACON_ROOTS_ADDRESS, EmptyDB, HISTORY_STORAGE_ADDRESS, InMemoryDB},
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec};
 use alloy_consensus::{
     EthereumTxEnvelope, ReceiptEnvelope, SignableTransaction, TxEip4844, TxLegacy,
     constants::ETH_TO_WEI,
 };
 use alloy_eips::{eip2935::HISTORY_STORAGE_CODE, eip4788::BEACON_ROOTS_CODE};
 use alloy_primitives::{Bytes, Signature, TxKind, U256};
-use std::sync::Mutex;
 
 type Tx = Recovered<EthereumTxEnvelope<TxEip4844>>;
 type Updates = Arc<Mutex<Vec<StateUpdate>>>;
@@ -215,6 +214,10 @@ fn assert_matches_sequential(
 struct Rng(u64);
 
 impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -231,7 +234,7 @@ impl Rng {
 /// beneficiary reads and transfers, contract creations, calls into contracts created earlier in
 /// the block, and contracts that self-destruct in their creating transaction.
 fn random_block(seed: u64, len: usize) -> Vec<Tx> {
-    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut rng = Rng::new(seed);
     let mut nonces = [0u64; ACCOUNTS as usize];
     let mut created = Vec::new();
     let mut counter_init = vec![0x69];
@@ -245,19 +248,20 @@ fn random_block(seed: u64, len: usize) -> Vec<Tx> {
             nonces[sender as usize] += 1;
             let gas_price = [0, 1, 2, 7][rng.below(4) as usize];
             let to_user = user(rng.below(ACCOUNTS as u64) as u8);
-            let call = |to| TxKind::Call(to);
             match rng.below(11) {
-                0 | 1 => tx(from, nonce, call(to_user), 1 + rng.below(1000), gas_price, vec![]),
-                2 => tx(from, nonce, call(COUNTER), 0, gas_price, vec![]),
-                3 => tx(from, nonce, call(WRITER), 0, gas_price, vec![]),
-                4 => tx(from, nonce, call(COINBASE_READER), 0, gas_price, vec![]),
+                0 | 1 => {
+                    tx(from, nonce, TxKind::Call(to_user), 1 + rng.below(1000), gas_price, vec![])
+                }
+                2 => tx(from, nonce, TxKind::Call(COUNTER), 0, gas_price, vec![]),
+                3 => tx(from, nonce, TxKind::Call(WRITER), 0, gas_price, vec![]),
+                4 => tx(from, nonce, TxKind::Call(COINBASE_READER), 0, gas_price, vec![]),
                 5 => {
                     created.push(from.create(nonce));
                     tx(from, nonce, TxKind::Create, 0, gas_price, counter_init.clone())
                 }
                 6 if !created.is_empty() => {
                     let target = created[rng.below(created.len() as u64) as usize];
-                    tx(from, nonce, call(target), 0, gas_price, vec![])
+                    tx(from, nonce, TxKind::Call(target), 0, gas_price, vec![])
                 }
                 7 => {
                     let mut init = vec![0x73];
@@ -265,9 +269,9 @@ fn random_block(seed: u64, len: usize) -> Vec<Tx> {
                     init.push(0xff);
                     tx(from, nonce, TxKind::Create, 5, gas_price, init)
                 }
-                9 => tx(from, nonce, call(BALANCE_READER), 0, gas_price, vec![]),
-                10 => tx(from, nonce, call(SPENDER), rng.below(2), gas_price, vec![]),
-                _ => tx(from, nonce, call(BENEFICIARY), 1, gas_price, vec![]),
+                9 => tx(from, nonce, TxKind::Call(BALANCE_READER), 0, gas_price, vec![]),
+                10 => tx(from, nonce, TxKind::Call(SPENDER), rng.below(2), gas_price, vec![]),
+                _ => tx(from, nonce, TxKind::Call(BENEFICIARY), 1, gas_price, vec![]),
             }
         })
         .collect()
@@ -350,7 +354,7 @@ fn balance_reads_of_credited_accounts_match_sequential() {
     // balance, and value sent from a contract that runs out of balance.
     let mut reexecuted = 0;
     for seed in 0..30_u64 {
-        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut rng = Rng::new(seed);
         let mut nonces = [0u64; ACCOUNTS as usize];
         let txs: Vec<_> = (0..96)
             .map(|_| {

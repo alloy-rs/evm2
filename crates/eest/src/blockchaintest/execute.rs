@@ -642,8 +642,9 @@ fn execute_block<'a>(
                     }
                 }
             }
+            let (tx_envs, txs): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
             let parallel_result = executor.execute_transactions_parallel(
-                decoded.iter().map(|(tx_env, tx)| (tx_env.clone(), tx)),
+                tx_envs.into_iter().zip(&txs),
                 shared,
                 |database| {
                     let mut evm = Evm::<BaseEvmTypes>::new(
@@ -694,7 +695,7 @@ fn execute_block<'a>(
                 });
             }
         }
-        let sequential = if parallel_threads.is_some() { &[][..] } else { &transactions[..] };
+        let sequential = if parallel_threads.is_some() { &[] } else { transactions };
         for (transaction_index, raw_tx) in sequential.iter().enumerate() {
             hook.transaction_started(TransactionStarted {
                 block_index,

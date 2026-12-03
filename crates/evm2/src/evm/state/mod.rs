@@ -579,6 +579,7 @@ impl<'a> State<'a> {
             storage_pool,
             transient_storage,
             inner: StateInner { prewarm_set, journal, logs, database: _ },
+            balance_reads,
             ..
         } = self;
         for account in accounts.values_mut() {
@@ -589,7 +590,7 @@ impl<'a> State<'a> {
         prewarm_set.clear();
         journal.clear();
         logs.clear();
-        self.balance_reads.clear();
+        balance_reads.clear();
     }
 
     /// Loads an account without skipping cold accesses.
@@ -774,30 +775,15 @@ impl<'a> State<'a> {
             return Ok(true);
         }
 
-        if from == to {
-            let (original, balance, covered) = {
-                let mut account = self.account(from)?;
-                let (original, balance) =
-                    (account.original().map(|info| info.balance), account.balance());
-                let covered = balance >= *value;
-                if covered {
-                    account.touch();
-                }
-                (original, balance, covered)
-            };
-            self.record_balance_check(from, original, balance, value, covered);
-            return Ok(covered);
-        }
-
         let (original, balance, covered) = {
             let mut from_account = self.account(from)?;
             let original = from_account.original().map(|info| info.balance);
             let balance = from_account.balance();
             let covered = balance >= *value;
             if covered {
-                // `set_balance` touches the account, matching the touch the prior `transfer`
-                // performed.
-                from_account.set_balance(balance - *value);
+                if from != to {
+                    from_account.set_balance(balance - *value);
+                }
                 from_account.touch();
             }
             (original, balance, covered)
@@ -805,6 +791,9 @@ impl<'a> State<'a> {
         self.record_balance_check(from, original, balance, value, covered);
         if !covered {
             return Ok(false);
+        }
+        if from == to {
+            return Ok(true);
         }
         {
             let mut to_account = self.account(to)?;
