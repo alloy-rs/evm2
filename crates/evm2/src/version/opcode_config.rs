@@ -176,7 +176,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
 
     /// Returns the run with the top stack word held apart of the instruction for `opcode`, if it
     /// has one.
-    #[cfg(feature = "tos")]
+    #[cfg(all(tco, feature = "tos"))]
     #[inline(always)]
     pub(crate) const fn instruction_tos(&self, opcode: u8) -> Option<TosImplFn<T>> {
         self.instruction_impls.tos[opcode as usize]
