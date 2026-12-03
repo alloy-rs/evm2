@@ -51,6 +51,9 @@ pub(crate) enum JobPhase {
     Failed,
 }
 
+/// The least time between two sweeps that only the memory budget causes.
+const BUDGET_SWEEP_GAP: Duration = Duration::from_millis(50);
+
 /// The map of keys that are not resident but have a compile request in some phase.
 pub(crate) type JobMap = DashMap<RuntimeCacheKey, JobPhase, DefaultHashBuilder>;
 
@@ -248,6 +251,8 @@ struct BackendState {
     failed: VecDeque<(RuntimeCacheKey, Instant)>,
     /// Whether the helper process is stopped.
     paused: bool,
+    /// The last time that a sweep ran while the code was over its budget.
+    last_budget_sweep: Instant,
     /// Monotonically increasing generation counter, bumped on clear/invalidation.
     generation: u64,
     /// Last time an eviction sweep was run.
@@ -728,11 +733,17 @@ impl BackendState {
         let interval_elapsed = self.last_sweep.elapsed() >= self.tier.eviction_sweep_interval;
         let budget = self.tier.code_cache_bytes;
         let over_budget = budget > 0 && jit_total_bytes() > budget;
-        if !interval_elapsed && !over_budget {
+        // Programs that a slot holds stay over the budget when evicted, so a sweep for the budget
+        // alone waits, instead of scanning the maps after every command.
+        let budget_due = over_budget && self.last_budget_sweep.elapsed() >= BUDGET_SWEEP_GAP;
+        if !interval_elapsed && !budget_due {
             return;
         }
 
         let now = Instant::now();
+        if over_budget {
+            self.last_budget_sweep = now;
+        }
         if interval_elapsed {
             self.last_sweep = now;
             // Runners store the epoch into the programs they run, so a program that no frame ran
@@ -911,6 +922,7 @@ pub(crate) fn run(
         pending_jobs: 0,
         failed: VecDeque::new(),
         paused: false,
+        last_budget_sweep: now,
         generation: 0,
         last_sweep: now,
     };
@@ -983,6 +995,7 @@ mod notifier_tests {
             pending_jobs: 0,
             failed: VecDeque::new(),
             paused: false,
+            last_budget_sweep: Instant::now(),
             generation: 0,
             last_sweep: Instant::now(),
         }
