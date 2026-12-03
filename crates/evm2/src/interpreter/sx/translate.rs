@@ -1,6 +1,6 @@
 //! Translation of legacy bytecode to superinstructions.
 
-use super::patterns::{PATTERNS, Sx, instruction_len};
+use super::patterns::{ALL, Sx, instruction_len};
 use crate::{OpcodeSet, interpreter::op};
 use alloc::{boxed::Box, vec::Vec};
 
@@ -72,12 +72,12 @@ const fn key(hash_a: u8, hash_b: u8, second: u8) -> usize {
 const HAS_TARGET: u32 = 1 << 16;
 
 /// For each slot whose pattern jumps to a constant: the offset of the target's PUSH immediate, and
-/// its size << 8.
+/// its size << 8, which is that of the pattern and not of its PUSH1 variant.
 const TARGETS: [u16; 256] = {
     let mut targets = [0; 256];
     let mut i = 0;
-    while i < PATTERNS.len() {
-        let sx = PATTERNS[i];
+    while i < ALL.len() {
+        let sx = ALL[i];
         if let Some(n) = sx.static_jump() {
             targets[sx.slot as usize] = (sx.offsets()[sx.len() - 2] + 1) as u16 | (n as u16) << 8;
         }
@@ -90,11 +90,9 @@ const TARGETS: [u16; 256] = {
 const BLOCKS: usize = {
     let mut n = 2;
     let mut i = 0;
-    while i < PATTERNS.len() {
+    while i < ALL.len() {
         let mut j = 0;
-        while j < i
-            && !(PATTERNS[j].op(0) == PATTERNS[i].op(0) && PATTERNS[j].op(1) == PATTERNS[i].op(1))
-        {
+        while j < i && !(ALL[j].op(0) == ALL[i].op(0) && ALL[j].op(1) == ALL[i].op(1)) {
             j += 1;
         }
         if j == i {
@@ -219,10 +217,10 @@ impl Matcher {
         };
         let mut slots = OpcodeSet::EMPTY;
         let mut i = 0;
-        while i < PATTERNS.len() {
-            if ops.is_active(PATTERNS[i]) {
-                slots.insert(PATTERNS[i].slot);
-                m.hash_b[PATTERNS[i].slot as usize] = HASH_SLOT;
+        while i < ALL.len() {
+            if ops.is_active(ALL[i]) {
+                slots.insert(ALL[i].slot);
+                m.hash_b[ALL[i].slot as usize] = HASH_SLOT;
                 m.active = true;
             }
             i += 1;
@@ -251,8 +249,8 @@ impl Matcher {
         let (mut blocks, mut len) = (1, 8);
         while len >= 2 {
             let mut i = 0;
-            while i < PATTERNS.len() {
-                let sx = PATTERNS[i];
+            while i < ALL.len() {
+                let sx = ALL[i];
                 i += 1;
                 if sx.len() != len || !ops.is_active(sx) {
                     continue;
@@ -348,9 +346,10 @@ fn translate_using(
     let mut out: Box<[u8]> = code.into();
     for at in pass(code, fast, matcher, &mut out) {
         let at = at as usize;
-        let target = TARGETS[out[at] as usize] as usize;
-        let imm = at + (target & 0xFF);
-        if !valid_target(&code[imm..imm + (target >> 8)], len, jumpdests) {
+        let imm = at + (TARGETS[out[at] as usize] & 0xFF) as usize;
+        // The PUSH before the immediate gives its size, which a variant changes.
+        let n = (code[imm - 1] - op::PUSH0) as usize;
+        if !valid_target(&code[imm..imm + n], len, jumpdests) {
             out[at] = code[at];
         }
     }
@@ -515,7 +514,7 @@ mod tests {
         let mut out = code.to_vec();
         let mut pc = 0;
         while pc < len {
-            let active = PATTERNS.iter().copied().filter(|sx| ops.is_active(*sx));
+            let active = ALL.iter().copied().filter(|sx| ops.is_active(*sx));
             if active.clone().any(|sx| sx.slot == code[pc]) {
                 out[pc] = filler;
                 pc += 1;
@@ -540,8 +539,8 @@ mod tests {
 
     #[test]
     fn pair_keys_are_distinct() {
-        for (i, p) in PATTERNS.iter().enumerate() {
-            for q in &PATTERNS[..i] {
+        for (i, p) in ALL.iter().enumerate() {
+            for q in &ALL[..i] {
                 if (p.op(0), p.op(1)) != (q.op(0), q.op(1)) {
                     let (pa, pb) = hashes(p.op(0));
                     let (qa, qb) = hashes(q.op(0));
@@ -588,7 +587,7 @@ mod tests {
         use op::*;
         // EIP-8024's DUPN, SWAPN and EXCHANGE, defined even if hooked, so not fusable.
         let ops = Ops { free: without(prague().free, &[DUPN, SWAPN, EXCHANGE]), ..prague() };
-        assert!(PATTERNS.iter().all(|sx| !ops.is_active(*sx)));
+        assert!(ALL.iter().all(|sx| !ops.is_active(*sx)));
         let (padded, out) = translated(&[PUSH2, 0, 4, JUMPI, JUMPDEST], ops);
         assert_eq!(&out[..], &padded[..]);
     }
@@ -603,7 +602,7 @@ mod tests {
             s
         };
         let alphabet: Vec<u8> =
-            PATTERNS.iter().flat_map(|p| (0..p.len()).map(move |i| p.op(i))).collect();
+            ALL.iter().flat_map(|p| (0..p.len()).map(move |i| p.op(i))).collect();
         let mut random = |n: usize| -> Vec<u8> {
             (0..n)
                 .map(|_| {

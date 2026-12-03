@@ -240,24 +240,88 @@ pub(crate) const PATTERNS: [Sx; 105] = patterns![
     [EQ PUSH2 JUMPI],
     [JUMPDEST PUSH1 MLOAD],
     [SLT PUSH2 JUMPI],
-    // A third pass, for the remaining undefined opcodes, with five of its patterns replaced by
-    // jumps to PUSH1 targets, which code shorter than 256 bytes uses where longer code uses PUSH2.
+    // A third pass, for the remaining undefined opcodes, with two of its patterns replaced by jumps
+    // to PUSH1 targets, which code shorter than 256 bytes uses: see also [`VARIANT_PARENTS`].
     [DUP2 DUP2],
     [JUMPDEST PUSH2 JUMP],
     [JUMPDEST PUSH1 PUSH1 PUSH1 SHL SUB],
     [CALLDATALOAD PUSH1 SHR],
     [PUSH1 PUSH1 MSTORE CALLVALUE DUP1 ISZERO PUSH2 JUMPI],
-    [ISZERO PUSH1 JUMPI],
-    [JUMPDEST SWAP2 SWAP1],
     [PUSH1 JUMPI],
-    [PUSH1 JUMP],
+    [JUMPDEST SWAP2 SWAP1],
+    [PUSH1 DUP3 DUP5 SUB SLT ISZERO PUSH2 JUMPI],
+    [DUP2 ADD SWAP1 PUSH2 SWAP2 SWAP1 PUSH2 JUMP],
     [ADD MSTORE],
-    [DUP1 PUSH4 EQ PUSH1 JUMPI],
-    [LT ISZERO PUSH1 JUMPI],
+    [PUSH1 JUMP],
+    [JUMPDEST DUP1 DUP3 ADD DUP1 DUP3],
     [DUP2 MLOAD],
     [PUSH1 PUSH1 PUSH1 SHL SUB AND],
     [DUP1 CALLDATALOAD],
 ];
+
+/// Patterns that end in a jump to a PUSH2 constant and also run, under the same slot, when the
+/// constant is a PUSH1: code shorter than 256 bytes pushes its jump targets with PUSH1. The
+/// superinstruction reads the size of that PUSH from the code, so it cannot be the first opcode,
+/// whose byte holds the slot; `PUSH1 JUMP(I)` have slots of their own.
+const VARIANT_PARENTS: [u64; 3] = {
+    use op::*;
+    [
+        pack(&[ISZERO, PUSH2, JUMPI]),
+        pack(&[DUP1, PUSH4, EQ, PUSH2, JUMPI]),
+        pack(&[LT, ISZERO, PUSH2, JUMPI]),
+    ]
+};
+
+/// Returns whether pattern `i` also runs with a PUSH1 target; see [`VARIANT_PARENTS`].
+pub(crate) const fn has_variant(i: usize) -> bool {
+    let sx = PATTERNS[i];
+    if !matches!(sx.static_jump(), Some(2)) || sx.len() < 3 {
+        return false;
+    }
+    let mut v = 0;
+    while v < VARIANT_PARENTS.len() {
+        if VARIANT_PARENTS[v] == sx.ops {
+            return true;
+        }
+        v += 1;
+    }
+    false
+}
+
+/// Number of patterns with a PUSH1 variant.
+const VARIANT_COUNT: usize = {
+    let mut n = 0;
+    let mut i = 0;
+    while i < PATTERNS.len() {
+        n += has_variant(i) as usize;
+        i += 1;
+    }
+    assert!(n == VARIANT_PARENTS.len(), "every variant has its pattern");
+    n
+};
+
+/// The sequences translation matches: [`PATTERNS`], then the PUSH1 variants of the patterns that
+/// have one, under their pattern's slot.
+pub(crate) const ALL: [Sx; PATTERNS.len() + VARIANT_COUNT] = {
+    let mut all = [Sx { slot: 0, ops: 0 }; PATTERNS.len() + VARIANT_COUNT];
+    let mut n = 0;
+    while n < PATTERNS.len() {
+        all[n] = PATTERNS[n];
+        n += 1;
+    }
+    let mut i = 0;
+    while i < PATTERNS.len() {
+        if has_variant(i) {
+            let sx = PATTERNS[i];
+            let push = sx.len() - 2;
+            let ops = sx.ops & !(0xFF << (8 * push)) | (op::PUSH1 as u64) << (8 * push);
+            all[n] = Sx { slot: sx.slot, ops };
+            n += 1;
+        }
+        i += 1;
+    }
+    all
+};
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -270,8 +334,8 @@ pub(super) mod tests {
 
     #[test]
     fn patterns_are_distinct() {
-        for (i, p) in PATTERNS.iter().enumerate() {
-            assert!(PATTERNS[..i].iter().all(|q| q.ops != p.ops), "duplicate pattern {i}");
+        for (i, p) in ALL.iter().enumerate() {
+            assert!(ALL[..i].iter().all(|q| q.ops != p.ops), "duplicate pattern {i}");
         }
     }
 
