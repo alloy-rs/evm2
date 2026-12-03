@@ -315,8 +315,14 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
 
     /// Discards the transaction state and returns the result.
     ///
-    /// Discarding does not mutate the accepted overlay and does not detach the transaction
-    /// overlay. This is the intended path for result-only execution such as `eth_call`.
+    /// Discarding does not apply the transaction's writes to the accepted overlay and does not
+    /// detach the transaction overlay. This is the intended path for result-only execution such as
+    /// `eth_call`.
+    ///
+    /// Database reads made during execution stay cached in the accepted overlay until
+    /// [`Evm::set_database`] or the EVM is dropped. To release them on a long-lived EVM, reset
+    /// [`Evm::overlay_db_mut`]'s [`cache`](super::CacheDB::cache) or call
+    /// [`Evm::set_database`]; both also drop accepted writes.
     pub fn discard(mut self) -> TxResult<T> {
         self.clear_pending_state();
         self.take_result()

@@ -672,7 +672,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// Returns the accepted-state overlay database.
     ///
     /// This cache contains state changes committed through transaction lifecycle methods or
-    /// [`Self::commit_source`]. The wrapped backing database is available through
+    /// [`Self::commit_source`], and every read that fell through to the backing database,
+    /// including reads made by discarded or failed transactions. Entries stay until
+    /// [`Self::set_database`] or drop. The wrapped backing database is available through
     /// [`Self::database`].
     #[inline]
     pub fn overlay_db(&self) -> &CacheDB<Box<dyn DynDatabase + 'a>> {
