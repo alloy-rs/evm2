@@ -818,6 +818,7 @@ pub(crate) fn pairing_check_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use blst::{
         blst_fp_inverse, blst_p1_add_or_double, blst_p1_cneg, blst_p1_generator, blst_p1_to_affine,
         blst_p2_add_or_double, blst_p2_cneg, blst_p2_generator, blst_p2_to_affine,
