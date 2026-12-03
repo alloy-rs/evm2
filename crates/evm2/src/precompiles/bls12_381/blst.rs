@@ -784,8 +784,8 @@ mod tests {
     use alloc::vec;
     use blst::{
         blst_fp_from_uint64, blst_fp_sqrt, blst_fp2_sqrt, blst_p1_add_or_double_affine,
-        blst_p1_cneg, blst_p1_generator, blst_p1_to_affine, blst_p2_add_or_double_affine,
-        blst_p2_cneg, blst_p2_generator, blst_p2_to_affine,
+        blst_p1_cneg, blst_p1_generator, blst_p2_add_or_double_affine, blst_p2_cneg,
+        blst_p2_generator,
     };
 
     fn fp_from_u64(value: u64) -> blst_fp {
