@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "evm2"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -2668,7 +2668,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-eest"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-inspectors"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "evm2",
  "evm2-jit-backend",
@@ -2734,7 +2734,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-backend"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "eyre",
  "ruint",
@@ -2742,11 +2742,11 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-build"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "evm2-jit-builtins"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -2758,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-codegen"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-primitives",
  "bitflags 2.13.2",
@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-context"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-llvm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -2808,7 +2808,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -2835,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "evm2-macros"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
