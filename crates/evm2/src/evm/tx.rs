@@ -330,9 +330,9 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
 
     /// Streams transaction changes into `sink`, then discards the transaction state.
     ///
-    /// This observes the same pending writes as [`Self::commit_with`], but does not mutate the
-    /// accepted overlay. If the sink returns an error, the executed handle is dropped, which
-    /// discards the transaction scratch.
+    /// This observes the same pending writes as [`Self::commit_with`], but does not apply them to
+    /// the accepted overlay. Reads stay cached there, as with [`Self::discard`]. If the sink
+    /// returns an error, the executed handle is dropped, which discards the transaction scratch.
     pub fn discard_with<S: StateChangeSink>(
         mut self,
         sink: &mut S,
