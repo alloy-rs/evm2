@@ -2,7 +2,6 @@
 
 mod account;
 mod block;
-mod deferred;
 #[cfg(feature = "account-ext")]
 mod extension;
 mod journal;
@@ -15,10 +14,6 @@ mod tracked;
 pub(crate) use account::Account;
 pub use account::{AccountFlags, AccountHandle, AccountInfo};
 pub use block::BlockStateAccumulator;
-#[cfg(all(feature = "std", feature = "block"))]
-pub(crate) use deferred::DeferredStorageStore;
-pub(crate) use deferred::{DeferredStorage, StorageDelta};
-pub use deferred::{DeferredStorageAccess, DeferredStorageOp};
 #[cfg(feature = "account-ext")]
 pub use extension::AccountExtension;
 pub use journal::{JournalEntry, StateCheckpoint};
@@ -65,9 +60,6 @@ pub struct State<'a> {
     transient_storage: StorageKeyMap<Word>,
     /// Inner state.
     inner: StateInner<'a>,
-    /// Whether the end of a transaction leaves its blind adds and deferred storage operations
-    /// unresolved. See [`Self::set_defer_storage_resolution`].
-    defer_storage_resolution: bool,
     /// Whether to record how the transaction depends on account balances. See
     /// [`Self::set_track_balance_reads`].
     track_balance_reads: bool,
@@ -88,7 +80,6 @@ pub struct StateSnapshot {
     prewarm_set: PrewarmSet,
     journal: Vec<JournalEntry>,
     logs: Vec<Log>,
-    deferred: DeferredStorage,
 }
 
 impl StateSnapshot {
@@ -108,9 +99,7 @@ impl StateSnapshot {
                 prewarm_set: self.prewarm_set,
                 journal: self.journal,
                 logs: self.logs,
-                deferred: self.deferred,
             },
-            defer_storage_resolution: false,
             track_balance_reads: false,
             balance_reads: BalanceReads::default(),
         }
@@ -136,7 +125,6 @@ impl State<'_> {
             prewarm_set: self.prewarm_set.clone(),
             journal: self.journal.clone(),
             logs: self.logs.clone(),
-            deferred: self.deferred.clone(),
         }
     }
 
@@ -169,9 +157,7 @@ impl State<'_> {
                 journal: Vec::new(),
                 logs: Vec::new(),
                 prewarm_set: PrewarmSet::new(),
-                deferred: DeferredStorage::default(),
             },
-            defer_storage_resolution: false,
             track_balance_reads: false,
             balance_reads: BalanceReads::default(),
         }
@@ -211,8 +197,6 @@ pub struct StateInner<'a> {
     logs: Vec<Log>,
     /// Pre-warmed set: precompiles, coinbase, and the EIP-2930 access list.
     prewarm_set: PrewarmSet,
-    /// Storage effects the current transaction deferred to its end.
-    deferred: DeferredStorage,
 }
 
 impl StateInner<'_> {
@@ -268,9 +252,7 @@ impl<'a> State<'a> {
                 journal: Vec::new(),
                 logs: Vec::new(),
                 prewarm_set: PrewarmSet::new(),
-                deferred: DeferredStorage::default(),
             },
-            defer_storage_resolution: false,
             track_balance_reads: false,
             balance_reads: BalanceReads::default(),
         }
@@ -442,8 +424,7 @@ impl<'a> State<'a> {
     ///
     /// This is a non-loading `&self` peek of the transaction overlay only: it does not consult the
     /// accepted overlay or backing database, so it returns `None` for a slot not touched this
-    /// transaction. Use [`Self::storage_slot_untracked`] to read through to the database. Pending
-    /// blind adds (see [`Self::storage_add`]) are not applied.
+    /// transaction. Use [`Self::storage_slot_untracked`] to read through to the database.
     #[inline]
     pub fn get_storage(&self, address: &Address, key: &Word) -> Option<Word> {
         self.accounts.get(address)?.storage.slots.get(key).map(|slot| slot.value.current)
@@ -597,7 +578,7 @@ impl<'a> State<'a> {
             accounts,
             storage_pool,
             transient_storage,
-            inner: StateInner { prewarm_set, journal, logs, deferred, database: _ },
+            inner: StateInner { prewarm_set, journal, logs, database: _ },
             ..
         } = self;
         for account in accounts.values_mut() {
@@ -608,7 +589,6 @@ impl<'a> State<'a> {
         prewarm_set.clear();
         journal.clear();
         logs.clear();
-        deferred.clear();
         self.balance_reads.clear();
     }
 
@@ -752,23 +732,16 @@ impl<'a> State<'a> {
     /// otherwise it reads the backing database directly without caching the result in the overlay.
     /// A slot of a wiped account, or of one whose creation discarded its old storage, that has not
     /// been loaded or written reads as zero, though an attached strict BAL must still cover it. Use
-    /// [`Self::storage`] when the slot should be loaded and preserved. Pending blind adds (see
-    /// [`Self::storage_add`]) are applied to the value returned.
+    /// [`Self::storage`] when the slot should be loaded and preserved.
     #[inline(never)]
     pub fn storage_slot_untracked(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        let deltas = &self.inner.deferred.deltas;
-        let delta = if deltas.is_empty() {
-            Word::ZERO
-        } else {
-            deltas.get(&StorageKey::new(*address, *key)).map_or(Word::ZERO, |pending| pending.delta)
-        };
         let account = self.accounts.get(address);
         if let Some(slot) = account.and_then(|account| account.storage.slots.get(key)) {
-            return Ok(slot.value.current.wrapping_add(delta));
+            return Ok(slot.value.current);
         }
         let reads_zero =
             account.is_some_and(|account| account.storage.wiped || account.discards_storage());
-        Ok(self.inner.read_unloaded_slot(address, key, reads_zero)?.wrapping_add(delta))
+        self.inner.read_unloaded_slot(address, key, reads_zero)
     }
 
     /// Returns an account's bytecode from the overlay or the backing database.
@@ -851,10 +824,6 @@ impl<'a> State<'a> {
         value: &Word,
         features: EvmFeatures,
     ) -> DbResult<Result<(), InstrStop>> {
-        // Creation discards the account's old storage, so apply pending blind adds to it first.
-        if !self.inner.deferred.deltas.is_empty() {
-            self.resolve_storage_deltas(|delta_address| delta_address == address, false)?;
-        }
         // TODO check order of operations, we could potentially simplify it and do a lot more with
         // only one hashmap lookup.
         let mut target = self.account(address)?;
@@ -987,22 +956,6 @@ impl<'a> State<'a> {
                 JournalEntry::StorageWarmed { address, key } => {
                     self.set_storage_warm(&address, key, false);
                 }
-                JournalEntry::StorageDeltaAdded { address, key, delta, warmed } => {
-                    // The pending entry stays: a slot read, incremented and written in a reverted
-                    // frame stays loaded too.
-                    let key = StorageKey::new(address, key);
-                    if let Some(pending) = self.inner.deferred.deltas.get_mut(&key) {
-                        pending.delta = pending.delta.wrapping_sub(delta);
-                        pending.warm &= !warmed;
-                    }
-                }
-                JournalEntry::StorageDeltaResolved { address, key, delta, warm } => {
-                    let key = StorageKey::new(address, key);
-                    self.inner.deferred.deltas.insert(key, StorageDelta { delta, warm });
-                }
-                JournalEntry::StorageOpDeferred => {
-                    self.inner.deferred.ops.pop();
-                }
             }
         }
     }
@@ -1049,15 +1002,6 @@ impl<'a> State<'a> {
             {
                 finalize.push(address);
             }
-        }
-
-        // Deferred storage resolves before accounts are deleted, as the read-add-writes it stands
-        // for would have. Left for the caller, it would land after the deletions instead.
-        let deferred = self.inner.deferred.is_pending();
-        if deferred
-            && (!self.defer_storage_resolution || !destroyed.is_empty() || !finalize.is_empty())
-        {
-            self.resolve_deferred_storage()?;
         }
 
         let eip8246 = version.feature(EvmFeatures::EIP8246);
@@ -1107,7 +1051,6 @@ impl<'a> State<'a> {
     pub(crate) fn take_pending_state(&mut self) -> PendingState {
         PendingState {
             accounts: mem::take(&mut self.accounts),
-            deferred: mem::take(&mut self.inner.deferred),
             balance_reads: mem::take(&mut self.balance_reads),
         }
     }
@@ -1126,7 +1069,6 @@ impl<'a> State<'a> {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
         self.accounts = pending.accounts;
-        self.inner.deferred = pending.deferred;
         self.balance_reads = pending.balance_reads;
     }
 
@@ -1136,12 +1078,6 @@ impl<'a> State<'a> {
     /// transaction account/storage layers. It does not take logs or write to the wrapped backing
     /// database.
     pub fn commit_transaction(&mut self) {
-        debug_assert!(
-            !self.inner.deferred.is_pending(),
-            "deferred storage must be resolved before the transaction commits"
-        );
-        self.inner.deferred.clear();
-        self.balance_reads.clear();
         // The transaction overlay is folded into the accepted-overlay database directly, without
         // detaching it.
         self.inner.database.commit(&self.accounts);
@@ -1149,60 +1085,6 @@ impl<'a> State<'a> {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
         self.accounts.clear();
-    }
-
-    /// Adds `delta` to a persistent storage slot, wrapping, without reading it: a commutative
-    /// "blind add" for accumulators that every transaction updates but none reads, such as a fee
-    /// collector's balance. Returns whether the slot access was cold for EIP-2929 gas accounting,
-    /// and warms the slot.
-    ///
-    /// The transaction's result is exactly that of loading the slot, adding `delta` and writing
-    /// the sum: the slot's final value, the reported changes and the block access list are the
-    /// same. Its account is loaded like any slot's. A slot not loaded yet stays unloaded, with the
-    /// add pending, until it is next accessed, which loads it and applies its pending adds, or
-    /// until the transaction ends, which does so for every pending slot. The value is therefore
-    /// read only if the transaction reads the slot itself, and parallel block execution can leave
-    /// the add for the transaction's commit (see [`Self::set_defer_storage_resolution`]), so
-    /// transactions that only add to one slot do not conflict.
-    ///
-    /// Callers must charge gas that does not depend on the slot's value, or the value would have
-    /// to be read: the cold or warm access cost from the returned flag plus a fixed write cost, and
-    /// no refund, rather than `SSTORE`'s value-dependent schedule.
-    pub fn storage_add(&mut self, address: &Address, key: Word, delta: Word) -> DbResult<bool> {
-        self.storage(address)?.add(key, delta)
-    }
-
-    /// Defers a storage operation to the end of the current transaction. See
-    /// [`DeferredStorageOp`].
-    ///
-    /// Operations run in the order they were deferred, after the transaction's blind adds resolve
-    /// and before its accounts are finalized. Reverting the frame that deferred one drops it.
-    pub fn defer_storage_op(&mut self, op: DeferredStorageOp) {
-        self.inner.deferred.ops.push(op);
-        self.inner.push_journal(|| JournalEntry::StorageOpDeferred);
-    }
-
-    /// Sets whether the end of a transaction leaves its pending blind adds (see
-    /// [`Self::storage_add`]) and deferred storage operations (see [`Self::defer_storage_op`])
-    /// unresolved in its detached [`PendingState`] instead of resolving them against this state.
-    ///
-    /// Parallel block execution turns this on for its workers, which execute over speculative
-    /// state, and resolves each transaction's deferred storage with [`Self::resolve_pending_state`]
-    /// when it commits, against the state of every transaction before it. A transaction that
-    /// deletes accounts still resolves its deferred storage itself. Its pending state must be
-    /// resolved before it is committed.
-    ///
-    /// Defaults to `false`.
-    #[inline]
-    pub const fn set_defer_storage_resolution(&mut self, defer: bool) {
-        self.defer_storage_resolution = defer;
-    }
-
-    /// Returns whether a transaction's end leaves its deferred storage unresolved. See
-    /// [`Self::set_defer_storage_resolution`].
-    #[inline]
-    pub const fn defers_storage_resolution(&self) -> bool {
-        self.defer_storage_resolution
     }
 
     /// Sets whether to record how each transaction depends on account balances: the accounts
@@ -1251,64 +1133,6 @@ impl<'a> State<'a> {
         } else {
             self.balance_reads.observed.insert(*address);
         }
-    }
-
-    /// Resolves the deferred storage that `pending`, detached from a transaction executed with
-    /// [`Self::set_defer_storage_resolution`], left unresolved, against this state, as the end of
-    /// that transaction would have against it.
-    ///
-    /// Call it between transactions, on the state the transaction is to commit on.
-    pub fn resolve_pending_state(&mut self, pending: &mut PendingState) -> DbResult<()> {
-        if !pending.deferred.is_pending() {
-            return Ok(());
-        }
-        let journal_len = self.inner.journal.len();
-        self.set_pending_state(mem::take(pending));
-        let result = self.resolve_deferred_storage();
-        *pending = self.take_pending_state();
-        self.inner.journal.truncate(journal_len);
-        result
-    }
-
-    /// Returns whether a storage slot is loaded in the transaction overlay.
-    #[inline]
-    pub(crate) fn is_storage_loaded(&self, address: &Address, key: &Word) -> bool {
-        self.accounts.get(address).is_some_and(|account| account.storage.slots.contains_key(key))
-    }
-
-    /// Applies every pending blind add and runs the deferred storage operations, recording the
-    /// slots this loads.
-    fn resolve_deferred_storage(&mut self) -> DbResult<()> {
-        self.resolve_storage_deltas(|_| true, true)?;
-        for op in mem::take(&mut self.inner.deferred.ops) {
-            op.run(self)?;
-        }
-        Ok(())
-    }
-
-    /// Applies the pending blind adds of the accounts `filter` selects by loading their slots.
-    /// With `record`, the slots this loads are recorded as resolved at the transaction's end.
-    fn resolve_storage_deltas(
-        &mut self,
-        filter: impl Fn(&Address) -> bool,
-        record: bool,
-    ) -> DbResult<()> {
-        let keys = self
-            .inner
-            .deferred
-            .deltas
-            .keys()
-            .filter(|key| filter(&key.address()))
-            .copied()
-            .collect::<Vec<_>>();
-        for key in keys {
-            let (address, key) = (key.address(), key.key());
-            if record && !self.is_storage_loaded(&address, &key) {
-                self.inner.deferred.resolved.push((address, key));
-            }
-            self.storage_slot(&address, key)?;
-        }
-        Ok(())
     }
 }
 

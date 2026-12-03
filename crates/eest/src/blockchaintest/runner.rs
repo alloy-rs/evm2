@@ -9,9 +9,13 @@ use crate::{
 };
 use libtest_mimic::Failed;
 use std::{
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
 };
+
+/// Worker threads of the parallel suite.
+const PARALLEL_TEST_THREADS: usize = 4;
 
 /// Runs the cargo-nextest blockchain test harness.
 pub fn run() -> ExitCode {
@@ -21,7 +25,7 @@ pub fn run() -> ExitCode {
 pub(crate) fn suites() -> Vec<TestSuite> {
     #[cfg(feature = "jit")]
     {
-        let mut suites = vec![suite()];
+        let mut suites = vec![suite(), parallel_suite()];
         suites.push(TestSuite {
             name: "blockchain_tests::jit",
             roots: compiled_roots(blockchain_test_roots(), CompiledMode::Jit),
@@ -43,7 +47,7 @@ pub(crate) fn suites() -> Vec<TestSuite> {
 
     #[cfg(not(feature = "jit"))]
     {
-        vec![suite()]
+        vec![suite(), parallel_suite()]
     }
 }
 
@@ -54,6 +58,23 @@ pub(crate) fn suite() -> TestSuite {
         should_descend,
         should_ignore,
         run_file,
+        run_files: None,
+    }
+}
+
+/// Executes every block's transactions in parallel, which must reach the fixture's roots like
+/// sequential execution does.
+fn parallel_suite() -> TestSuite {
+    let mut roots = blockchain_test_roots();
+    for root in &mut roots {
+        root.name.push_str("::parallel");
+    }
+    TestSuite {
+        name: "blockchain_tests::parallel",
+        roots,
+        should_descend,
+        should_ignore,
+        run_file: run_file_parallel,
         run_files: None,
     }
 }
@@ -69,6 +90,20 @@ fn run_file_with_mode(path: PathBuf, mode: ExecutionMode) -> Result<(), Failed> 
             mode,
             compare_state_root: true,
             compare_receipt_root: true,
+            ..Default::default()
+        },
+    )
+    .map(|_| ())
+    .map_err(|err| err.to_string().into())
+}
+
+fn run_file_parallel(path: PathBuf) -> Result<(), Failed> {
+    execute_test_suite(
+        &path,
+        ExecuteConfig {
+            compare_state_root: true,
+            compare_receipt_root: true,
+            parallel_threads: NonZeroUsize::new(PARALLEL_TEST_THREADS),
             ..Default::default()
         },
     )

@@ -4,15 +4,17 @@
 //! transaction's gas used, success flag and logs, plus each block's EIP-8037 gas
 //! split. The paired benchmark numbers are only meaningful while this passes.
 
-use alloy_primitives::{B256, Log, U256};
+use alloy_primitives::{Address, B256, Log, U256};
+use evm2::evm::{AccountInfo, InMemoryDB};
 use evm2_cli::replay_bench::ReplayFixture;
 use evm2_eest::{
     BlockchainTestExecuteConfig, BlockchainTestHook, BlockchainTestNoopHook,
-    BlockchainTestTransactionFinished, NameFilter,
+    BlockchainTestTransactionFinished, NameFilter, blockchain_test_pre_state,
     blockchaintest::{BlockchainTestCase, DecodedBlock, ForkSpec},
-    execute_blockchain_tests_suite,
+    execute_blockchain_test_case_on, execute_blockchain_tests_suite,
 };
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -145,37 +147,67 @@ fn mainnet_replay_receipt_validation_preserves_hook_outcomes() {
     assert_eq!(hook.0, revm_hook.0);
 }
 
-/// Executing each block's transactions in parallel must pass the receipt root checks and commit
-/// every transaction exactly as sequential execution does, on every thread count.
+/// Executing each block's transactions in parallel must pass the receipt root checks, commit
+/// every transaction exactly as sequential execution does, and leave the same final state, on
+/// every thread count.
 #[test]
 fn mainnet_parallel_replay_matches_sequential() {
     let path = workspace_path(FIXTURE);
-    let suite = evm2_eest::read_blockchain_fixture(&path).expect("fixture must decode");
+    let (name, case) = fixture_case();
+    let pre_state = blockchain_test_pre_state(&path, &name, &case).expect("pre-state");
     let replay = |parallel_threads| {
         let mut hook = TransactionRecorder::default();
-        let summary = execute_blockchain_tests_suite(
+        let mut database = pre_state.clone();
+        execute_blockchain_test_case_on(
             &path,
-            &suite,
+            &name,
+            &case,
+            &mut database,
             BlockchainTestExecuteConfig {
                 compare_receipt_root: true,
                 parallel_threads,
                 ..Default::default()
             },
-            &NameFilter::default(),
             &mut hook,
         )
         .expect("EEST replay must succeed");
-        assert_eq!(summary.executed, 1);
-        hook.0
+        let transactions = hook
+            .0
             .into_iter()
             .map(|tx| (tx.block_index, tx.transaction_index, tx.gas_used, tx.success, tx.logs))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (transactions, final_state(&database))
     };
     let sequential = replay(None);
     for threads in [1, 2, 4, 8] {
         assert_eq!(replay(NonZeroUsize::new(threads)), sequential, "{threads} threads");
     }
 }
+
+/// The accounts and nonzero storage slots a database holds, without the cache entries that only
+/// record a read of an absent account or an empty slot.
+fn final_state(database: &InMemoryDB) -> FinalState {
+    let accounts = database
+        .cache
+        .accounts
+        .iter()
+        .filter_map(|(address, info)| Some((*address, info.clone()?)))
+        .collect::<BTreeMap<_, _>>();
+    let storage = database
+        .cache
+        .storage
+        .iter()
+        .filter(|(address, _)| accounts.contains_key(*address))
+        .map(|(address, storage)| {
+            let slots = storage.slots.iter().filter(|(_, value)| !value.is_zero());
+            (*address, slots.map(|(key, value)| (*key, *value)).collect::<BTreeMap<_, _>>())
+        })
+        .filter(|(_, slots)| !slots.is_empty())
+        .collect();
+    (accounts, storage)
+}
+
+type FinalState = (BTreeMap<Address, AccountInfo>, BTreeMap<Address, BTreeMap<U256, U256>>);
 
 /// The replay loops commit every block; a fixture that expects an invalid block
 /// must be rejected up front rather than replayed as if it were canonical.

@@ -85,7 +85,3 @@ revm = { workspace = true, features = ["test-types"] }
 [[bench]]
 name = "evm"
 harness = false
-
-[[example]]
-name = "parallel_bench"
-path = "examples/parallel_bench.rs"

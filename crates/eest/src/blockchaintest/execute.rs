@@ -104,8 +104,8 @@ pub struct ExecuteConfig {
     /// Executes each block's transactions in parallel on this many worker threads with
     /// [`EthBlockExecutor::execute_transactions_parallel`], which commits exactly the result of
     /// sequential execution. `None` executes them one by one. Blocks that trace, collect database
-    /// statistics, carry a block access list or need per-transaction state roots (pre-Byzantium
-    /// receipts) execute sequentially.
+    /// statistics or need per-transaction state roots (pre-Byzantium receipts) execute
+    /// sequentially.
     pub parallel_threads: Option<NonZeroUsize>,
 }
 
@@ -528,9 +528,8 @@ fn execute_block<'a>(
         .then(|| initial_database.clone());
     // Parallel execution reads the pre-block state through a shared view, so the block's EVM
     // borrows the database instead of owning it.
-    let parallel_threads = parallel_threads.filter(|_| {
-        !db_stats && !trace && receipt_base.is_none() && block_access_list(block).is_none()
-    });
+    let parallel_threads =
+        parallel_threads.filter(|_| !db_stats && !trace && receipt_base.is_none());
     let (shared_database, owned_database) = if parallel_threads.is_some() {
         (Some(initial_database), None)
     } else {
@@ -659,9 +658,7 @@ fn execute_block<'a>(
                     evm
                 },
                 threads,
-                None,
                 |_, _| {},
-                |_, _| Ok(()),
             );
             if let Err(err) = parallel_result {
                 if should_fail {
