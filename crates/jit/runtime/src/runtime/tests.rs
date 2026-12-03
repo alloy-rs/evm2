@@ -2094,3 +2094,51 @@ fn shutdown_propagates_worker_error() {
     assert!(error.to_string().contains("controlled compile worker failure"));
     assert!(backend.inner.thread.lock().unwrap().is_none());
 }
+
+#[test]
+fn disabled_lookup_does_not_build_key() {
+    let backend = JitBackend::disabled();
+    let decision = backend.lookup_with_key(BYTECODE_RET42.into(), || {
+        panic!("disabled lookup must not build a cache key")
+    });
+    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Disabled)));
+}
+
+#[test]
+fn ineligible_lookup_does_not_build_key() {
+    for (blocking, code) in [(false, &[][..]), (false, &[0; 5][..]), (true, &[][..])] {
+        let tb = TestBackend::new(RuntimeConfig {
+            enabled: true,
+            blocking,
+            tuning: RuntimeTuning { jit_max_bytecode_len: 4, ..Default::default() },
+            ..Default::default()
+        });
+        let decision = tb.lookup_with_key(code.into(), || {
+            panic!("ineligible lookup must not build a cache key")
+        });
+        assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Ineligible)));
+        assert_eq!(tb.stats().interpreter_fallbacks, u64::from(blocking));
+        assert_eq!(tb.stats().lookup_hits, 0);
+        assert_eq!(tb.stats().lookup_misses, 0);
+        assert_eq!(tb.stats().events_queued, 0);
+    }
+}
+
+#[test]
+fn eligible_lookup_builds_key_once() {
+    for (limit, code) in [(4, &[0; 4][..]), (0, &[0; 5][..])] {
+        let tb = TestBackend::with_tuning(RuntimeTuning {
+            jit_max_bytecode_len: limit,
+            ..Default::default()
+        });
+        let req = TestBackend::req_cancun(code);
+        let mut key_calls = 0;
+        let decision = tb.lookup_with_key(req.code, || {
+            key_calls += 1;
+            req.key
+        });
+        assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::NotReady)));
+        assert_eq!(key_calls, 1);
+        assert_eq!(tb.stats().interpreter_fallbacks, 0);
+    }
+}
