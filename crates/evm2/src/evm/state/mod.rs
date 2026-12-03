@@ -44,6 +44,7 @@ use alloy_primitives::{
 use core::{
     mem,
     ops::{Deref, DerefMut},
+    ptr::NonNull,
 };
 use derive_where::derive_where;
 
@@ -57,6 +58,8 @@ pub struct State<'a> {
     storage_pool: storage_pool::StoragePool,
     /// Transaction-scoped EIP-1153 transient storage keyed by account address and slot.
     transient_storage: StorageKeyMap<Word>,
+    /// The overlay entry the last account access resolved, which repeated accesses reuse.
+    last_account: LastAccount,
     /// Inner state.
     inner: StateInner<'a>,
 }
@@ -83,6 +86,7 @@ impl StateSnapshot {
             accounts: self.accounts,
             storage_pool: storage_pool::StoragePool::default(),
             transient_storage: self.transient_storage,
+            last_account: LastAccount::default(),
             inner: StateInner {
                 database: CacheDB {
                     cache: self.cache,
@@ -144,6 +148,7 @@ impl State<'_> {
             accounts: AddressMap::default(),
             storage_pool: storage_pool::StoragePool::default(),
             transient_storage: StorageKeyMap::default(),
+            last_account: LastAccount::default(),
             inner: StateInner {
                 database,
                 journal: Vec::new(),
@@ -237,6 +242,7 @@ impl<'a> State<'a> {
             accounts: AddressMap::default(),
             storage_pool: storage_pool::StoragePool::default(),
             transient_storage: StorageKeyMap::default(),
+            last_account: LastAccount::default(),
             inner: StateInner {
                 database: CacheDB::new(initial),
                 journal: Vec::new(),
@@ -566,13 +572,14 @@ impl<'a> State<'a> {
             accounts,
             storage_pool,
             transient_storage,
+            last_account,
             inner: StateInner { prewarm_set, journal, logs, database: _ },
-            ..
         } = self;
         for account in accounts.values_mut() {
             storage_pool.clear_overlay(&mut account.storage);
         }
         accounts.clear();
+        last_account.clear();
         transient_storage.clear();
         prewarm_set.clear();
         journal.clear();
@@ -584,12 +591,15 @@ impl<'a> State<'a> {
     fn account_raw<'h>(
         inner: &mut StateInner<'a>,
         accounts: &'h mut AddressMap<Account>,
+        last_account: &mut LastAccount,
         address: &Address,
     ) -> DbResult<&'h mut Account> {
-        Self::account_raw_with_skip(inner, accounts, address, false).map_err(|error| match error {
-            LoadError::Database(error) => error,
-            LoadError::ColdLoadSkipped => unreachable!("cold-load skipping is disabled"),
-        })
+        Self::account_raw_with_skip(inner, accounts, last_account, address, false).map_err(
+            |error| match error {
+                LoadError::Database(error) => error,
+                LoadError::ColdLoadSkipped => unreachable!("cold-load skipping is disabled"),
+            },
+        )
     }
 
     /// Ensures the account is present in the transaction overlay, loading it from the backing
@@ -608,10 +618,27 @@ impl<'a> State<'a> {
     fn account_raw_with_skip<'h>(
         inner: &mut StateInner<'a>,
         accounts: &'h mut AddressMap<Account>,
+        last_account: &mut LastAccount,
         address: &Address,
         skip_cold: bool,
     ) -> Result<&'h mut Account, LoadError> {
-        match accounts.entry(*address) {
+        if let Some(account) = last_account.get(address) {
+            // SAFETY: The cached entry points into the accounts map, which has not changed shape
+            // since it was cached (every insertion caches its own entry and every clear resets
+            // the cache), and the returned borrow is tied to the exclusive borrow of the map.
+            let account = unsafe { &mut *account.as_ptr() };
+            if skip_cold
+                && !account.flags.contains(AccountFlags::WARM)
+                && inner.prewarm_set.is_cold(address)
+            {
+                return Err(LoadError::ColdLoadSkipped);
+            }
+            return Ok(account);
+        }
+        // Looking up a vacant entry can grow the map, which moves the cached entry, even when the
+        // lookup returns without inserting.
+        last_account.clear();
+        let account = match accounts.entry(*address) {
             hash_map::Entry::Occupied(entry) => {
                 // An already-loaded account has no cold database read to skip, so the skip only
                 // signals an unaffordable *cold* access. Runtime warmth (`AccountFlags::WARM`,
@@ -624,7 +651,7 @@ impl<'a> State<'a> {
                 {
                     return Err(LoadError::ColdLoadSkipped);
                 }
-                Ok(account)
+                account
             }
             hash_map::Entry::Vacant(entry) => {
                 let is_warm = inner.prewarm_set.is_warm(address);
@@ -633,14 +660,18 @@ impl<'a> State<'a> {
                 }
                 let original = inner.database.get_account(address)?;
                 let present = original.clone();
-                Ok(entry.insert(Account {
+                entry.insert(Account {
                     original,
                     present,
                     flags: if is_warm { AccountFlags::WARM } else { AccountFlags::empty() },
                     ..Account::default()
-                }))
+                })
             }
-        }
+        };
+        let account = NonNull::from(account);
+        last_account.set(*address, account);
+        // SAFETY: The entry was just borrowed from the map for the returned lifetime.
+        Ok(unsafe { &mut *account.as_ptr() })
     }
 
     /// Loads `address` into the transaction overlay and returns a journaled mutation handle.
@@ -653,8 +684,8 @@ impl<'a> State<'a> {
     ///
     /// Cold accounts are always loaded. Use [`Self::account_with_skip`] to skip them.
     pub fn account(&mut self, address: &Address) -> DbResult<AccountHandle<'_, 'a>> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        Self::account_raw(inner, accounts, address)
+        let State { accounts, storage_pool, inner, last_account, .. } = self;
+        Self::account_raw(inner, accounts, last_account, address)
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
     }
 
@@ -668,8 +699,8 @@ impl<'a> State<'a> {
         address: &Address,
         skip_cold_load: bool,
     ) -> Result<AccountHandle<'_, 'a>, LoadError> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        Self::account_raw_with_skip(inner, accounts, address, skip_cold_load)
+        let State { accounts, storage_pool, inner, last_account, .. } = self;
+        Self::account_raw_with_skip(inner, accounts, last_account, address, skip_cold_load)
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
     }
 
@@ -679,8 +710,8 @@ impl<'a> State<'a> {
     /// loading or warming a slot records the same journal entries as [`AccountHandle::storage`].
     #[inline(always)]
     pub fn storage<'s>(&'s mut self, address: &'s Address) -> DbResult<StorageHandle<'s, 'a>> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        let account = Self::account_raw(inner, accounts, address)?;
+        let State { accounts, storage_pool, inner, last_account, .. } = self;
+        let account = Self::account_raw(inner, accounts, last_account, address)?;
         if account.storage.slots.capacity() == 0 {
             account.storage.slots = storage_pool.take();
         }
@@ -935,7 +966,12 @@ impl<'a> State<'a> {
     fn materialize_empty_account_for_finalization(&mut self, address: &Address) -> DbResult<()> {
         // `account_raw` loads the backing-database account into `original`,
         // so its existence is read from the same source rather than via a separate database read.
-        let entry = Self::account_raw(&mut self.inner, &mut self.accounts, address)?;
+        let entry = Self::account_raw(
+            &mut self.inner,
+            &mut self.accounts,
+            &mut self.last_account,
+            address,
+        )?;
         if entry.original.is_none() && entry.present.is_none() {
             // Finalization runs after the last revertible scope, so this is not journaled: the
             // entry would never be replayed before `clear_transaction_state` clears it.
@@ -1021,6 +1057,7 @@ impl<'a> State<'a> {
     /// The remaining transaction scratch (journal, logs, warm sets, transient storage) is left for
     /// [`Self::clear_transaction_state`].
     pub(crate) fn take_pending_state(&mut self) -> PendingState {
+        self.last_account.clear();
         PendingState { accounts: mem::take(&mut self.accounts) }
     }
 
@@ -1038,6 +1075,7 @@ impl<'a> State<'a> {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
         self.accounts = pending.accounts;
+        self.last_account.clear();
     }
 
     /// Accepts the current transaction's state transition into the accepted overlay.
@@ -1053,6 +1091,44 @@ impl<'a> State<'a> {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
         self.accounts.clear();
+        self.last_account.clear();
+    }
+}
+
+/// The account overlay entry that [`State`] last resolved, so that repeated accesses to one account
+/// (a contract's storage accesses, or a call's account load and value transfer) skip the map
+/// lookup.
+///
+/// The entry points into the state's accounts map. Inserting into the map can move its entries,
+/// so each insertion caches its own entry, and each clear or replacement of the map resets the
+/// cache.
+#[derive(Debug, Default)]
+struct LastAccount {
+    address: Address,
+    account: Option<NonNull<Account>>,
+}
+
+// SAFETY: The pointer is only dereferenced through an exclusive borrow of the owning `State`.
+unsafe impl Send for LastAccount {}
+
+// SAFETY: Shared access never dereferences the pointer.
+unsafe impl Sync for LastAccount {}
+
+impl LastAccount {
+    #[inline(always)]
+    fn get(&self, address: &Address) -> Option<NonNull<Account>> {
+        self.account.filter(|_| self.address == *address)
+    }
+
+    #[inline(always)]
+    const fn set(&mut self, address: Address, account: NonNull<Account>) {
+        self.address = address;
+        self.account = Some(account);
+    }
+
+    #[inline]
+    const fn clear(&mut self) {
+        self.account = None;
     }
 }
 
@@ -1812,5 +1888,26 @@ mod tests {
         assert_eq!((slot.original(), slot.current()), (Word::from(6), Word::from(6)));
         assert!(!state.accounts[&address].storage.slots.contains_key(&unloaded));
         assert!(!state.take_pending_state().is_changed());
+    }
+
+    #[test]
+    fn repeated_account_access_survives_map_growth() {
+        let first = Address::with_last_byte(1);
+        let mut state = State::new(EmptyDB::default());
+        state.account(&first).unwrap().set_balance(Word::from(5));
+        for i in 0..512u32 {
+            let mut bytes = [0xaa; 20];
+            bytes[16..].copy_from_slice(&i.to_be_bytes());
+            let address = Address::from(bytes);
+            // A skipped cold access looks the entry up, which can grow the map, without inserting.
+            state.account(&first).unwrap();
+            assert!(state.account_with_skip(&address, true).is_err());
+            state.account(&first).unwrap().set_balance(Word::from(i));
+            state.account(&address).unwrap();
+        }
+        assert_eq!(state.account(&first).unwrap().balance(), Word::from(511));
+        state.commit_transaction();
+        state.clear_transaction_state();
+        assert_eq!(state.account(&first).unwrap().balance(), Word::from(511));
     }
 }
