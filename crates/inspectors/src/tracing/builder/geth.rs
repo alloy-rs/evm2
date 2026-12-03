@@ -226,14 +226,17 @@ impl<'a> GethTraceBuilder<'a> {
 
     /// Generate a geth-style trace e.g. for `debug_traceTransaction`
     ///
-    /// This expects the gas used and return value for the executed transaction.
+    /// This expects the gas used, whether the transaction failed, and the return value for the
+    /// executed transaction. The root call does not say whether the transaction failed when a
+    /// top-level call runs above depth zero, as in a batch call.
     pub fn geth_traces(
         &self,
         receipt_gas_used: u64,
+        failed: bool,
         return_value: Bytes,
         opts: GethDefaultTracingOptions,
     ) -> DefaultFrame {
-        self.geth_traces_inner(receipt_gas_used, None, return_value, opts, None)
+        self.geth_traces_inner(receipt_gas_used, failed, None, return_value, opts, None)
     }
 
     /// Generate a geth-style trace with EIP-8037 transaction gas accounting.
@@ -245,6 +248,7 @@ impl<'a> GethTraceBuilder<'a> {
     ) -> DefaultFrame {
         self.geth_traces_inner(
             gas.tx_gas_used(),
+            !gas.is_success(),
             Some((gas.execution_gas_spent(), gas.state_gas_spent(), gas.final_refunded())),
             return_value,
             opts,
@@ -259,17 +263,17 @@ impl<'a> GethTraceBuilder<'a> {
     pub(crate) fn geth_traces_inner(
         &self,
         receipt_gas_used: u64,
+        failed: bool,
         gas: Option<(u64, u64, u64)>,
         return_value: Bytes,
         opts: GethDefaultTracingOptions,
         stacks: Option<&mut [StackSnapshots]>,
     ) -> DefaultFrame {
         if self.nodes.is_empty() {
-            return Default::default();
+            return DefaultFrame { failed, ..Default::default() };
         }
         // Fetch top-level trace
         let main_trace_node = &self.nodes[0];
-        let main_trace = &main_trace_node.trace;
 
         let opts =
             GethDefaultTracingOptions { limit: opts.limit.filter(|limit| *limit != 0), ..opts };
@@ -287,8 +291,7 @@ impl<'a> GethTraceBuilder<'a> {
         let gas = gas.filter(|_| self.is_eip8037_enabled());
 
         DefaultFrame {
-            // If the top-level trace succeeded, then it was a success
-            failed: !main_trace.is_success(),
+            failed,
             gas: receipt_gas_used,
             execution_gas_used: gas.map(|gas| gas.0),
             state_gas_used: gas.map(|gas| gas.1),

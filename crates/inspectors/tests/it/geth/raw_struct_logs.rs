@@ -9,6 +9,7 @@ use evm2::{
     precompiles::{Precompile, PrecompileId},
 };
 use evm2_inspectors::tracing::{DebugInspectorError, DebugTrace, RawDefaultFrame, StructLogMode};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const CALLER: Address = address!("1000000000000000000000000000000000000001");
 const CONTRACT: Address = address!("1000000000000000000000000000000000000002");
@@ -345,6 +346,40 @@ fn raw_struct_logs_omit_an_empty_state_gas_reservoir() {
     let left = Some(100_000 - 64 * 1_530);
     let full = Some(100_000);
     assert_eq!(reservoirs, [full, full, full, left, left, left, None]);
+}
+
+#[test]
+fn struct_logs_name_opcodes_by_fork() {
+    let specs = (0..).map_while(SpecId::try_from_u32).collect::<Vec<_>>();
+    // An opcode, the fork that defines it and its name there.
+    for (opcode, since, name) in [
+        (op::DELEGATECALL, SpecId::HOMESTEAD, "DELEGATECALL"),
+        (op::SHL, SpecId::PETERSBURG, "SHL"),
+        (op::CHAINID, SpecId::ISTANBUL, "CHAINID"),
+        (op::PUSH0, SpecId::SHANGHAI, "PUSH0"),
+        (op::CLZ, SpecId::OSAKA, "CLZ"),
+        (op::SLOTNUM, SpecId::AMSTERDAM, "SLOTNUM"),
+        (op::DUPN, SpecId::AMSTERDAM, "DUPN"),
+        (op::SWAPN, SpecId::AMSTERDAM, "SWAPN"),
+        (op::EXCHANGE, SpecId::AMSTERDAM, "EXCHANGE"),
+    ] {
+        for &spec in &specs {
+            let trace = assert_modes_match(&db_with(vec![opcode]), spec, &call_contract(), true);
+            let expected = if spec.enables(since) {
+                name.into()
+            } else {
+                format!("opcode {opcode:#x} not defined")
+            };
+            assert_eq!(trace["structLogs"][0]["op"], expected, "{spec:?} {opcode:#x}");
+        }
+    }
+    // `PREVRANDAO` replaces `DIFFICULTY` at Paris.
+    for spec in specs {
+        let trace =
+            assert_modes_match(&db_with(vec![op::DIFFICULTY]), spec, &call_contract(), true);
+        let expected = if spec.enables(SpecId::MERGE) { "PREVRANDAO" } else { "DIFFICULTY" };
+        assert_eq!(trace["structLogs"][0]["op"], expected, "{spec:?}");
+    }
 }
 
 #[test]
@@ -722,7 +757,7 @@ fn a_second_root_replaces_the_first_roots_steps_and_storage() {
         drop(evm);
         match tracer {
             DebugInspector::Default(inspector, _) => serde_json::to_value(
-                inspector.geth_builder().geth_traces(0, Bytes::new(), config).struct_logs,
+                inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs,
             )
             .unwrap(),
             DebugInspector::RawDefault(mut inspector) => serde_json::from_str::<Value>(
@@ -924,4 +959,138 @@ fn raw_struct_logs_count_their_json_bytes() {
     assert_eq!(inspector.recorded_bytes(), json);
     inspector.fuse().unwrap();
     assert_eq!(inspector.recorded_bytes(), 0);
+}
+
+#[test]
+fn default_frame_failed_follows_the_transaction_above_depth_zero() {
+    // A top-level call above depth zero, such as a call of a batch transaction, hangs under an
+    // empty root, so whether it failed comes from the transaction's outcome.
+    let returns = hex!("602a60005260206000f3");
+    let reverts = hex!("602a60005260206000fd");
+    let halts = hex!("fe");
+    for depth in [0, 1] {
+        for mode in [StructLogMode::Typed, StructLogMode::Raw] {
+            for (code, failed) in [(&returns[..], false), (&reverts[..], true), (&halts[..], true)]
+            {
+                let trace = trace_with_hooks(
+                    code,
+                    depth,
+                    mode,
+                    None,
+                    (NoopInspector::default(), NoopInspector::default()),
+                    Precompiles::base(SpecId::OSAKA),
+                );
+                assert_eq!(trace["failed"], failed, "depth {depth}, {mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_stacks_match_typed_stacks_of_random_programs() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let tx = call_contract();
+    for max_depth in [4, 17, 40, 300] {
+        // Each contract calls the next from the middle of its code, so that consecutive steps
+        // move between frames with different stacks.
+        let children = [0xb1, 0xb2, 0xb3];
+        let mut db = db_with(random_stack_code(&mut rng, max_depth, Some(children[0])));
+        for (index, &child) in children.iter().enumerate() {
+            let code = random_stack_code(&mut rng, max_depth, children.get(index + 1).copied());
+            db.insert_account_info(
+                &Address::with_last_byte(child),
+                AccountInfo { code: Some(Bytecode::new_raw(code.into())), ..Default::default() },
+            );
+        }
+        let traced = assert_modes_match(&db, SpecId::OSAKA, &tx, max_depth <= 40);
+        let logs = traced["structLogs"].as_array().unwrap();
+        assert!(logs.iter().any(|log| log["depth"] == 4), "{max_depth}");
+        let deepest = logs.iter().map(|log| log["stack"].as_array().unwrap().len()).max();
+        assert!(deepest.is_some_and(|deepest| deepest >= max_depth), "{max_depth}");
+
+        // The byte budget charges the stack the bytes it writes.
+        let full = raw_logs_within(&db, &tx, 1 << 30);
+        let unlimited = trace(&db, SpecId::OSAKA, &tx, Default::default(), StructLogMode::Raw);
+        let unlimited =
+            serde_json::from_str::<BTreeMap<String, Box<serde_json::value::RawValue>>>(&unlimited);
+        assert_eq!(unlimited.unwrap()["structLogs"].get(), format!("[{}]", full.join(",")));
+        let len = full.iter().map(String::len).sum::<usize>();
+        for bytes in [0, len / 3, len - 1, len] {
+            let mut left = bytes;
+            let fits = full
+                .iter()
+                .take_while(|log| left.checked_sub(log.len()).map(|rest| left = rest).is_some())
+                .count();
+            assert_eq!(raw_logs_within(&db, &tx, bytes), full[..fits], "{max_depth} {bytes}");
+        }
+    }
+}
+
+/// Returns code that runs random stack operations on up to `max_depth` words, calls `child` in
+/// between if given, and stops.
+fn random_stack_code(rng: &mut StdRng, max_depth: usize, child: Option<u8>) -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut depth = 0;
+    for step in 0..400 {
+        if step == 200
+            && let Some(child) = child
+        {
+            // The call pushes seven words and pops the one it leaves.
+            code.extend(call(op::CALL, child, ALL_GAS));
+        }
+        match rng.random_range(0..8) {
+            0 | 1 if depth < max_depth => {
+                // `PUSH0` to `PUSH32`, so that every hex length occurs.
+                let len = rng.random_range(0..33);
+                code.push(op::PUSH0 + len as u8);
+                code.extend((0..len).map(|_| rng.random::<u8>()));
+                depth += 1;
+            }
+            2 if depth > 0 => {
+                code.push(op::POP);
+                depth -= 1;
+            }
+            3 if depth >= 2 => {
+                code.push([op::ADD, op::MUL, op::SUB, op::XOR, op::LT][rng.random_range(0..5)]);
+                depth -= 1;
+            }
+            4 if depth > 0 && depth < max_depth => {
+                code.push(op::DUP1 + rng.random_range(0..depth.min(16)) as u8);
+                depth += 1;
+            }
+            5 if depth >= 2 => {
+                code.push(op::SWAP1 + rng.random_range(0..(depth - 1).min(16)) as u8)
+            }
+            6 if depth > 0 => code.push([op::NOT, op::ISZERO][rng.random_range(0..2)]),
+            _ => code.push(op::JUMPDEST),
+        }
+    }
+    // Fill the stack, so that every program reaches its maximum depth.
+    code.resize(code.len() + max_depth - depth, op::PUSH0);
+    code.push(op::STOP);
+    code
+}
+
+/// Returns the raw struct logs of `tx` under a byte budget of `bytes`, one string for each.
+fn raw_logs_within(db: &InMemoryDB, tx: &TxEnv, bytes: usize) -> Vec<String> {
+    let opts = GethDebugTracingOptions::default();
+    let limits = TraceLimits::default().set_max_recorded_bytes(Some(bytes));
+    let inspector = DebugInspector::new_with_struct_log_mode(opts, StructLogMode::Raw)
+        .unwrap()
+        .with_limits(limits);
+    let mut evm = Context::mainnet()
+        .with_db(db.clone())
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::OSAKA)
+        .build_mainnet_with_inspector(inspector);
+    let result = evm.inspect_tx(tx.clone()).unwrap();
+    let (ctx, inspector) = evm.ctx_inspector();
+    let block = *ctx.block();
+    let DebugTrace::RawDefault(frame) =
+        inspector.get_trace(None, &tx.envelope(), &block, &result.tx_result, ctx.db_mut()).unwrap()
+    else {
+        panic!("expected a raw frame")
+    };
+    let logs =
+        serde_json::from_str::<Vec<&serde_json::value::RawValue>>(frame.struct_logs.get()).unwrap();
+    logs.iter().map(|log| log.get().to_owned()).collect()
 }
