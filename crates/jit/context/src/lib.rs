@@ -253,7 +253,7 @@ impl<'ctx, 'frame, 'host, T: EvmTypesHost> EvmContext<'ctx, 'frame, 'host, T> {
     #[inline]
     pub fn set_return_data(&mut self, return_data: Bytes) {
         self.return_data_len = return_data.len();
-        *self.interpreter_mut().return_data_mut() = return_data;
+        self.interpreter_mut().set_return_data(return_data);
     }
 
     /// Refreshes the cached memory base pointer and length.

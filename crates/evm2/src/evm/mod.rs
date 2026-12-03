@@ -2010,8 +2010,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         guard.frame_on_exit = Some(prev_frame);
         if let Some(parent) = prev_frame {
             // SAFETY: The parent frame is suspended on this call stack while this frame runs.
-            let parent = unsafe { parent.as_ref() };
-            let held = parent.memory().live_bytes() + parent.return_data().len() as u64;
+            let held = unsafe { parent.as_ref() }.memory().live_bytes();
             interp_ref.memory_mut().set_suspended_bytes(held);
         }
         // Messages sent from the initialize hook must see the refunds of every frame below them.
@@ -6065,6 +6064,7 @@ mod tests {
             assert_eq!(stops.0, expected);
         }
     }
+
     #[test]
     fn returned_frames_release_large_memory() {
         // Each frame calls the next one and grows memory to 200 KB after the call returns, so
@@ -6106,7 +6106,51 @@ mod tests {
         assert!(executed.result().is_success());
         drop(executed);
 
-        assert!(evm.interpreter_pool.max_nested_capacity() < 100_000);
+        assert!(evm.interpreter_pool.max_nested_held() < 100_000);
+    }
+
+    #[test]
+    fn returned_frames_release_large_return_data() {
+        // The middle frame returns after it holds 70 KB of return data.
+        let [outer, middle, returner] = [0x11, 0x22, 0x33].map(Address::repeat_byte);
+        let call = |address: &Address| {
+            let mut code = vec![op::PUSH0; 5];
+            push_address(&mut code, address);
+            code.extend([op::GAS, op::CALL, op::POP]);
+            code
+        };
+        let mut database = InMemoryDB::default();
+        let mut insert = |address: &Address, code: Vec<u8>| {
+            database.insert_account_info(
+                address,
+                AccountInfo::default().with_code(legacy_bytecode(code)),
+            );
+        };
+        insert(&outer, [call(&middle), vec![op::STOP]].concat());
+        insert(&middle, [call(&returner), vec![op::STOP]].concat());
+        // The returner holds 70 KB of memory, which the release shrinks to the idle capacity.
+        insert(&returner, vec![op::PUSH3, 0x01, 0x11, 0x70, op::PUSH0, op::RETURN]);
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            database,
+            Precompiles::base(SpecId::CANCUN),
+        );
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                to: TxKind::Call(outer),
+                gas_limit: 5_000_000,
+                ..Default::default()
+            }),
+            Address::repeat_byte(0xaa),
+        );
+
+        let executed = evm.transact(&tx).unwrap();
+        assert!(executed.result().is_success());
+        drop(executed);
+
+        assert!(evm.interpreter_pool.max_nested_held() < 66_000);
     }
 
     #[cfg(feature = "std")]
@@ -6224,6 +6268,65 @@ mod tests {
             drop(executed);
             let last_stop = stops.0.iter().find(|(address, _)| *address == last).unwrap().1;
             assert_eq!(last_stop, expected);
+        }
+    }
+    #[test]
+    fn running_frame_return_data_counts_toward_the_tx_memory_limit() {
+        // `Returner` returns 40 KiB. The frame holds that return data while it grows memory.
+        let returner = Address::repeat_byte(0x44);
+        let identity = Address::with_last_byte(4);
+        let call = |address: &Address, args_size: [u8; 2]| {
+            let mut code = vec![op::PUSH0, op::PUSH0, op::PUSH2, args_size[0], args_size[1]];
+            code.extend([op::PUSH0, op::PUSH0]);
+            push_address(&mut code, address);
+            code.extend([op::GAS, op::CALL, op::POP]);
+            code
+        };
+        let grow = |offset: [u8; 2]| [op::PUSH1, 1, op::PUSH2, offset[0], offset[1], op::MSTORE8];
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(
+            &returner,
+            AccountInfo::default().with_code(legacy_bytecode(
+                [&grow([0x9f, 0xff])[..], &[op::PUSH2, 0xa0, 0x00, op::PUSH0, op::RETURN]].concat(),
+            )),
+        );
+        // A call to a contract leaves 40 KiB of return data, then memory grows to 40 KiB. The
+        // identity precompile copies 40 KiB of memory to return data, then memory grows to 64 KiB.
+        let contract =
+            [call(&returner, [0, 0]), grow([0x9f, 0xff]).to_vec(), vec![op::STOP]].concat();
+        let precompile = [
+            grow([0x9f, 0xff]).to_vec(),
+            call(&identity, [0xa0, 0x00]),
+            grow([0xff, 0xff]).to_vec(),
+            vec![op::STOP],
+        ]
+        .concat();
+
+        for (code, total) in [(contract, 80 * 1024), (precompile, 104 * 1024)] {
+            for (tx_memory_limit, expected) in
+                [(total, InstrStop::Stop), (total - 1, InstrStop::MemoryLimitOOG)]
+            {
+                let mut version = Version::new(SpecId::CANCUN);
+                version.memory_limit = 64 * 1024;
+                version.tx_memory_limit = tx_memory_limit;
+                let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                    ExecutionConfig::for_spec_and_version(SpecId::CANCUN, version),
+                    SpecId::CANCUN,
+                    BlockEnv::<BaseEvmTypes>::default(),
+                    ethereum_tx_registry(SpecId::CANCUN),
+                    database.clone(),
+                    Precompiles::base(SpecId::CANCUN),
+                );
+                let mut message = MessageExt {
+                    gas_limit: 5_000_000,
+                    code: legacy_bytecode(code.clone()),
+                    ..Default::default()
+                };
+
+                let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+                assert_eq!(result.stop, expected, "{tx_memory_limit}");
+            }
         }
     }
 }

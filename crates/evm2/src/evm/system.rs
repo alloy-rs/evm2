@@ -153,8 +153,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // A system call is its own transaction, so it starts without the frames of one that is
         // running. The guard makes them current again on every exit, also by unwinding.
         let outer_frame = self.current_frame.take();
-        let mut guard =
-            DropGuard::new((self, outer_frame), |(evm, frame)| evm.current_frame = frame);
+        let suspends_frame = outer_frame.is_some();
+        self.suspended_frames += u32::from(suspends_frame);
+        let mut guard = DropGuard::new((self, outer_frame), |(evm, frame)| {
+            evm.current_frame = frame;
+            evm.suspended_frames -= u32::from(suspends_frame);
+        });
         guard.0.execute_system_call_detached(tx)
     }
 
@@ -771,5 +775,65 @@ mod tests {
         assert_eq!(result.stop, InstrStop::Stop);
         assert!(SYSTEM_CALL_SUCCEEDED.load(Ordering::Relaxed));
         assert!(evm.current_frame.is_none());
+    }
+    #[cfg(feature = "std")]
+    #[test]
+    fn nested_system_call_keeps_the_initial_call_depth_guard() {
+        const OUTER: Address = Address::with_last_byte(0x45);
+        const INNER: Address = Address::with_last_byte(0x46);
+        static DEPTH_CHANGE_PANICKED: AtomicBool = AtomicBool::new(false);
+
+        // Runs in a system call that has no frame, while the transaction below it is suspended.
+        fn inner_precompile(
+            evm: &mut Evm<'_, BaseEvmTypes>,
+            _message: &Message,
+            _gas: &mut GasTracker,
+        ) -> PrecompileResult {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                evm.set_initial_call_depth(5);
+            }));
+            DEPTH_CHANGE_PANICKED.store(result.is_err(), Ordering::Relaxed);
+            Ok(PrecompileOutput::new(Bytes::new()))
+        }
+
+        fn outer_precompile(
+            evm: &mut Evm<'_, BaseEvmTypes>,
+            _message: &Message,
+            _gas: &mut GasTracker,
+        ) -> PrecompileResult {
+            drop(evm.system_call(SystemTx::new(INNER, Bytes::new())).unwrap());
+            Ok(PrecompileOutput::new(Bytes::new()))
+        }
+
+        let mut precompiles = Precompiles::base(SpecId::OSAKA);
+        precompiles.as_map_mut().insert(Precompile::new(
+            OUTER,
+            PrecompileId::custom("outer-system-call-test"),
+            outer_precompile,
+        ));
+        precompiles.as_map_mut().insert(Precompile::new(
+            INNER,
+            PrecompileId::custom("inner-system-call-test"),
+            inner_precompile,
+        ));
+        let mut evm = TestEvm::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            precompiles,
+        );
+        let mut code = vec![op::PUSH0; 5];
+        code.extend([op::PUSH1, 0x45, op::GAS, op::CALL, op::STOP]);
+        let mut message = MessageExt {
+            gas_limit: 1_000_000,
+            code: Bytecode::new_legacy(code.into()),
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Stop);
+        assert!(DEPTH_CHANGE_PANICKED.load(Ordering::Relaxed));
     }
 }

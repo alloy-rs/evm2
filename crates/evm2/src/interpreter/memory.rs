@@ -8,8 +8,10 @@ pub struct Memory {
     data: Vec<u8>,
     memory_limit: u64,
     tx_memory_limit: u64,
-    /// Bytes held by the suspended frames below this one.
+    /// Bytes held by the suspended frames below this one: their memory and return data.
     suspended: u64,
+    /// Bytes of return data this frame holds from its last call.
+    return_data_len: u64,
 }
 
 impl Default for Memory {
@@ -40,6 +42,7 @@ impl Memory {
             memory_limit: u64::MAX,
             tx_memory_limit: u64::MAX,
             suspended: 0,
+            return_data_len: 0,
         }
     }
 
@@ -61,16 +64,23 @@ impl Memory {
         self.tx_memory_limit = limit;
     }
 
-    /// Returns the bytes of memory held by this frame and the suspended frames below it.
+    /// Returns the bytes of memory and return data held by this frame and the suspended frames
+    /// below it.
     #[inline]
     pub(crate) const fn live_bytes(&self) -> u64 {
-        self.suspended + self.data.len() as u64
+        self.suspended + self.return_data_len + self.data.len() as u64
     }
 
-    /// Sets the bytes of memory held by the suspended frames below this one.
+    /// Sets the bytes of memory and return data held by the suspended frames below this one.
     #[inline]
     pub(crate) const fn set_suspended_bytes(&mut self, bytes: u64) {
         self.suspended = bytes;
+    }
+
+    /// Sets the bytes of return data this frame holds.
+    #[inline]
+    pub(crate) const fn set_return_data_len(&mut self, len: usize) {
+        self.return_data_len = len as u64;
     }
 
     /// Returns the memory length in bytes.
@@ -178,12 +188,13 @@ impl Memory {
     }
 
     /// Returns whether `new_words` exceeds the memory limit of this frame, or the limit on the
-    /// memory of this frame and the suspended frames below it.
+    /// memory and return data of this frame and the suspended frames below it.
     #[inline]
     pub const fn limit_reached(&self, new_words: usize) -> bool {
         let new_size = new_words.saturating_mul(32) as u64;
         new_size > self.memory_limit
-            || new_size.saturating_add(self.suspended) > self.tx_memory_limit
+            || new_size.saturating_add(self.suspended).saturating_add(self.return_data_len)
+                > self.tx_memory_limit
     }
 
     #[inline]

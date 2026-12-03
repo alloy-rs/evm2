@@ -69,8 +69,10 @@ pub struct Version {
     /// A frame that would grow memory past it stops with
     /// [`InstrStop::MemoryLimitOOG`](crate::interpreter::InstrStop::MemoryLimitOOG), as when it
     /// passes [`memory_limit`](Self::memory_limit). A transaction that a hook dispatches from
-    /// inside a running one counts its own frames only. Defaults to 4 GiB. `u64::MAX` disables
-    /// the limit.
+    /// inside a running one counts its own frames only. Only frames that [`Evm`](crate::Evm) runs
+    /// count: a frame run directly through [`Interpreter::run`](crate::Interpreter::run) neither
+    /// counts toward the frames it calls nor sees the frames below it. Defaults to 4 GiB.
+    /// `u64::MAX` disables the limit.
     pub tx_memory_limit: u64,
     /// Maximum deployed contract bytecode size.
     pub max_code_size: usize,
