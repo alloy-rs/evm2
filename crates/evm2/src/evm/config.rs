@@ -159,6 +159,8 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     pub(crate) counts: bool,
     /// Whether frames may run a tier-1 copy: tier 1 is on and the opcode config allows a pattern.
     pub(crate) tier1_active: bool,
+    /// Whether the opcode config adds opcodes that the base spec leaves undefined.
+    pub(crate) adds_opcodes: bool,
 }
 
 impl<T: EvmTypesHost> ExecutionConfig<T> {
@@ -215,6 +217,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             match_loop,
             tier: TierConfig::reth(),
             tier1_mask: tier::mask(opcode_config),
+            adds_opcodes: opcode_config.adds_opcodes(),
             counts: false,
             tier1_active: false,
         }
@@ -235,6 +238,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
             tier: TierConfig::reth(),
             tier1_mask: tier::mask(C::OPCODE_CONFIG),
+            adds_opcodes: C::OPCODE_CONFIG.adds_opcodes(),
             counts: false,
             tier1_active: false,
         }
@@ -280,7 +284,9 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     pub(crate) const fn set_tier(&mut self, tier: TierConfig) {
         self.tier = tier;
         self.counts = tier.tier1_enabled || tier.tier2_enabled;
-        self.tier1_active = tier.tier1_enabled && self.tier1_mask != 0;
+        self.tier1_active = tier.tier1_enabled
+            && self.tier1_mask != 0
+            && (!self.adds_opcodes || tier.tier1_added_opcodes);
     }
 
     /// Returns the thresholds at which bytecode moves up the tiers.

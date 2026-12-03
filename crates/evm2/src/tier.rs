@@ -40,11 +40,13 @@ pub enum Tier2Compile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierConfig {
     /// Whether frames run the tier-1 copy of hot bytecode.
-    ///
-    /// The copy is built by walking the code with the instruction lengths of the base opcodes, so
-    /// an opcode that a custom config adds must not read immediate bytes after itself. A config
-    /// with such an opcode turns this off.
     pub tier1_enabled: bool,
+    /// Whether frames run tier 1 under an opcode config that adds opcodes, which the base specs
+    /// leave undefined. The copy is built by walking the code with the instruction lengths of the
+    /// base opcodes, so setting this asserts that every added opcode reads no immediate bytes
+    /// after itself, and that every override keeps the immediates of its opcode. Without it, a
+    /// config that adds opcodes runs tier 0.
+    pub tier1_added_opcodes: bool,
     /// Whether hot bytecode is compiled for tier 2. The runner that runs compiled code must be
     /// set on the EVM as well.
     pub tier2_enabled: bool,
@@ -127,6 +129,7 @@ impl TierConfig {
     pub const fn reth() -> Self {
         Self {
             tier1_enabled: true,
+            tier1_added_opcodes: false,
             tier2_enabled: true,
             entry_cost: 1_000,
             frame_gas_cap: 100_000,
@@ -150,6 +153,8 @@ impl TierConfig {
 
     /// The config for `tempo`.
     ///
+    /// - `tier1_added_opcodes`: on, since `MILLISTIMESTAMP`, the opcode that tempo adds, has no
+    ///   immediates.
     /// - `entry_cost`: one cold `CALL`, 2,600 gas, since the zone portal proxies that clones of
     ///   ERC-1167 enter often spend little gas.
     /// - `frame_gas_cap`: 300,000 gas, just above the 250,000 gas of one slot creation under
@@ -169,6 +174,7 @@ impl TierConfig {
     /// - The other fields are those of [`reth`](Self::reth).
     pub const fn tempo() -> Self {
         Self {
+            tier1_added_opcodes: true,
             entry_cost: 2_600,
             frame_gas_cap: 300_000,
             tier1_threshold: 2_600,
@@ -427,6 +433,12 @@ pub(crate) fn build(code: &[u8], len: usize, mask: u16) -> Tier1Code {
     let mut pc = 0;
     while pc < len {
         let opcode = code[pc];
+        // The jump table scans the immediate of these as an opcode, so a jump can enter the code
+        // where the walk sees data, and run an undefined byte that the copy did not sink. A
+        // bytecode that has them stays on tier 0.
+        if dupn && matches!(opcode, op::DUPN | op::SWAPN | op::EXCHANGE) {
+            return Tier1Code { bytes: Box::default(), mask: mask & DUPN_BIT };
+        }
         if HEADS[opcode as usize] & mask != 0
             && let Some((pattern, site_len)) = find_site(code, pc, len, mask, dupn)
         {
@@ -1024,6 +1036,33 @@ mod tests {
         assert_eq!(outcome.stop, InstrStop::Stop);
     }
 
+    /// The jump table reads the immediate of `DUPN` as an opcode, so a jump may enter the code
+    /// where the walk of the copy sees the data of a `PUSH`, and run the byte after it.
+    #[test]
+    fn code_with_dupn_stays_on_tier_zero_where_the_jump_table_disagrees() {
+        // The jump table sees `PUSH1 0x61`, then the `JUMPDEST` at 6, then an undefined byte. The
+        // walk sees `DUPN 0x60`, then `PUSH2` with the `JUMPDEST` and that byte as data.
+        let code = [
+            op::PUSH1,
+            6,
+            op::JUMP,
+            op::DUPN,
+            op::PUSH1,
+            op::PUSH2,
+            op::JUMPDEST,
+            SUPER_BASE + 8,
+            op::STOP,
+        ];
+        let (outcome, tier1) =
+            run(&legacy_bytecode(code), &mut host(SpecId::AMSTERDAM, ALWAYS), 1_000);
+        assert!(!tier1);
+        assert_eq!(
+            outcome,
+            run(&legacy_bytecode(code), &mut host(SpecId::AMSTERDAM, NEVER), 1_000).0
+        );
+        assert_eq!(outcome.stop, InstrStop::OpcodeNotFound);
+    }
+
     /// A pop that needs no stack. The patterns with `POP` are off where it replaces the pop.
     #[instruction(no_stack_preamble, EvmTypes = TestTypes)]
     fn lenient_pop() -> Result {}
@@ -1068,6 +1107,41 @@ mod tests {
             config.set_static_gas(op::JUMPI, 99);
             config
         };
+    }
+
+    struct AddsOpcode;
+
+    impl EvmConfig<TestTypes> for AddsOpcode {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
+            let mut config =
+                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<push_seven>(0x0c, 1);
+            config
+        };
+    }
+
+    /// The copy cannot tell where an added opcode has immediates, so a config that adds one runs
+    /// tier 0 unless the integrator asserts that it has none.
+    #[test]
+    fn a_config_that_adds_opcodes_runs_tier_1_only_when_allowed() {
+        let allowed = TierConfig { tier1_added_opcodes: true, ..ALWAYS };
+        let adds = ExecutionConfig::<TestTypes>::for_config::<AddsOpcode>();
+        assert!(!adds.clone().with_tier(ALWAYS).tier1_active);
+        assert!(adds.clone().with_tier(allowed).tier1_active);
+        // An override adds no opcode.
+        assert!(
+            ExecutionConfig::<TestTypes>::for_config::<OverridesPop>()
+                .with_tier(ALWAYS)
+                .tier1_active
+        );
+
+        let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
+        let mut custom = host(SpecId::OSAKA, ALWAYS);
+        custom.execution_config = adds.clone().with_tier(ALWAYS);
+        assert!(!run(&code, &mut custom, 1_000).1);
+        custom.execution_config = adds.with_tier(allowed);
+        assert!(run(&code, &mut custom, 1_000).1);
     }
 
     #[test]

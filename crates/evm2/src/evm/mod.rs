@@ -2010,16 +2010,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // interpreter run.
             unsafe { trustme::decouple_lt_mut(inspector) }
         });
-        // The runner cannot change while the EVM runs, so the frame borrows it instead of cloning
-        // the `Arc`, which writes a refcount that every frame of every thread shares.
-        let runner = guard
-            .evm
-            .interpreter_runner
-            .as_deref()
-            .filter(|_| guard.evm.runner_supported == Some(true))
-            // SAFETY: `assert_interpreter_runner_mutable` keeps the runner in place until this
-            // frame returns.
-            .map(|runner| unsafe { trustme::decouple_lt(runner) });
+        // The frame keeps its own handle: the runner receives the EVM, and a runner that replaces
+        // the EVM drops the one that the EVM holds. Every EVM has an `Arc` of its own, so the
+        // clone is a write to a refcount that no other thread touches.
+        let runner = if inspector.is_none() && guard.evm.runner_supported == Some(true) {
+            guard.evm.interpreter_runner.clone()
+        } else {
+            None
+        };
         let stop = if let Some(inspector) = inspector {
             interp_ref.run_inspect(guard.evm, inspector)
         } else if let Some(runner) = runner

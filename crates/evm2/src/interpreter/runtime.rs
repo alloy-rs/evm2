@@ -644,7 +644,9 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                         dispatch_match => unsafe { (config.match_loop)(self) },
                         _ => dispatch::run(self, config.instructions),
                     };
-                    self.charge_frame(config);
+                    // The opcodes may have borrowed the host mutably, which owns the config.
+                    // SAFETY: As above.
+                    self.charge_frame(unsafe { self.execution_config_detached() });
                     stop
                 }
             }

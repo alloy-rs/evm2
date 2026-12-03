@@ -25,6 +25,7 @@ use quanta::Instant;
 #[cfg(feature = "llvm")]
 use std::ffi::CString;
 use std::{
+    collections::VecDeque,
     fs, mem,
     ops::ControlFlow,
     sync::{Arc, atomic::Ordering},
@@ -243,6 +244,8 @@ struct BackendState {
     aot: bool,
     /// Number of keys currently in Working phase.
     pending_jobs: usize,
+    /// The keys whose compile failed, oldest first, which bound the records of failures.
+    failed: VecDeque<RuntimeCacheKey>,
     /// Monotonically increasing generation counter, bumped on clear/invalidation.
     generation: u64,
     /// Last time an eviction sweep was run.
@@ -445,6 +448,7 @@ impl BackendState {
         self.workers.cancel_in_flight();
         self.inner.resident.clear();
         self.inner.jobs.clear();
+        self.failed.clear();
         // Notify any pending sync callers before clearing entries.
         for (_, entry) in self.entries.drain() {
             for n in entry.pending_notifiers {
@@ -809,6 +813,25 @@ impl BackendState {
         } else {
             entry.phase = EntryPhase::Failed(Instant::now(), kind);
             self.inner.jobs.insert(*key, JobPhase::Failed);
+            self.forget_old_failures(*key);
+        }
+    }
+
+    /// Records a failed key and forgets the oldest failures above ten times the pending-job cap, so
+    /// that failures of many distinct programs cannot grow the records without bound before the
+    /// idle sweep forgets them.
+    fn forget_old_failures(&mut self, key: RuntimeCacheKey) {
+        self.failed.push_back(key);
+        let cap = self.tier.max_pending_jobs.saturating_mul(10).max(1);
+        while self.failed.len() > cap {
+            let Some(oldest) = self.failed.pop_front() else { break };
+            if self
+                .entries
+                .get(&oldest)
+                .is_some_and(|entry| matches!(entry.phase, EntryPhase::Failed(..)))
+            {
+                self.remove_entry(&oldest);
+            }
         }
     }
 
@@ -863,6 +886,7 @@ pub(crate) fn run(
         config_hash,
         aot: config.aot,
         pending_jobs: 0,
+        failed: VecDeque::new(),
         generation: 0,
         last_sweep: now,
     };
@@ -932,6 +956,7 @@ mod notifier_tests {
             tier: config.tier,
             aot: false,
             pending_jobs: 0,
+            failed: VecDeque::new(),
             generation: 0,
             last_sweep: Instant::now(),
         }
@@ -1040,6 +1065,25 @@ mod notifier_tests {
         assert_eq!(state.inner.jobs.get(&key).as_deref(), Some(&JobPhase::Working));
         assert_eq!(stale_rx.try_recv(), Ok(()));
         assert_eq!(waiter_rx.try_recv(), Err(chan::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn failure_records_are_capped_and_the_oldest_go_first() {
+        let mut state =
+            new_state(TierConfig { max_pending_jobs: 1, idle_evict: None, ..TierConfig::reth() });
+        let keys = (0..25u8).map(|i| key_of(&Bytes::from(vec![0x60, i]))).collect::<Vec<_>>();
+        for &key in &keys {
+            seed_working(&mut state, key);
+            state.handle_worker_result(failure(key, SyncNotifier::none(), false));
+        }
+
+        // Ten times one pending job.
+        assert_eq!(state.entries.len(), 10);
+        assert_eq!(state.inner.jobs.len(), 10);
+        assert_eq!(state.failed.len(), 10);
+        assert!(!state.entries.contains_key(&keys[14]));
+        assert!(state.entries.contains_key(&keys[15]));
+        assert!(state.entries.contains_key(&keys[24]));
     }
 
     #[test]

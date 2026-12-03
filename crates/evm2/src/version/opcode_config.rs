@@ -24,6 +24,8 @@ pub struct OpcodeConfig<T: EvmTypesHost> {
     custom: [bool; 256],
     /// Whether [`Self::set_instruction`] now counts as customizing the base config.
     base_complete: bool,
+    /// Whether an instruction was set for an opcode that the base config leaves undefined.
+    adds_opcodes: bool,
     /// The base spec whose table this config started from.
     origin: SpecId,
 }
@@ -56,6 +58,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
             instruction_sets: [0; 256],
             custom: [false; 256],
             base_complete: false,
+            adds_opcodes: false,
         }
     }
 
@@ -179,6 +182,13 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         self.instruction_impls.get(opcode)
     }
 
+    /// Returns whether a config derived from a base config defines an opcode that the base leaves
+    /// undefined.
+    #[inline]
+    pub(crate) const fn adds_opcodes(&self) -> bool {
+        self.adds_opcodes
+    }
+
     /// Returns whether `opcode` has no instruction implementation in this config.
     #[inline(always)]
     pub(crate) const fn is_unknown_opcode(&self, opcode: u8) -> bool {
@@ -196,6 +206,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         self.instruction_sets[opcode as usize] += 1;
         if self.base_complete {
             self.custom[opcode as usize] = true;
+            self.adds_opcodes |= self.is_unknown_opcode(opcode);
         }
         if self.instruction_impls.set(opcode, I::execute, I::FLAGS) {
             self.bump_revision(opcode);
