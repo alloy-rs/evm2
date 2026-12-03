@@ -399,6 +399,26 @@ fn invalid_transaction_fails_like_sequential() {
 }
 
 #[test]
+fn committer_panic_stops_the_workers() {
+    // Workers wait for the committer once they are done: a panic in the state hook must unwind
+    // instead of hanging the block.
+    let txs = random_block(3, 16);
+    let snapshot = Snapshot(database(None).cache);
+    let mut executor = executor(database(None), &Updates::default());
+    executor.set_state_hook(|_| panic!("state hook"));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        executor.execute_transactions_parallel(
+            &txs,
+            &snapshot,
+            |database| evm(database),
+            NonZeroUsize::new(4).unwrap(),
+            |_, _| {},
+        )
+    }));
+    assert!(result.is_err());
+}
+
+#[test]
 fn single_thread_executes_sequentially() {
     let txs = random_block(7, 16);
     let stats = assert_matches_sequential(database(None), &txs, 1);

@@ -103,9 +103,10 @@ pub struct ExecuteConfig {
     pub db_stats: bool,
     /// Executes each block's transactions in parallel on this many worker threads with
     /// [`EthBlockExecutor::execute_transactions_parallel`], which commits exactly the result of
-    /// sequential execution. `None` executes them one by one. Blocks that trace, collect database
-    /// statistics or need per-transaction state roots (pre-Byzantium receipts) execute
-    /// sequentially.
+    /// sequential execution. `None` executes them one by one. Hooks of a parallel block report
+    /// each transaction's gas used, status and logs, but not the regular and state gas split.
+    /// Blocks that trace, collect database statistics or need per-transaction state roots
+    /// (pre-Byzantium receipts) execute sequentially.
     pub parallel_threads: Option<NonZeroUsize>,
 }
 
@@ -530,36 +531,34 @@ fn execute_block<'a>(
     // borrows the database instead of owning it.
     let parallel_threads =
         parallel_threads.filter(|_| !db_stats && !trace && receipt_base.is_none());
-    let (shared_database, owned_database) = if parallel_threads.is_some() {
-        (Some(initial_database), None)
-    } else {
-        (None, Some(initial_database))
-    };
-    let shared = shared_database.map(|database| SharedCache(Arc::new(database)));
-    let mut evm = if let Some(shared) = &shared {
-        Evm::<BaseEvmTypes>::new(
+    let (shared, mut evm) = if parallel_threads.is_some() {
+        let shared = SharedCache(Arc::new(initial_database));
+        let evm = Evm::<BaseEvmTypes>::new(
             spec,
             next_block_env,
             ethereum_tx_registry(spec),
             shared.clone(),
             Precompiles::base(spec),
-        )
+        );
+        (Some(shared), evm)
     } else if db_stats {
-        Evm::<BaseEvmTypes>::new(
+        let evm = Evm::<BaseEvmTypes>::new(
             spec,
             next_block_env,
             ethereum_tx_registry(spec),
-            DbStats::new(owned_database.expect("sequential block owns its database")),
+            DbStats::new(initial_database),
             Precompiles::base(spec),
-        )
+        );
+        (None, evm)
     } else {
-        Evm::<BaseEvmTypes>::new(
+        let evm = Evm::<BaseEvmTypes>::new(
             spec,
             next_block_env,
             ethereum_tx_registry(spec),
-            owned_database.expect("sequential block owns its database"),
+            initial_database,
             Precompiles::base(spec),
-        )
+        );
+        (None, evm)
     };
     resources.configure_evm(&mut evm);
     if trace {
@@ -695,9 +694,8 @@ fn execute_block<'a>(
                 });
             }
         }
-        for (transaction_index, raw_tx) in
-            transactions.iter().enumerate().filter(|_| parallel_threads.is_none())
-        {
+        let sequential = if parallel_threads.is_some() { &[][..] } else { &transactions[..] };
+        for (transaction_index, raw_tx) in sequential.iter().enumerate() {
             hook.transaction_started(TransactionStarted {
                 block_index,
                 total_blocks,

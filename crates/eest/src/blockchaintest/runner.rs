@@ -14,9 +14,6 @@ use std::{
     process::ExitCode,
 };
 
-/// Worker threads of the parallel suite.
-const PARALLEL_TEST_THREADS: usize = 4;
-
 /// Runs the cargo-nextest blockchain test harness.
 pub fn run() -> ExitCode {
     run_json_harnesses(suites())
@@ -103,7 +100,7 @@ fn run_file_parallel(path: PathBuf) -> Result<(), Failed> {
         ExecuteConfig {
             compare_state_root: true,
             compare_receipt_root: true,
-            parallel_threads: NonZeroUsize::new(PARALLEL_TEST_THREADS),
+            parallel_threads: NonZeroUsize::new(4),
             ..Default::default()
         },
     )

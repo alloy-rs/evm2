@@ -78,7 +78,6 @@ jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
-evm2 = { workspace = true, default-features = true, features = ["block"] }
 criterion.workspace = true
 revm = { workspace = true, features = ["test-types"] }
 

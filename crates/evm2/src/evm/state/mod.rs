@@ -17,7 +17,6 @@ pub use block::BlockStateAccumulator;
 #[cfg(feature = "account-ext")]
 pub use extension::AccountExtension;
 pub use journal::{JournalEntry, StateCheckpoint};
-pub(crate) use pending::BalanceReads;
 pub use pending::{PendingState, TxStateChanges};
 pub use storage::{StorageHandle, StorageOverlay, StorageSlot, StorageSlotHandle};
 pub use stream::{
@@ -47,6 +46,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 use derive_where::derive_where;
+use pending::BalanceReads;
 
 /// Mutable EVM state with an accepted-state cache, transaction layer, and reversible journal.
 #[derive(Debug)]

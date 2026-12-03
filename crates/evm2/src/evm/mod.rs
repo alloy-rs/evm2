@@ -236,9 +236,10 @@ pub struct Evm<'a, T: EvmTypesHost> {
     inspector: Option<InspectorSlot<'a, T>>,
     inspect_system_calls: bool,
     initial_call_depth: u16,
-    /// Beneficiary reward withheld by [`default_settle_gas`](crate::ethereum::default_settle_gas):
-    /// `None` credits the beneficiary as usual, `Some` holds the last settled transaction's reward
-    /// instead of crediting it.
+    /// Whether [`default_settle_gas`](crate::ethereum::default_settle_gas) withholds the
+    /// beneficiary reward instead of crediting it.
+    defers_beneficiary_reward: bool,
+    /// The reward the last settlement withheld.
     deferred_beneficiary_reward: Option<U256>,
     #[derive_where(skip)]
     interpreter_runner: Option<Arc<dyn InterpreterRunner<T>>>,
@@ -391,6 +392,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             inspector: None,
             inspect_system_calls: false,
             initial_call_depth: 0,
+            defers_beneficiary_reward: false,
             deferred_beneficiary_reward: None,
             interpreter_runner: None,
             runner_supported: Some(false),
@@ -1184,11 +1186,13 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// Defaults to `false`.
     #[inline]
     pub const fn set_defer_beneficiary_reward(&mut self, defer: bool) {
-        self.deferred_beneficiary_reward = if defer { Some(U256::ZERO) } else { None };
+        self.defers_beneficiary_reward = defer;
+        self.deferred_beneficiary_reward = None;
     }
 
-    /// Returns the beneficiary reward the last settled transaction withheld, or `None` when
-    /// deferral is off. See [`Self::set_defer_beneficiary_reward`].
+    /// Returns the beneficiary reward the default settlement withheld since deferral was last set,
+    /// or `None` when it withheld none: deferral is off, or the transaction was settled without the
+    /// default settlement or without a fee. See [`Self::set_defer_beneficiary_reward`].
     #[inline]
     pub const fn deferred_beneficiary_reward(&self) -> Option<U256> {
         self.deferred_beneficiary_reward
@@ -1198,13 +1202,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// deferral is off and the caller must credit the beneficiary.
     #[inline]
     pub(crate) const fn defer_beneficiary_reward(&mut self, reward: U256) -> bool {
-        match &mut self.deferred_beneficiary_reward {
-            Some(deferred) => {
-                *deferred = reward;
-                true
-            }
-            None => false,
+        if self.defers_beneficiary_reward {
+            self.deferred_beneficiary_reward = Some(reward);
         }
+        self.defers_beneficiary_reward
     }
 
     /// Sets whether the state records how each transaction depends on account balances. See

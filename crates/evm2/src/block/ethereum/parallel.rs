@@ -71,7 +71,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence},
 };
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Mutex, RwLock},
     thread::Thread,
 };
@@ -157,16 +157,24 @@ where
         let results = Results::new(workers, txs.len());
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                let (store, next, abort, evm_txs, results) =
-                    (&store, &next, &abort, &evm_txs, &results);
-                let (make_evm, on_speculative) = (&make_evm, &on_speculative);
-                scope.spawn(move || {
-                    run_worker(store, next, abort, evm_txs, make_evm, on_speculative, results);
+                scope.spawn(|| {
+                    run_worker(
+                        &store,
+                        &next,
+                        &abort,
+                        &evm_txs,
+                        &make_evm,
+                        &on_speculative,
+                        &results,
+                    );
                 });
             }
-            let result = self.commit_in_order(&store, &evm_txs, &txs, &results, &mut stats);
+            // Workers wait for the committer when they are done, so stop them even if it panics.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.commit_in_order(&store, &evm_txs, &txs, &results, &mut stats)
+            }));
             abort.store(true, Ordering::Relaxed);
-            result
+            result.unwrap_or_else(|panic| resume_unwind(panic))
         })?;
         Ok(stats)
     }
@@ -204,7 +212,7 @@ where
                         if let Some(account) = pending_state.accounts.get(address)
                             && account.is_changed()
                         {
-                            store.republish_account(version, *address, account.present.as_ref());
+                            store.publish_account(version, *address, account.present.as_ref());
                         }
                     }
                     self.commit_pending_state(&pending_state);
@@ -214,18 +222,12 @@ where
                     stats.reexecuted += 1;
                     let result = execute_transaction_without_commit(&mut self.evm, evm_tx)
                         .map_err(|error| map_transaction_error(error, *tx.tx_hash()))?;
-                    // Overwrite the speculative writes before dropping stale ones: a worker
-                    // reading in between must never fall through to an older version.
                     let mut committed = Vec::new();
                     store.publish(version, &result.pending_state, &mut committed);
+                    store.unpublish_except(version, &writes, &committed);
                     // Later results may have read the stale writes: have idle workers check
                     // them again.
                     results.revalidate.fetch_min(index + 1, Ordering::AcqRel);
-                    let committed = committed.into_iter().collect::<HashSet<_>>();
-                    store.unpublish(
-                        version,
-                        writes.iter().filter(|write| !committed.contains(*write)),
-                    );
                     self.commit_transaction(EthTransactionResultWithState::new(
                         result,
                         tx.tx_type(),
@@ -237,12 +239,12 @@ where
         Ok(())
     }
 
-    /// Returns a speculative result with its beneficiary `reward` credited, or `None` when it
-    /// must execute again. Every earlier transaction has committed.
+    /// Returns a speculative result with its withheld beneficiary `reward` credited, or `None` when
+    /// it must execute again. Every earlier transaction has committed.
     fn accept_speculative(
         &mut self,
         outcome: Option<TxResultWithState<T>>,
-        reward: Word,
+        reward: Option<Word>,
         reads: &mut ReadSet,
         sender: Address,
     ) -> Option<TxResultWithState<T>> {
@@ -253,9 +255,9 @@ where
         if !rebase_balances(&mut outcome.pending_state, &reads.rebase) {
             return None;
         }
-        if !self.evm.feature(EvmFeatures::FEE_CHARGE) {
-            return Some(outcome);
-        }
+        // No withheld reward: the transaction paid no fee or was settled without the default
+        // settlement, which credits the beneficiary itself if it does at all.
+        let Some(reward) = reward else { return Some(outcome) };
         // The transaction read or wrote the beneficiary itself, so the reward would land on
         // state it already changed: let the sequential EVM order the two.
         let beneficiary = self.evm.block_env().beneficiary;
@@ -306,13 +308,6 @@ fn credit_reward(
     eip161: bool,
 ) -> Option<Option<AccountInfo>> {
     match original {
-        Some(info) if reward.is_zero() => {
-            // Touching an existing empty account deletes it under EIP-161.
-            if info.is_empty() && eip161 {
-                return None;
-            }
-            Some(Some(info.clone()))
-        }
         // Before EIP-161, touching an absent account creates it empty: let the sequential EVM do
         // it.
         None if reward.is_zero() && !eip161 => None,
@@ -320,8 +315,8 @@ fn credit_reward(
         Some(info) => {
             let mut info = info.clone();
             info.balance = info.balance.wrapping_add(reward);
-            // A reward that wraps the balance to zero leaves an empty account, which EIP-161
-            // deletes.
+            // Touching an existing empty account, or wrapping its balance to zero, leaves an empty
+            // account, which EIP-161 deletes.
             if info.is_empty() && eip161 {
                 return None;
             }
@@ -352,10 +347,9 @@ fn run_worker<T, F, H>(
     F: for<'x> Fn(Box<dyn DynDatabase + 'x>) -> Evm<'x, T>,
     H: Fn(usize, TxStateChanges<'_>),
 {
-    let _exit = WorkerExit(results);
     // A panic outside the guarded execution, such as in `make_evm` or `on_speculative`, must not
     // leave transactions waiting on one this worker never finishes: stop the block instead.
-    let _abort = AbortOnUnwind(abort);
+    let _exit = WorkerExit(results, abort);
     let view_version = Cell::new(0);
     let reads = RefCell::new(ReadSet::default());
     let mut evm = None;
@@ -364,8 +358,6 @@ fn run_worker<T, F, H>(
         if index >= queue.len() || abort.load(Ordering::Relaxed) {
             break;
         }
-        let evm_tx = &queue[index];
-        let version = version(index);
         let worker_evm = evm.get_or_insert_with(|| {
             let view = TxView { store, version: &view_version, reads: &reads };
             let mut evm = make_evm(Box::new(view));
@@ -373,35 +365,21 @@ fn run_worker<T, F, H>(
             evm.set_track_balance_reads(true);
             evm
         });
-        // Values cached at the previous transaction's version are stale; code is
-        // content-addressed and stays valid.
-        let cache = &mut worker_evm.overlay_db_mut().cache;
-        cache.accounts.clear();
-        cache.storage.clear();
-        view_version.set(version);
-        // Reset the withheld reward, so that a transaction settled without the default settlement
-        // reads none rather than the previous transaction's.
-        worker_evm.set_defer_beneficiary_reward(true);
-        worker_evm.state_mut().clear_transaction_state();
-        let mut writes = Vec::new();
-        // Speculative reads may mix versions into state no sequential execution could produce:
-        // treat a panic like any other failed speculation and rebuild the EVM.
-        let executed = catch_unwind(AssertUnwindSafe(|| {
-            worker_evm.transact(evm_tx).ok().map(|executed| executed.detach())
-        }));
-        let (outcome, reward) = match executed {
-            Ok(outcome) => (outcome, worker_evm.deferred_beneficiary_reward().unwrap_or_default()),
-            Err(_) => {
-                evm = None;
-                (None, Default::default())
-            }
-        };
-        if let Some(outcome) = &outcome {
-            store.publish(version, &outcome.pending_state, &mut writes);
-            on_speculative(index, outcome.pending_state.changes());
-        }
-        let reads = core::mem::take(&mut *reads.borrow_mut());
-        results.put(index, Speculative { outcome, reward, reads, writes });
+        let speculative =
+            speculate(worker_evm, &view_version, &reads, store, on_speculative, queue, index)
+                .unwrap_or_else(|| {
+                    // Speculative reads may mix versions into state no sequential execution could
+                    // produce: treat a panic like any other failed speculation and rebuild the
+                    // EVM.
+                    evm = None;
+                    Speculative {
+                        outcome: None,
+                        reward: None,
+                        reads: ReadSet::default(),
+                        writes: vec![],
+                    }
+                });
+        results.put(index, speculative);
     }
 
     // Every transaction was handed out, and the committer is still behind: execute again, ahead
@@ -446,34 +424,15 @@ fn run_worker<T, F, H>(
             {
                 return;
             }
-            let evm_tx = &queue[index];
-            let cache = &mut evm.overlay_db_mut().cache;
-            cache.accounts.clear();
-            cache.storage.clear();
-            view_version.set(version);
-            evm.set_defer_beneficiary_reward(true);
-            evm.state_mut().clear_transaction_state();
-            let mut writes = Vec::new();
-            let executed = catch_unwind(AssertUnwindSafe(|| {
-                evm.transact(evm_tx).ok().map(|executed| executed.detach())
-            }));
-            let Ok(outcome) = executed else {
-                // The EVM may be left inconsistent: keep the stale result and stop.
-                reads.borrow_mut().clear();
+            // The EVM may be left inconsistent by a panic: keep the stale result and stop.
+            let Some(fresh) =
+                speculate(evm, &view_version, &reads, store, on_speculative, queue, index)
+            else {
                 stop = true;
                 return;
             };
-            let reward = evm.deferred_beneficiary_reward().unwrap_or_default();
-            if let Some(outcome) = &outcome {
-                store.publish(version, &outcome.pending_state, &mut writes);
-                on_speculative(index, outcome.pending_state.changes());
-            }
-            store.unpublish(
-                version,
-                speculative.writes.iter().filter(|write| !writes.contains(write)),
-            );
-            let reads = core::mem::take(&mut *reads.borrow_mut());
-            *speculative = Speculative { outcome, reward, reads, writes };
+            store.unpublish_except(version, &speculative.writes, &fresh.writes);
+            *speculative = fresh;
         });
         if stop {
             return;
@@ -481,12 +440,51 @@ fn run_worker<T, F, H>(
     }
 }
 
+/// Executes the transaction at `index` on `evm` over the store at its version, publishes its
+/// writes and returns them with the values it read, or returns `None` if execution panicked.
+fn speculate<T, H>(
+    evm: &mut Evm<'_, T>,
+    view_version: &Cell<u32>,
+    reads: &RefCell<ReadSet>,
+    store: &MvStore<'_, impl DynDatabaseRef + Sync + ?Sized>,
+    on_speculative: &H,
+    queue: &[Recovered<T::Tx>],
+    index: usize,
+) -> Option<Speculative<T>>
+where
+    T: EvmTypes<Tx: Typed2718>,
+    H: Fn(usize, TxStateChanges<'_>),
+{
+    let version = version(index);
+    // Values cached at the previous transaction's version are stale; code is content-addressed
+    // and stays valid.
+    let cache = &mut evm.overlay_db_mut().cache;
+    cache.accounts.clear();
+    cache.storage.clear();
+    view_version.set(version);
+    // Reset the withheld reward, so that a transaction settled without the default settlement
+    // reads none rather than the previous transaction's.
+    evm.set_defer_beneficiary_reward(true);
+    evm.state_mut().clear_transaction_state();
+    let executed = catch_unwind(AssertUnwindSafe(|| {
+        evm.transact(&queue[index]).ok().map(|executed| executed.detach())
+    }));
+    let reads = core::mem::take(&mut *reads.borrow_mut());
+    let outcome = executed.ok()?;
+    let mut writes = Vec::new();
+    if let Some(outcome) = &outcome {
+        store.publish(version, &outcome.pending_state, &mut writes);
+        on_speculative(index, outcome.pending_state.changes());
+    }
+    Some(Speculative { outcome, reward: evm.deferred_beneficiary_reward(), reads, writes })
+}
+
 /// One speculative execution sent from a worker to the committer.
 struct Speculative<T: EvmTypes> {
     /// Detached result, or `None` when execution failed.
     outcome: Option<TxResultWithState<T>>,
-    /// Beneficiary reward withheld from the result.
-    reward: Word,
+    /// Beneficiary reward withheld from the result, if the settlement withheld one.
+    reward: Option<Word>,
     /// Values the execution read from the multi-version store.
     reads: ReadSet,
     /// Keys the execution published to the multi-version store.
@@ -504,12 +502,6 @@ struct ReadSet {
 }
 
 impl ReadSet {
-    fn clear(&mut self) {
-        self.accounts.clear();
-        self.storage.clear();
-        self.rebase.clear();
-    }
-
     /// Returns whether every read sees the same value in the committed state of `evm`, the
     /// executor's EVM, which holds the sequential state, or only a balance the execution of
     /// `pending`, sent by `sender`, did not read exactly, which it records to rebase.
@@ -766,9 +758,7 @@ impl<'s, B: DynDatabaseRef + Sync + ?Sized> MvStore<'s, B> {
                     .or_insert_with(|| code.clone());
             }
             if account.is_changed() {
-                let info = account.present.as_ref().map(AccountInfo::clone_no_code);
-                let mut shard = self.account_shard(&address).write().expect("lock poisoned");
-                shard.entry(address).or_default().insert(version, info);
+                self.publish_account(version, address, account.present.as_ref());
                 writes.push(WriteKey::Account(address));
             }
         }
@@ -801,13 +791,18 @@ impl<'s, B: DynDatabaseRef + Sync + ?Sized> MvStore<'s, B> {
         }
     }
 
-    /// Replaces the account a committed transaction published at `version` with the one it
-    /// committed.
-    fn republish_account(&self, version: u32, address: Address, info: Option<&AccountInfo>) {
-        {
-            let mut shard = self.account_shard(&address).write().expect("lock poisoned");
-            shard.entry(address).or_default().insert(version, info.map(AccountInfo::clone_no_code));
-        }
+    /// Removes the writes a speculative execution published at `version` that its latest execution
+    /// did not publish again. Publish the latter first: a worker reading in between must never fall
+    /// through to an older version.
+    fn unpublish_except(&self, version: u32, stale: &[WriteKey], kept: &[WriteKey]) {
+        let kept = kept.iter().collect::<HashSet<_>>();
+        self.unpublish(version, stale.iter().filter(|write| !kept.contains(write)));
+    }
+
+    /// Publishes the account a transaction left at `version`, replacing one published before.
+    fn publish_account(&self, version: u32, address: Address, info: Option<&AccountInfo>) {
+        let mut shard = self.account_shard(&address).write().expect("lock poisoned");
+        shard.entry(address).or_default().insert(version, info.map(AccountInfo::clone_no_code));
     }
 }
 
@@ -878,8 +873,8 @@ impl<S> Results<S> {
             committer: std::thread::current(),
             waiting: AtomicUsize::new(usize::MAX),
             workers: AtomicUsize::new(workers),
-            committing: CachePadded(AtomicUsize::new(0)),
-            revalidate: CachePadded(AtomicUsize::new(0)),
+            committing: CachePadded::default(),
+            revalidate: CachePadded::default(),
         }
     }
 
@@ -948,22 +943,15 @@ impl<S> Default for ResultSlot<S> {
     }
 }
 
-/// Stops the block when a worker unwinds.
-struct AbortOnUnwind<'s>(&'s AtomicBool);
-
-impl Drop for AbortOnUnwind<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Counts a worker out of [`Results`] when it exits, even by unwinding.
-struct WorkerExit<'r, S>(&'r Results<S>);
+/// Counts a worker out of [`Results`] when it exits, even by unwinding, which also stops the
+/// block.
+struct WorkerExit<'r, S>(&'r Results<S>, &'r AtomicBool);
 
 impl<S> Drop for WorkerExit<'_, S> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.1.store(true, Ordering::Relaxed);
+        }
         self.0.workers.fetch_sub(1, Ordering::AcqRel);
         self.0.committer.unpark();
     }
