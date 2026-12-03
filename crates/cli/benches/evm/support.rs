@@ -34,7 +34,7 @@ impl PreparedBench {
         }
     }
 
-    pub(crate) fn sanity_check(&self) {
+    pub(crate) fn sanity_check(&self) -> evm2::TxResult {
         let mut runner = Runner::new(self);
         let result = runner.run().unwrap_or_else(|err| {
             panic!("{} benchmark transaction must execute: {err:?}", self.name)
@@ -45,6 +45,7 @@ impl PreparedBench {
             self.name,
             result.stop
         );
+        result
     }
 
     pub(crate) fn bench(&self, group: &mut BenchmarkGroup<'_, WallTime>) {

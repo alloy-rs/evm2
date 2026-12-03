@@ -88,3 +88,15 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in these crates by you, as defined in the Apache-2.0 license,
 shall be dual licensed as above, without any additional terms or conditions.
 </sub>
+
+## Compare transaction fixtures with Guillotine
+
+Set `EVM2_BENCH_GUILLOTINE` to the absolute path of the maintained Guillotine Bun SDK entry point. Bun and its native shared library are only required when this variable is set. For example, after building `zig build shared -Doptimize=ReleaseFast` in a Guillotine checkout and installing the SDK dependencies there:
+
+```sh
+export EVM2_BENCH_GUILLOTINE="$GUILLOTINE_ROOT/sdks/typescript/src/index.ts"
+export GUILLOTINE_LIB_PATH="$GUILLOTINE_ROOT/zig-out/lib/libguillotine_ffi.so"
+cargo bench -p evm2-cli --bench evm -- 'evm/counter'
+```
+
+On macOS use the `.dylib` library. The `guillotine-sdk` series starts each iteration from the fixture pre-state and times a committed transaction, including the SDK call and result conversion. VM creation, pre-state setup and Bun startup are outside the timer. Each sample checks gas used and returned bytes against the local evm2 interpreter. The series covers transaction fixtures on forks supported by the SDK.
