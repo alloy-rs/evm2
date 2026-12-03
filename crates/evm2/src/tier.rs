@@ -40,6 +40,10 @@ pub enum Tier2Compile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierConfig {
     /// Whether frames run the tier-1 copy of hot bytecode.
+    ///
+    /// Tier 1 assumes that instructions move the program counter only past their own immediates,
+    /// or to a valid jump destination, as the base opcodes do. A config whose handlers move it
+    /// elsewhere, such as into the data of a `PUSH`, turns tier 1 off.
     pub tier1_enabled: bool,
     /// Whether frames run tier 1 under an opcode config that adds opcodes, which the base specs
     /// leave undefined. The copy is built by walking the code with the instruction lengths of the
