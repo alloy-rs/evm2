@@ -371,6 +371,7 @@ mod tests {
         );
         assert_eq!(memory.len(), 64);
     }
+
     #[test]
     fn resize_evm_respects_tx_memory_limit() {
         let mut gas = Gas::new(100_000);
@@ -387,10 +388,14 @@ mod tests {
         );
         assert_eq!(memory.len(), 64);
 
+        // A halted frame is not resumed, so use new state with the limit disabled.
+        let mut memory = Memory::new();
         memory.set_tx_memory_limit(u64::MAX);
-        memory.resize_evm(&mut gas, &gas_params, 0, 96).unwrap();
+        memory.set_suspended_bytes(u64::MAX);
+        memory.resize_evm(&mut Gas::new(100_000), &gas_params, 0, 96).unwrap();
         assert_eq!(memory.len(), 96);
     }
+
     #[test]
     fn resize_evm_reports_the_limit_only_when_the_expansion_is_affordable() {
         let gas_params = Version::new(SpecId::FRONTIER).gas_params;
