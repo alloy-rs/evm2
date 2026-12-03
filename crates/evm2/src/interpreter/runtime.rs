@@ -669,6 +669,11 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         {
             return;
         }
+        // The copy is rewritten along the instructions that start at the first byte, so a frame
+        // that starts elsewhere, in what may be data, runs the original.
+        if self.pc() != 0 {
+            return;
+        }
         // A bytecode without sites, or built for another config, runs the original.
         let Some(code) = self.bytecode.tier1(config.tier1_mask) else { return };
         if !code.bytes.is_empty() && code.usable_with(config.tier1_mask) {

@@ -740,11 +740,9 @@ mod tests {
         let code = legacy_bytecode([op::JUMPDEST, op::PUSH1, 0, op::JUMP]);
         let message = Message::<TestTypes> { code, gas_limit: 100, ..test_message() };
         let mut interp = Interpreter::<TestTypes>::new(&message);
-        interp.set_pc(1);
-        assert_eq!((interp.pc(), interp.opcode()), (1, op::PUSH1));
         interp.run(&mut host(SpecId::OSAKA, ALWAYS)).unwrap();
         assert!(interp.is_tier1());
-        // Runs until it is out of gas, from the instruction that `set_pc` chose.
+        // Runs until it is out of gas, and shows the bytes of the bytecode.
         assert_eq!(interp.opcode(), interp.original_bytecode_slice()[interp.pc()]);
         interp.set_pc(1);
         assert_eq!((interp.pc(), interp.opcode()), (1, op::PUSH1));
@@ -805,6 +803,27 @@ mod tests {
         assert!(copy.usable_with(without));
         assert!(!copy.usable_with(with));
         assert!(!Tier1Code { bytes: Box::default(), mask: with }.usable_with(without));
+    }
+
+    /// A frame that starts away from the first byte may start in the data of a `PUSH`, where the
+    /// instructions differ from those that the copy was rewritten along.
+    #[test]
+    fn a_frame_that_starts_after_the_first_byte_runs_tier_0() {
+        let code = legacy_bytecode([op::PUSH1, op::PUSH2, op::PUSH1, 3, op::JUMP, op::JUMPDEST]);
+        let message =
+            Message::<TestTypes> { code: code.clone(), gas_limit: 1_000, ..test_message() };
+        for (pc, tier1) in [(0, true), (1, false)] {
+            let mut tiered = host(SpecId::OSAKA, ALWAYS);
+            let mut interp = Interpreter::<TestTypes>::new(&message);
+            interp.set_pc(pc);
+            let stop = interp.run(&mut tiered).unwrap();
+            assert_eq!(interp.is_tier1(), tier1, "pc {pc}");
+            let mut plain = host(SpecId::OSAKA, NEVER);
+            let mut reference = Interpreter::<TestTypes>::new(&message);
+            reference.set_pc(pc);
+            assert_eq!(reference.run(&mut plain).unwrap(), stop, "pc {pc}");
+            assert_eq!(reference.stack(), interp.stack(), "pc {pc}");
+        }
     }
 
     #[test]
