@@ -8,9 +8,9 @@
 //! the rest of the crate.
 
 use crate::{AnyError, DatabaseError, EvmTypesHost, ExecutionError};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::U256;
+use alloy_primitives::{U256, map::HashMap};
 use core::{error::Error, fmt, marker::PhantomData};
 use thiserror::Error;
 
@@ -369,9 +369,7 @@ where
 /// Cloning is cheap and clones share handler instances. Registering on a clone copies the table
 /// first, so it never affects the original.
 pub struct TxRegistry<T: EvmTypesHost, Output = ()> {
-    /// Handlers with their type bytes, one per type byte. Registries hold a handful of handlers,
-    /// so a scan beats hashing the type byte and building the table costs a single allocation.
-    handlers: Arc<Vec<(u8, Arc<dyn ErasedTxHandler<T, Output>>)>>,
+    handlers: Arc<HashMap<u8, Arc<dyn ErasedTxHandler<T, Output>>>>,
 }
 
 impl<T: EvmTypesHost, Output> fmt::Debug for TxRegistry<T, Output> {
@@ -398,11 +396,6 @@ impl<T: EvmTypesHost, Output> TxRegistry<T, Output> {
         Self { handlers: Arc::default() }
     }
 
-    /// Creates an empty registry with room for `capacity` handlers.
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self { handlers: Arc::new(Vec::with_capacity(capacity)) }
-    }
-
     /// Registers a typed handler for a transaction type byte.
     ///
     /// `extract` projects `Tx` out of the envelope. The handler remains typed
@@ -413,13 +406,8 @@ impl<T: EvmTypesHost, Output> TxRegistry<T, Output> {
         H: TxHandler<T, Tx, Output> + Send + Sync + 'static,
         F: for<'a> Fn(&'a T::Tx) -> Option<&'a Tx> + Send + Sync + 'static,
     {
-        let handler: Arc<dyn ErasedTxHandler<T, Output>> =
-            Arc::new(HandlerAdapter::new(type_id, extract, handler));
-        let handlers = Arc::make_mut(&mut self.handlers);
-        match handlers.iter_mut().find(|(id, _)| *id == type_id) {
-            Some((_, slot)) => *slot = handler,
-            None => handlers.push((type_id, handler)),
-        }
+        Arc::make_mut(&mut self.handlers)
+            .insert(type_id, Arc::new(HandlerAdapter::new(type_id, extract, handler)));
         self
     }
 
@@ -437,15 +425,12 @@ impl<T: EvmTypesHost, Output> TxRegistry<T, Output> {
 
     /// Returns true if a handler is registered for `type_id`.
     pub fn contains(&self, type_id: u8) -> bool {
-        self.handlers.iter().any(|(id, _)| *id == type_id)
+        self.handlers.contains_key(&type_id)
     }
 
     /// Returns the erased handler registered for `type_id`, if any.
     pub fn get_by_type(&self, type_id: u8) -> Option<AnyTxHandler<T, Output>> {
-        self.handlers
-            .iter()
-            .find(|(id, _)| *id == type_id)
-            .map(|(_, inner)| AnyTxHandler { inner: Arc::clone(inner) })
+        self.handlers.get(&type_id).map(|inner| AnyTxHandler { inner: Arc::clone(inner) })
     }
 
     /// Returns the erased handler registered for `type_id`.

@@ -226,7 +226,7 @@ impl Transaction for TxEnvelope {
 pub fn ethereum_tx_registry<T: EvmTypes<Tx = TxEnvelope>>(
     spec_id: SpecId,
 ) -> TxRegistry<T, TxResult<T>> {
-    let mut registry = TxRegistry::with_capacity(5).with_handler(
+    let mut registry = TxRegistry::new().with_handler(
         0,
         TxEnvelope::as_legacy,
         handler(
