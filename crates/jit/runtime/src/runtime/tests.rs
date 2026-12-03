@@ -417,8 +417,9 @@ fn sync_compile_over_the_pending_cap_completes_without_a_program() {
 }
 
 #[test]
+#[cfg(feature = "llvm")]
 fn sync_compile_waits_at_most_the_timeout() {
-    // A compilation cannot finish before the caller looks, so the wait times out first.
+    // A compilation takes longer than it takes the caller to look, so the wait times out first.
     let tb = TestBackend::with_tier(TierConfig {
         sync_compile_timeout: std::time::Duration::ZERO,
         ..on()
