@@ -788,6 +788,12 @@ mod tests {
         blst_p2_cneg, blst_p2_generator, blst_p2_to_affine,
     };
 
+    fn fp_from_u64(value: u64) -> blst_fp {
+        let mut fp = blst_fp::default();
+        unsafe { blst_fp_from_uint64(&mut fp, [value, 0, 0, 0, 0, 0].as_ptr()) };
+        fp
+    }
+
     /// Deterministic xorshift64 test inputs.
     struct Rng(u64);
 
@@ -821,11 +827,7 @@ mod tests {
 
         /// A point on the G1 curve, usually outside the subgroup.
         fn p1_on_curve(&mut self) -> blst_p1_affine {
-            let four = {
-                let mut fp = blst_fp::default();
-                unsafe { blst_fp_from_uint64(&mut fp, [4, 0, 0, 0, 0, 0].as_ptr()) };
-                fp
-            };
+            let four = fp_from_u64(4);
             loop {
                 let x = self.fp();
                 let mut rhs = blst_fp::default();
@@ -897,7 +899,9 @@ mod tests {
     fn p1_points(rng: &mut Rng) -> Vec<blst_p1_affine> {
         let generator = unsafe { *blst_p1_generator() };
         let generator = p1_to_affine(&generator);
-        let mut points = vec![generator, blst_p1_affine::default()];
+        // `(0, 2)` is a finite point on the curve, not infinity.
+        let zero_x = blst_p1_affine { x: blst_fp::default(), y: fp_from_u64(2) };
+        let mut points = vec![generator, blst_p1_affine::default(), zero_x];
         for _ in 0..100 {
             let scalar = rng.scalar();
             points.push(p1_scalar_mul(&generator, &scalar));
@@ -945,5 +949,95 @@ mod tests {
                 assert_eq!(p2_add_affine(b, a), reference_p2_add(b, a), "{b:?} + {a:?}");
             }
         }
+    }
+
+    fn g1_point(p: &blst_p1_affine) -> G1Point {
+        let bytes = encode_g1_point(p);
+        (bytes[..FP_LENGTH].try_into().unwrap(), bytes[FP_LENGTH..].try_into().unwrap())
+    }
+
+    fn g2_point(p: &blst_p2_affine) -> G2Point {
+        let b = encode_g2_point(p);
+        let fp = |i: usize| <[u8; FP_LENGTH]>::try_from(&b[i * FP_LENGTH..(i + 1) * FP_LENGTH]);
+        (fp(0).unwrap(), fp(1).unwrap(), fp(2).unwrap(), fp(3).unwrap())
+    }
+
+    /// Inputs with the same bytes must give the same output or error as the Jacobian path.
+    #[test]
+    fn p1_add_affine_bytes_matches_blst() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let generator = p1_to_affine(&unsafe { *blst_p1_generator() });
+        let valid = [
+            generator,
+            blst_p1_affine::default(),
+            blst_p1_affine { x: blst_fp::default(), y: fp_from_u64(2) },
+            p1_scalar_mul(&generator, &rng.scalar()),
+            rng.p1_on_curve(),
+        ];
+        let mut inputs = valid.iter().map(g1_point).collect::<Vec<_>>();
+        let (x, y) = inputs[0];
+        let not_canonical = [0xff; FP_LENGTH];
+        inputs.extend([
+            // Off curve.
+            ([0; FP_LENGTH], [1; FP_LENGTH]),
+            (y, x),
+            // Non-canonical coordinates, including `p` itself.
+            (MODULUS_REPR, y),
+            (x, MODULUS_REPR),
+            (not_canonical, not_canonical),
+            (MODULUS_REPR, MODULUS_REPR),
+        ]);
+        for a in &inputs {
+            for b in &inputs {
+                let expected = read_g1_no_subgroup_check(&a.0, &a.1).and_then(|a| {
+                    let b = read_g1_no_subgroup_check(&b.0, &b.1)?;
+                    Ok(encode_g1_point(&reference_p1_add(&a, &b)))
+                });
+                assert_eq!(p1_add_affine_bytes(*a, *b), expected, "{a:?} + {b:?}");
+            }
+        }
+        assert_eq!(
+            p1_add_affine_bytes(inputs[0], inputs[5]),
+            Err(PrecompileHalt::Bls12381G1NotOnCurve)
+        );
+        assert_eq!(p1_add_affine_bytes(inputs[8], inputs[0]), Err(PrecompileHalt::NonCanonicalFp));
+    }
+
+    #[test]
+    fn p2_add_affine_bytes_matches_blst() {
+        let mut rng = Rng(0x0fed_cba9_8765_4321);
+        let generator = p2_to_affine(&unsafe { *blst_p2_generator() });
+        let valid = [
+            generator,
+            blst_p2_affine::default(),
+            p2_scalar_mul(&generator, &rng.scalar()),
+            rng.p2_on_curve(),
+        ];
+        let mut inputs = valid.iter().map(g2_point).collect::<Vec<_>>();
+        let (x0, x1, y0, y1) = inputs[0];
+        let not_canonical = [0xff; FP_LENGTH];
+        inputs.extend([
+            // Off curve.
+            (x0, x1, y1, y0),
+            ([0; FP_LENGTH], [0; FP_LENGTH], [1; FP_LENGTH], [0; FP_LENGTH]),
+            // Non-canonical coordinates, including `p` itself.
+            (MODULUS_REPR, x1, y0, y1),
+            (x0, x1, y0, MODULUS_REPR),
+            (not_canonical, not_canonical, not_canonical, not_canonical),
+        ]);
+        for a in &inputs {
+            for b in &inputs {
+                let expected = read_g2_no_subgroup_check(&a.0, &a.1, &a.2, &a.3).and_then(|a| {
+                    let b = read_g2_no_subgroup_check(&b.0, &b.1, &b.2, &b.3)?;
+                    Ok(encode_g2_point(&reference_p2_add(&a, &b)))
+                });
+                assert_eq!(p2_add_affine_bytes(*a, *b), expected, "{a:?} + {b:?}");
+            }
+        }
+        assert_eq!(
+            p2_add_affine_bytes(inputs[0], inputs[4]),
+            Err(PrecompileHalt::Bls12381G2NotOnCurve)
+        );
+        assert_eq!(p2_add_affine_bytes(inputs[6], inputs[0]), Err(PrecompileHalt::NonCanonicalFp));
     }
 }
