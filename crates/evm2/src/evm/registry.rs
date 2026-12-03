@@ -364,6 +364,9 @@ where
     }
 }
 
+/// A shared type-erased transaction handler and the type byte it handles.
+type TypedTxHandler<T, Output> = (u8, Arc<dyn ErasedTxHandler<T, Output>>);
+
 /// A type-erased transaction handler registry keyed by transaction type byte.
 ///
 /// Cloning is cheap and clones share handler instances. Registering on a clone copies the table
@@ -371,7 +374,7 @@ where
 pub struct TxRegistry<T: EvmTypesHost, Output = ()> {
     /// Handlers with their type bytes, one per type byte. Registries hold a handful of handlers,
     /// so a scan beats hashing the type byte and building the table costs a single allocation.
-    handlers: Arc<Vec<(u8, Arc<dyn ErasedTxHandler<T, Output>>)>>,
+    handlers: Arc<Vec<TypedTxHandler<T, Output>>>,
 }
 
 impl<T: EvmTypesHost, Output> fmt::Debug for TxRegistry<T, Output> {
