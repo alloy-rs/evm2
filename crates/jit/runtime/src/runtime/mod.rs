@@ -24,19 +24,19 @@ use worker::SyncNotifier;
 use alloy_primitives::B256;
 #[cfg(test)]
 use backend::PrepareAotRequest;
-#[cfg(test)]
+#[cfg(all(test, feature = "llvm"))]
 use evm2::SpecId;
 
 mod api;
 #[cfg(test)]
 pub(crate) use api::AotRequest;
-#[cfg(test)]
+#[cfg(all(test, feature = "llvm"))]
 pub(crate) use api::ProgramKind;
 pub(crate) use api::{CompileStatus, CompiledProgram};
 
 mod config;
 pub(crate) use config::BackendConfig;
-#[cfg(test)]
+#[cfg(all(test, feature = "llvm"))]
 pub(crate) use config::HostConfig;
 pub use config::{JitMode, RuntimeConfig};
 
@@ -46,9 +46,11 @@ mod stats;
 pub use stats::RuntimeStatsSnapshot;
 
 mod storage;
+#[cfg(all(test, feature = "llvm"))]
+pub(crate) use storage::RuntimeArtifactStore;
 pub(crate) use storage::{ArtifactKey, RuntimeCacheKey};
 #[cfg(test)]
-pub(crate) use storage::{ArtifactManifest, ArtifactStore, RuntimeArtifactStore, StoredArtifact};
+pub(crate) use storage::{ArtifactManifest, ArtifactStore, StoredArtifact};
 
 #[cfg(all(feature = "llvm", unix))]
 mod out_of_process;
@@ -349,7 +351,7 @@ impl JitBackend {
     }
 
     /// Returns the compiled program of `code_hash` for `spec_id`, if it is resident.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "llvm"))]
     pub(crate) fn get_compiled(
         &self,
         code_hash: B256,
@@ -455,7 +457,7 @@ impl JitBackend {
     /// Returns `Ok(())` when the preparation attempt completed, whether it
     /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
     /// the result after this returns.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "llvm"))]
     pub(crate) fn prepare_aot_sync(&self, req: AotRequest) -> eyre::Result<()> {
         self.prepare_aot_batch_sync(vec![req])
     }
@@ -486,7 +488,7 @@ impl JitBackend {
     /// Returns `Ok(())` when all preparation attempts completed, whether they
     /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
     /// the results after this returns.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "llvm"))]
     pub(crate) fn prepare_aot_batch_sync(&self, reqs: Vec<AotRequest>) -> eyre::Result<()> {
         self.ensure_started()?;
         if reqs.is_empty() {

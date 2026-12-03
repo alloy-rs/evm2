@@ -4,10 +4,9 @@ use super::{config::Tuning, *};
 #[cfg(feature = "llvm")]
 use alloy_primitives::B256;
 use alloy_primitives::Bytes;
-use evm2::{
-    SpecId,
-    tier::{Tier2Compile, TierConfig},
-};
+#[cfg(feature = "llvm")]
+use evm2::tier::Tier2Compile;
+use evm2::{SpecId, tier::TierConfig};
 use std::sync::Arc;
 #[cfg(feature = "llvm")]
 use std::sync::Mutex;

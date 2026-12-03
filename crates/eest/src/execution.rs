@@ -125,7 +125,7 @@ impl ExecutionResources {
 
     #[cfg(not(feature = "jit"))]
     #[inline]
-    pub(crate) fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {}
+    pub(crate) const fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {}
 }
 
 impl ExecutionResources {

@@ -95,6 +95,7 @@ pub(crate) struct CompileJob {
 }
 
 /// Result of a compilation attempt, sent back from a worker to the backend.
+#[cfg_attr(not(feature = "llvm"), allow(dead_code))]
 pub(crate) struct WorkerResult {
     /// The key that was compiled.
     pub(crate) key: RuntimeCacheKey,

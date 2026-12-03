@@ -270,8 +270,9 @@ mod tests {
         tier::TierConfig,
     };
 
+    use crate::runtime::BackendConfig;
     #[cfg(feature = "llvm")]
-    use crate::runtime::{BackendConfig, RuntimeConfig};
+    use crate::runtime::RuntimeConfig;
     #[cfg(feature = "llvm")]
     use alloy_primitives::{Address, hex};
     #[cfg(feature = "llvm")]

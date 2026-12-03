@@ -109,6 +109,7 @@ impl Default for RuntimeConfig {
 /// The settings of a backend: the [`RuntimeConfig`] and what the backend derives from the host.
 ///
 /// Tests set the fields that `RuntimeConfig` does not expose.
+#[cfg_attr(not(feature = "llvm"), allow(dead_code))]
 #[derive(Clone, derive_more::Debug)]
 pub(crate) struct BackendConfig {
     /// The tier config that the backend was built with, which decides when code is compiled and
@@ -247,6 +248,7 @@ impl Default for BackendConfig {
 }
 
 /// Tuning knobs that are not tier knobs.
+#[cfg_attr(not(feature = "llvm"), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tuning {
     /// Capacity of the channel between API callers and the backend.
@@ -305,6 +307,7 @@ impl Default for Tuning {
 }
 
 /// Opcode table of the host's execution config, which compiled code must match.
+#[cfg_attr(not(feature = "llvm"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) struct HostOpcodes {
     pub(crate) view: Arc<OpcodeView>,
@@ -313,6 +316,7 @@ pub(crate) struct HostOpcodes {
 }
 
 /// Immutable type identity and layout for an in-process JIT host.
+#[cfg_attr(not(feature = "llvm"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) struct HostConfig {
     pub(crate) type_id: TypeId,
@@ -364,7 +368,7 @@ impl HostConfig {
     ///
     /// # Safety
     /// Every address must match the selected host type and the corresponding builtin's C ABI.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "llvm"))]
     pub(crate) unsafe fn with_resolver(mut self, resolver: fn(Builtin) -> usize) -> Self {
         self.resolver = Some(resolver);
         self
