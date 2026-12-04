@@ -26,7 +26,11 @@
 //! fit, the dispatch runs the first opcode of the sequence on its own, and the rest follow in the
 //! code, so each opcode halts at its own check. Opcodes that may fail, such as memory accesses,
 //! charge their own static gas as they run, so they halt with the gas the opcodes before them
-//! left.
+//! left. A sequence that halts in the middle leaves the program counter at its start and the stack
+//! as it was before it, which only a halt that discards the frame allows.
+//!
+//! An opcode that a sequence runs gets a program counter at its own place in the code, and must
+//! not move it. JUMP and JUMPI, which end a sequence, are the only ones that do.
 //!
 //! [`InstructionLogic`]: super::private::InstructionLogic
 
@@ -130,6 +134,11 @@ pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
     let config = C::OPCODE_CONFIG;
     let base = OpcodeConfig::<T>::base::<C>();
     let mut ops = Ops { fusable: OpcodeSet::EMPTY, free: OpcodeSet::EMPTY };
+    // A jump runs the JUMPDEST it lands on itself, so it fuses only if the JUMPDEST is the base
+    // one.
+    let jumpdest = !config.is_unknown_opcode(op::JUMPDEST)
+        && !config.instruction(op::JUMPDEST).flags.contains(InstructionFlags::HOOKED)
+        && !config.is_overridden(&base, op::JUMPDEST);
     let mut i = 0;
     while i < 256 {
         let op = i as u8;
@@ -142,7 +151,7 @@ pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
             continue;
         }
         let fusable = if is_structural(op) {
-            !config.is_overridden(&base, op)
+            !config.is_overridden(&base, op) && (jumpdest || !matches!(op, op::JUMP | op::JUMPI))
         } else if let Some(logic) = config.instruction_logic(op) {
             let info = OpCode::new_or_unknown(op);
             logic.inputs == info.inputs() && logic.outputs == info.outputs()
@@ -157,7 +166,7 @@ pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
 }
 
 /// How a superinstruction of `C` charges the static gas of its opcodes.
-struct Gas<T, C>(PhantomData<fn() -> (T, C)>);
+struct StaticGas<T, C>(PhantomData<fn() -> (T, C)>);
 
 /// The static gas a superinstruction charges, and when.
 #[derive(Clone, Copy)]
@@ -172,7 +181,7 @@ struct Charges {
     after: u16,
 }
 
-impl<T: EvmTypesHost, C: EvmConfig<T>> Gas<T, C> {
+impl<T: EvmTypesHost, C: EvmConfig<T>> StaticGas<T, C> {
     /// The opcodes that may fail other than by running out of static gas: those with dynamic gas,
     /// such as memory expansion, and custom ones.
     const FALLIBLE: OpcodeSet = {
@@ -230,7 +239,7 @@ const fn opcode_config<T: EvmTypesHost, C: EvmConfig<T>>() -> OpcodeConfig<T> {
         ($($i:literal)*) => {$(
             let sx = PATTERNS[$i];
             if ops.is_active(sx) {
-                config.set_instruction::<SxInstr<C, $i>>(sx.slot, Gas::<T, C>::charges(sx).up_front);
+                config.set_instruction::<SxInstr<C, $i>>(sx.slot, StaticGas::<T, C>::charges(sx).up_front);
             }
         )*};
     }
@@ -263,7 +272,7 @@ const fn flags<T: EvmTypesHost, C: EvmConfig<T>>(sx: Sx) -> InstructionFlags {
     // Opcodes that may fail charge their own gas, which the interpreter keeps current for them.
     let mut i = 0;
     while i < sx.len() {
-        if Gas::<T, C>::FALLIBLE.contains(sx.op(i)) {
+        if StaticGas::<T, C>::FALLIBLE.contains(sx.op(i)) {
             flags = flags.union(InstructionFlags::DYNAMIC_GAS);
         }
         i += 1;
@@ -441,7 +450,7 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
                     let Some(logic) = (const { C::OPCODE_CONFIG.instruction_logic(PATTERNS[I].op($i)) }) else {
                         unreachable!()
                     };
-                    let before = const { Gas::<T, C>::charges(PATTERNS[I]).before[$i] };
+                    let before = const { StaticGas::<T, C>::charges(PATTERNS[I]).before[$i] };
                     if before != 0 {
                         spend(state, before)?;
                     }
@@ -452,7 +461,10 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
                         _ => [Word::ZERO; 2],
                     };
                     let used = logic.inputs.max(logic.outputs) as usize;
-                    (logic.run)(pc, state, &mut slots[..used])?;
+                    // The opcode sees its own place in the code.
+                    // SAFETY: The opcode is in the code.
+                    let mut here = Pc::new(unsafe { code.add(const { PATTERNS[I].offsets()[$i] }) });
+                    (logic.run)(&mut here, state, &mut slots[..used])?;
                     if logic.outputs == 1 {
                         v[out] = slots[0];
                     }
@@ -461,7 +473,7 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
         )*};
     }
     steps!(0 1 2 3 4 5 6 7);
-    let after = const { Gas::<T, C>::charges(PATTERNS[I]).after };
+    let after = const { StaticGas::<T, C>::charges(PATTERNS[I]).after };
     if after != 0 {
         spend(state, after)?;
     }
@@ -520,8 +532,7 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     let skip = (unsafe { *pc.as_ptr() } == op::JUMPDEST) as usize;
     // SAFETY: `state` is valid for the call.
     let (gas, _) = unsafe { split_gas_state(&raw mut *state) };
-    // JUMPDEST costs 1 gas in every spec.
-    gas.spend(skip as u64)?;
+    gas.spend(skip as u64 * const { C::OPCODE_CONFIG.static_gas(op::JUMPDEST) as u64 })?;
     // SAFETY: Past a JUMPDEST is the next instruction.
     unsafe { pc.advance_unchecked(skip) };
     Ok(())
@@ -706,6 +717,89 @@ mod tests {
             OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
         config.set_instruction::<add_plus_one<TestTypes>>(op::ADD, 3);
         config
+    }
+
+    /// ADD, plus the opcode at its own place in the code, which a fused ADD must still see.
+    #[instruction(EvmTypes = TestTypes)]
+    fn add_opcode(cx: _, [a, b]: [Word]) -> out {
+        *out = a.wrapping_add(*b).wrapping_add(Word::from(cx.pc.op()));
+    }
+
+    struct AddsOpcode;
+
+    impl EvmConfig<TestTypes> for AddsOpcode {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
+            let mut config =
+                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<add_opcode>(op::ADD, 3);
+            config
+        };
+    }
+
+    /// A JUMPDEST that costs more, and one that does something else.
+    struct DearJumpdest;
+
+    impl EvmConfig<TestTypes> for DearJumpdest {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
+            let mut config =
+                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_static_gas(op::JUMPDEST, 5);
+            config
+        };
+    }
+
+    #[instruction(no_stack_preamble, EvmTypes = TestTypes)]
+    fn pushing_jumpdest() -> Result {
+        stack.push(Word::from(9))
+    }
+
+    struct OverridesJumpdest;
+
+    impl EvmConfig<TestTypes> for OverridesJumpdest {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
+            let mut config =
+                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<pushing_jumpdest>(op::JUMPDEST, 1);
+            config
+        };
+    }
+
+    /// Opcodes that a sequence runs see their own opcode and place in the code, and a jump runs the
+    /// JUMPDEST it lands on with the gas and the instruction of its config.
+    #[test]
+    fn custom_opcodes_see_their_place() {
+        use op::*;
+        // PUSH1 ADD, with a custom ADD that adds its own opcode.
+        let code = [PUSH1, 7, PUSH1, 5, PUSH1, 1, ADD, STOP];
+        let config = ExecutionConfig::<TestTypes>::for_config::<AddsOpcode>;
+        assert!(super::ops::<TestTypes, AddsOpcode>().fusable.contains(ADD));
+        let regular = run(&code, 100, config(), false);
+        assert_eq!(regular, run(&code, 100, config(), true));
+        let Outcome::Halted { stack, .. } = regular else { panic!("halted") };
+        assert_eq!(stack, [Word::from(7), Word::from(6 + ADD as u64)]);
+
+        // PUSH2 JUMP to a JUMPDEST, with another JUMPDEST: no jump fuses.
+        let code = [PUSH2, 0, 4, JUMP, JUMPDEST, STOP];
+        for gas in 0..40 {
+            let dear = ExecutionConfig::<TestTypes>::for_config::<DearJumpdest>;
+            assert_eq!(run(&code, gas, dear(), false), run(&code, gas, dear(), true), "gas {gas}");
+            let other = ExecutionConfig::<TestTypes>::for_config::<OverridesJumpdest>;
+            assert_eq!(
+                run(&code, gas, other(), false),
+                run(&code, gas, other(), true),
+                "gas {gas}"
+            );
+        }
+        let ops = super::ops::<TestTypes, OverridesJumpdest>();
+        assert!(!ops.fusable.contains(JUMP) && !ops.fusable.contains(JUMPI));
+        // The dearer one has its gas charged in the jump, which still fuses.
+        let outcome =
+            run(&code, 100, ExecutionConfig::<TestTypes>::for_config::<DearJumpdest>(), true);
+        let Outcome::Halted { gas, .. } = outcome else { panic!("halted") };
+        assert_eq!(100 - gas, 3 + 8 + 5);
     }
 
     #[test]

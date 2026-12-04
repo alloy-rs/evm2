@@ -190,7 +190,6 @@ impl Kernel for Portable {
 /// The superinstructions of a configuration, prepared for [`translate`].
 #[derive(Clone, Debug)]
 pub(crate) struct Matcher {
-    ops: Ops,
     /// By opcode: the hashes of the first opcode of an active pattern, or [`HASH_SLOT`] for a slot
     /// in use; zero otherwise.
     pub(super) hash_a: [u8; 256],
@@ -202,13 +201,14 @@ pub(crate) struct Matcher {
     blocks: [Block; BLOCKS],
     filler: u8,
     active: bool,
+    /// A bit per pattern of [`PATTERNS`] that applies.
+    patterns: u128,
 }
 
 impl Matcher {
     /// Prepares the superinstructions that apply with `ops`; see [`Ops::is_active`].
     pub(crate) const fn new(ops: Ops) -> Self {
         let mut m = Self {
-            ops,
             hash_a: [0; 256],
             hash_b: [0; 256],
             filter: [0; 128],
@@ -216,6 +216,7 @@ impl Matcher {
             blocks: [Block::NONE; BLOCKS],
             filler: op::INVALID,
             active: false,
+            patterns: 0,
         };
         let mut slots = OpcodeSet::EMPTY;
         let mut i = 0;
@@ -224,6 +225,7 @@ impl Matcher {
                 slots.insert(PATTERNS[i].slot);
                 m.hash_b[PATTERNS[i].slot as usize] = HASH_SLOT;
                 m.active = true;
+                m.patterns |= 1 << i;
             }
             i += 1;
         }
@@ -291,10 +293,11 @@ impl Matcher {
         m
     }
 
-    /// Returns the opcodes it was prepared for.
+    /// Returns what translation depends on: the patterns that apply, and the opcode that replaces
+    /// slot bytes in the code. Matchers with the same signature translate code alike.
     #[inline]
-    pub(crate) const fn ops(&self) -> &Ops {
-        &self.ops
+    pub(crate) const fn signature(&self) -> (u128, u8) {
+        (self.patterns, self.filler)
     }
 
     /// Returns whether any superinstruction applies.

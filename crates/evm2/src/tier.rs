@@ -17,7 +17,7 @@ use crate::{
     bytecode::Bytecode,
     interpreter::{
         Gas,
-        sx::{self, Matcher, Ops},
+        sx::{self, Matcher},
     },
     once_lock::OnceLock,
 };
@@ -303,25 +303,22 @@ impl Default for TierConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     pub(crate) config: TierConfig,
-    /// Whether frames run superinstructions: they are on, some apply to the opcode config, and the
-    /// opcode config adds no opcodes, or the integrator asserts that those read no immediates.
+    /// Whether frames run superinstructions: they are on, and the opcode config adds no opcodes,
+    /// or the integrator asserts that those read no immediates.
     superinstructions: bool,
     /// Whether frames count their work: some way of running is on.
     counts: bool,
 }
 
 impl Policy {
-    /// Returns the policy of `config` under `opcode_config`, where superinstructions apply if
-    /// `has_superinstructions`.
+    /// Returns the policy of `config` under `opcode_config`.
     pub(crate) const fn new<T: EvmTypesHost>(
         config: TierConfig,
         opcode_config: &OpcodeConfig<T>,
-        has_superinstructions: bool,
     ) -> Self {
         Self {
             config,
             superinstructions: config.superinstructions
-                && has_superinstructions
                 && (!opcode_config.adds_opcodes() || config.superinstructions_added_opcodes),
             counts: config.superinstructions || config.compile,
         }
@@ -334,10 +331,11 @@ impl Policy {
     }
 }
 
-/// Returns the copy of `code` with the superinstructions of `matcher` that a frame starts on, or
-/// `None` if it runs the bytecode: the code is not hot, has no site, or never tiers up.
+/// Returns the translation of `code` with the superinstructions of `matcher` that a frame starts
+/// on, or `None` if it runs the bytecode: the code is not hot, never tiers up, is too long to
+/// translate, has no site, or was translated for a config whose superinstructions differ.
 ///
-/// The copy is built when the first frame that needs it enters, for the opcodes of `matcher`.
+/// The translation is made when the first frame that needs it enters.
 #[inline(always)]
 pub(crate) fn enter<'a>(
     code: &'a Bytecode,
@@ -357,12 +355,15 @@ pub(crate) fn enter<'a>(
     if code.len() > sx::MAX_LEN {
         return None;
     }
-    let (ops, copy) = tier.superinstructions.get_or_init(|| {
+    let translation = tier.superinstructions.get_or_init(|| {
         let jumps = code.jump_table().as_slice();
-        (*matcher.ops(), sx::translate(code.bytes_slice(), code.len(), matcher, jumps))
+        let copy = sx::translate(code.bytes_slice(), code.len(), matcher, jumps);
+        // A translation that changed nothing is the code itself.
+        let changed = copy[..code.len()] != code.bytes_slice()[..code.len()];
+        Translation { signature: matcher.signature(), copy: changed.then_some(copy) }
     });
-    // The copy was translated for other opcodes if the code ran under another config first.
-    (ops == matcher.ops()).then_some(copy)
+    // The code was translated for other superinstructions if it ran under another config first.
+    if translation.signature == matcher.signature() { translation.copy.as_deref() } else { None }
 }
 
 /// Adds the work of a frame of `code` that spent `gas` to its hotness, until the hotness is high
@@ -392,6 +393,15 @@ pub(crate) fn exit(code: &Bytecode, policy: &Policy, gas: &Gas) {
     tier.hotness.store(if saturated { u32::MAX } else { hotness }, Relaxed);
 }
 
+/// The translation of a bytecode to superinstructions.
+#[derive(Debug)]
+struct Translation {
+    /// What the translation depends on, as [`Matcher::signature`] returns it.
+    signature: (u128, u8),
+    /// The translated code, or `None` if no superinstruction applies to the code.
+    copy: Option<Box<[u8]>>,
+}
+
 /// What a [`Bytecode`] has done and gained on the way up the tiers. Empty and EIP-7702 bytecode
 /// have none, since they never tier up.
 ///
@@ -407,7 +417,7 @@ pub struct BytecodeTier {
     /// run in parallel may lose some of it, or overwrite what another one set.
     hotness: AtomicU32,
     /// The copy with superinstructions.
-    superinstructions: OnceLock<(Ops, Box<[u8]>)>,
+    superinstructions: OnceLock<Translation>,
     /// The compiled code.
     compiled: OnceLock<CompiledCode>,
 }
@@ -656,7 +666,7 @@ mod tests {
 
     #[test]
     fn superinstructions_start_on_the_second_entry() {
-        let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
+        let code = legacy_bytecode([op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::STOP]);
         let mut host =
             host(SpecId::OSAKA, TierConfig { superinstructions_per_byte: 0, ..TierConfig::reth() });
         let (first, superinstructions) = run(&code, &mut host, 1_000);
@@ -678,7 +688,7 @@ mod tests {
 
     #[test]
     fn superinstructions_threshold_is_inclusive() {
-        let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
+        let code = legacy_bytecode([op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::STOP]);
         let (outcome, _) = run(&code, &mut host(SpecId::OSAKA, NEVER), 1_000);
         let charge = 1_000 + (1_000 - outcome.gas_remaining) as u32;
         let tier = TierConfig {
@@ -781,7 +791,7 @@ mod tests {
         );
 
         // A frame promotes the code once its hotness reaches the threshold for its length.
-        let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
+        let code = legacy_bytecode([op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::STOP]);
         let (outcome, _) = run(&code, &mut host(SpecId::OSAKA, NEVER), 1_000);
         let charge = 1_000 + (1_000 - outcome.gas_remaining) as u32;
         let tier = TierConfig {
@@ -791,8 +801,8 @@ mod tests {
         };
         let long = legacy_bytecode(code.original_bytes());
         let mut host = host(SpecId::OSAKA, tier);
-        // The threshold is `charge * (1 + 5)`: the sixth entry after five charges.
-        for entry in 0..6 {
+        // The threshold is `charge * (1 + 6)`: the entry after seven charges.
+        for entry in 0..7 {
             assert!(!run(&long, &mut host, 1_000).1, "entry {entry}");
         }
         assert!(run(&long, &mut host, 1_000).1);
@@ -852,7 +862,7 @@ mod tests {
 
     #[test]
     fn inspected_frames_run_the_interpreter_and_count_nothing() {
-        let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
+        let code = legacy_bytecode([op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::STOP]);
         let mut host = host(SpecId::OSAKA, ALWAYS);
         for _ in 0..3 {
             let message =
@@ -875,8 +885,8 @@ mod tests {
         assert!(run(&bytecode, &mut host(SpecId::CANCUN, ALWAYS), 1_000).1);
         // Another spec with the same opcodes reuses it.
         assert!(run(&bytecode, &mut host(SpecId::PRAGUE, ALWAYS), 1_000).1);
-        // One with other opcodes does not.
-        assert!(!run(&bytecode, &mut host(SpecId::OSAKA, ALWAYS), 1_000).1);
+        // So does one that defines opcodes that no superinstruction uses.
+        assert!(run(&bytecode, &mut host(SpecId::OSAKA, ALWAYS), 1_000).1);
         // One that gives `DUPN` an immediate runs no superinstructions, with the same result.
         let (outcome, superinstructions) =
             run(&bytecode, &mut host(SpecId::AMSTERDAM, ALWAYS), 1_000);
@@ -886,7 +896,7 @@ mod tests {
             run(&legacy_bytecode(code), &mut host(SpecId::AMSTERDAM, NEVER), 1_000).0
         );
 
-        // A config with other opcodes runs the interpreter on the copy of this one's.
+        // A config with other superinstructions runs the interpreter on the copy of this one's.
         let mut custom = host(SpecId::OSAKA, ALWAYS);
         custom.execution_config = ExecutionConfig::for_config::<OverridesPop>().with_tier(ALWAYS);
         let (outcome, superinstructions) = run(&bytecode, &mut custom, 1_000);

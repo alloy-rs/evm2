@@ -127,7 +127,7 @@ use crate::{
         MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
     },
     registry::{HandlerResult, TxRegistry},
-    tier::TierConfig,
+    tier::{Policy, TierConfig},
     trustme,
     version::{EvmFeatures, GasId, GasParams},
 };
@@ -471,7 +471,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         if let Some(tier) = self.interpreter_runner.as_ref().and_then(|runner| runner.tier_config())
         {
             let config = TierConfig { compile: tier.compile && supported, ..tier };
-            self.execution_config.set_tier(config);
+            self.execution_config.tier = Policy::new(config, self.execution_config.opcode_config());
         }
     }
 

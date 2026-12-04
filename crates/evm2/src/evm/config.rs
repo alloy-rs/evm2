@@ -228,11 +228,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             match_loop,
             #[cfg(dispatch_match)]
             sx_match_loop,
-            tier: Policy::new(
-                TierConfig::reth(),
-                opcode_config,
-                SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::SX[i].is_some(),
-            ),
+            tier: Policy::new(TierConfig::reth(), opcode_config),
             sx: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::SX[i],
         }
     }
@@ -251,11 +247,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
             #[cfg(dispatch_match)]
             sx_match_loop: ConfigInstrTables::<T, C>::SX_MATCH_LOOP,
-            tier: Policy::new(
-                TierConfig::reth(),
-                C::OPCODE_CONFIG,
-                ConfigInstrTables::<T, C>::SX.is_some(),
-            ),
+            tier: Policy::new(TierConfig::reth(), C::OPCODE_CONFIG),
             sx: ConfigInstrTables::<T, C>::SX,
         }
     }
@@ -291,13 +283,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     /// the config the runner was built with.
     #[inline]
     pub const fn with_tier(mut self, tier: TierConfig) -> Self {
-        self.set_tier(tier);
+        self.tier = Policy::new(tier, self.opcode_config);
         self
-    }
-
-    /// Sets the tier config and the policy that follows from it and from this config's opcodes.
-    pub(crate) const fn set_tier(&mut self, tier: TierConfig) {
-        self.tier = Policy::new(tier, self.opcode_config, self.sx.is_some());
     }
 
     /// Returns the thresholds at which bytecode moves up the tiers.

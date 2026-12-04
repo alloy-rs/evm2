@@ -37,7 +37,6 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     // Borrows the immutable allocations of `bytecode`. Cleared before replacing it; accessors
     // must shorten the erased lifetime to the borrow of this interpreter.
     bytecode_ref: Option<BytecodeRef<'static>>,
-    // Whether `pc` and `bytecode_ref` point into the code translated to superinstructions.
     pub(in crate::interpreter) memory: Memory,
     pub(in crate::interpreter) return_data: Bytes,
 
@@ -641,13 +640,14 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                     let config = unsafe { self.execution_config_detached() };
                     // The copy is translated along the instructions that start at the first byte,
                     // so a frame that starts elsewhere, in what may be data, runs the original.
-                    if let Some(table) = config.sx_table()
+                    let table = config.sx_table();
+                    if let Some(table) = table
                         && let Some(copy) = tier::enter(self.bytecode, &config.tier, &table.matcher)
                         && self.pc() == 0
                     {
                         self.enter_superinstructions(copy.as_ptr());
                     }
-                    let stop = match config.sx_table() {
+                    let stop = match table {
                         #[cfg_attr(dispatch_match, allow(unused_variables))]
                         Some(table) if self.superinstructions => core::cfg_select! {
                             // SAFETY: `prepare_run` prepared the interpreter, and the config is the
