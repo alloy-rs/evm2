@@ -7,15 +7,16 @@ use crate::precompiles::{
     bls12_381_const::{FP_LENGTH, G1_LENGTH, G2_LENGTH, SCALAR_LENGTH, SCALAR_LENGTH_BITS},
 };
 use alloc::vec::Vec;
+use alloy_primitives::aliases::U384;
 use blst::{
-    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_from_bendian,
-    blst_fp_inverse, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub, blst_fp2,
-    blst_fp2_add, blst_fp2_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr, blst_fp2_sub,
-    blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n, blst_p1,
-    blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine,
-    blst_p1_mult, blst_p1_to_affine, blst_p2, blst_p2_affine, blst_p2_affine_in_g2,
-    blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult, blst_p2_to_affine, blst_scalar,
-    blst_scalar_from_be_bytes, blst_scalar_from_bendian,
+    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
+    blst_fp_from_bendian, blst_fp_from_uint64, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr,
+    blst_fp_sub, blst_fp2, blst_fp2_add, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
+    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
+    blst_p1, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine,
+    blst_p1_mult, blst_p2, blst_p2_affine, blst_p2_affine_in_g2, blst_p2_affine_on_curve,
+    blst_p2_from_affine, blst_p2_mult, blst_scalar, blst_scalar_from_be_bytes,
+    blst_scalar_from_bendian, blst_uint64_from_fp,
 };
 
 // Big-endian non-Montgomery form.
@@ -31,11 +32,62 @@ const SCALAR_MODULUS_REPR: [u8; 32] = [
     0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
 ];
 
+/// The base field modulus.
+const MODULUS: U384 = U384::from_be_bytes(MODULUS_REPR);
+
+/// Returns `1 / a`, or zero if `a` is zero, as blst's own inversion does.
+///
+/// blst inverts in constant time, which precompiles do not need since their inputs are public.
+/// Lehmer's extended GCD from ruint is faster for this modulus.
 #[inline]
-fn p1_to_affine(p: &blst_p1) -> blst_p1_affine {
+fn fp_inverse_vartime(a: &blst_fp) -> blst_fp {
+    let mut limbs = [0u64; 6];
+    // SAFETY: `limbs` holds the 6 limbs of a field element, and `a` is a blst value.
+    unsafe { blst_uint64_from_fp(limbs.as_mut_ptr(), a) };
+    let inverse = U384::from_limbs(limbs).inv_mod(MODULUS).unwrap_or_default();
+    let mut out = blst_fp::default();
+    // SAFETY: `inverse` has 6 limbs and is below the modulus, and `out` is a blst value.
+    unsafe { blst_fp_from_uint64(&mut out, inverse.as_limbs().as_ptr()) };
+    out
+}
+
+/// Returns `1 / a` in Fp2, or zero if `a` is zero, as `(a0 - a1 u) / (a0^2 + a1^2)` with one
+/// variable-time Fp inversion.
+#[inline]
+fn fp2_inverse_vartime(a: &blst_fp2) -> blst_fp2 {
+    let [a0, a1] = &a.fp;
+    let mut out = blst_fp2::default();
+    // SAFETY: all inputs are valid blst values.
+    unsafe {
+        let mut t0 = blst_fp::default();
+        let mut t1 = blst_fp::default();
+        blst_fp_sqr(&mut t0, a0);
+        blst_fp_sqr(&mut t1, a1);
+        let mut norm = blst_fp::default();
+        blst_fp_add(&mut norm, &t0, &t1);
+        let norm_inverse = fp_inverse_vartime(&norm);
+        blst_fp_mul(&mut out.fp[0], a0, &norm_inverse);
+        blst_fp_mul(&mut t1, a1, &norm_inverse);
+        blst_fp_cneg(&mut out.fp[1], &t1, true);
+    }
+    out
+}
+
+/// Converts a Jacobian point `(X, Y, Z)` to affine `(X / Z^2, Y / Z^3)` like
+/// `blst_p1_to_affine`, which maps infinity to `(0, 0)`, but with a variable-time inversion.
+#[inline]
+pub(crate) fn p1_to_affine(p: &blst_p1) -> blst_p1_affine {
+    let z_inverse = fp_inverse_vartime(&p.z);
     let mut p_affine = blst_p1_affine::default();
-    // SAFETY: both inputs are valid blst types
-    unsafe { blst_p1_to_affine(&mut p_affine, p) };
+    // SAFETY: all inputs are valid blst values.
+    unsafe {
+        let mut zz = blst_fp::default();
+        blst_fp_sqr(&mut zz, &z_inverse);
+        blst_fp_mul(&mut p_affine.x, &p.x, &zz);
+        let mut zzz = blst_fp::default();
+        blst_fp_mul(&mut zzz, &zz, &z_inverse);
+        blst_fp_mul(&mut p_affine.y, &p.y, &zzz);
+    }
     p_affine
 }
 
@@ -47,11 +99,21 @@ fn p1_from_affine(p_affine: &blst_p1_affine) -> blst_p1 {
     p
 }
 
+/// Converts a Jacobian point to affine like `blst_p2_to_affine`, which maps infinity to
+/// `(0, 0)`, but with a variable-time inversion.
 #[inline]
 fn p2_to_affine(p: &blst_p2) -> blst_p2_affine {
+    let z_inverse = fp2_inverse_vartime(&p.z);
     let mut p_affine = blst_p2_affine::default();
-    // SAFETY: both inputs are valid blst types
-    unsafe { blst_p2_to_affine(&mut p_affine, p) };
+    // SAFETY: all inputs are valid blst values.
+    unsafe {
+        let mut zz = blst_fp2::default();
+        blst_fp2_sqr(&mut zz, &z_inverse);
+        blst_fp2_mul(&mut p_affine.x, &p.x, &zz);
+        let mut zzz = blst_fp2::default();
+        blst_fp2_mul(&mut zzz, &zz, &z_inverse);
+        blst_fp2_mul(&mut p_affine.y, &p.y, &zzz);
+    }
     p_affine
 }
 
@@ -95,8 +157,7 @@ fn p1_add_affine(a: &blst_p1_affine, b: &blst_p1_affine) -> blst_p1_affine {
             blst_fp_sub(&mut num, &b.y, &a.y);
             blst_fp_sub(&mut den, &b.x, &a.x);
         }
-        let mut lambda = blst_fp::default();
-        blst_fp_inverse(&mut lambda, &den);
+        let mut lambda = fp_inverse_vartime(&den);
         blst_fp_mul(&mut lambda, &lambda, &num);
 
         let mut out = blst_p1_affine::default();
@@ -138,8 +199,7 @@ fn p2_add_affine(a: &blst_p2_affine, b: &blst_p2_affine) -> blst_p2_affine {
             blst_fp2_sub(&mut num, &b.y, &a.y);
             blst_fp2_sub(&mut den, &b.x, &a.x);
         }
-        let mut lambda = blst_fp2::default();
-        blst_fp2_inverse(&mut lambda, &den);
+        let mut lambda = fp2_inverse_vartime(&den);
         blst_fp2_mul(&mut lambda, &lambda, &num);
 
         let mut out = blst_p2_affine::default();
@@ -783,9 +843,10 @@ mod tests {
     use super::*;
     use alloc::vec;
     use blst::{
-        blst_fp_from_uint64, blst_fp_sqrt, blst_fp2_sqrt, blst_p1_add_or_double_affine,
-        blst_p1_cneg, blst_p1_generator, blst_p2_add_or_double_affine, blst_p2_cneg,
-        blst_p2_generator,
+        blst_fp_inverse, blst_fp_sqrt, blst_fp2_inverse, blst_fp2_sqrt, blst_p1_add_or_double,
+        blst_p1_add_or_double_affine, blst_p1_cneg, blst_p1_generator, blst_p1_to_affine,
+        blst_p2_add_or_double, blst_p2_add_or_double_affine, blst_p2_cneg, blst_p2_generator,
+        blst_p2_to_affine,
     };
 
     fn fp_from_u64(value: u64) -> blst_fp {
@@ -819,9 +880,9 @@ mod tests {
             for limb in &mut limbs {
                 *limb = self.next();
             }
-            limbs[5] &= 0x0fff_ffff_ffff_ffff;
+            let value = U384::from_limbs(limbs) % MODULUS;
             let mut fp = blst_fp::default();
-            unsafe { blst_fp_from_uint64(&mut fp, limbs.as_ptr()) };
+            unsafe { blst_fp_from_uint64(&mut fp, value.as_limbs().as_ptr()) };
             fp
         }
 
@@ -1039,5 +1100,102 @@ mod tests {
             Err(PrecompileHalt::Bls12381G2NotOnCurve)
         );
         assert_eq!(p2_add_affine_bytes(inputs[6], inputs[0]), Err(PrecompileHalt::NonCanonicalFp));
+    }
+
+    fn reference_p1_to_affine(p: &blst_p1) -> blst_p1_affine {
+        let mut affine = blst_p1_affine::default();
+        unsafe { blst_p1_to_affine(&mut affine, p) };
+        affine
+    }
+
+    fn reference_p2_to_affine(p: &blst_p2) -> blst_p2_affine {
+        let mut affine = blst_p2_affine::default();
+        unsafe { blst_p2_to_affine(&mut affine, p) };
+        affine
+    }
+
+    /// Jacobian multiples of a generator, with varied `z`, and sums of them.
+    fn p1_jacobian_points(rng: &mut Rng) -> Vec<blst_p1> {
+        let generator = unsafe { *blst_p1_generator() };
+        let mut points = vec![generator, blst_p1::default()];
+        for _ in 0..200 {
+            let scalar = rng.scalar();
+            let mut p = blst_p1::default();
+            unsafe { blst_p1_mult(&mut p, &generator, scalar.b.as_ptr(), 255) };
+            let mut sum = blst_p1::default();
+            unsafe { blst_p1_add_or_double(&mut sum, &p, points.last().unwrap()) };
+            points.extend([p, sum]);
+        }
+        // P + (-P) is infinity with a nonzero x and y.
+        let mut negated = generator;
+        unsafe { blst_p1_cneg(&mut negated, true) };
+        let mut infinity = blst_p1::default();
+        unsafe { blst_p1_add_or_double(&mut infinity, &generator, &negated) };
+        points.push(infinity);
+        points
+    }
+
+    fn p2_jacobian_points(rng: &mut Rng) -> Vec<blst_p2> {
+        let generator = unsafe { *blst_p2_generator() };
+        let mut points = vec![generator, blst_p2::default()];
+        for _ in 0..200 {
+            let scalar = rng.scalar();
+            let mut p = blst_p2::default();
+            unsafe { blst_p2_mult(&mut p, &generator, scalar.b.as_ptr(), 255) };
+            let mut sum = blst_p2::default();
+            unsafe { blst_p2_add_or_double(&mut sum, &p, points.last().unwrap()) };
+            points.extend([p, sum]);
+        }
+        let mut negated = generator;
+        unsafe { blst_p2_cneg(&mut negated, true) };
+        let mut infinity = blst_p2::default();
+        unsafe { blst_p2_add_or_double(&mut infinity, &generator, &negated) };
+        points.push(infinity);
+        points
+    }
+
+    #[test]
+    fn fp_inverse_vartime_matches_blst() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut minus_one = blst_fp::default();
+        unsafe { blst_fp_cneg(&mut minus_one, &fp_from_u64(1), true) };
+        let mut inputs = vec![blst_fp::default(), fp_from_u64(1), fp_from_u64(2), minus_one];
+        inputs.extend((0..2000).map(|_| rng.fp()));
+        for a in inputs {
+            let mut expected = blst_fp::default();
+            unsafe { blst_fp_inverse(&mut expected, &a) };
+            assert_eq!(fp_inverse_vartime(&a), expected, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn fp2_inverse_vartime_matches_blst() {
+        let mut rng = Rng(0x1b87_3593_9e37_79b1);
+        let (zero, one) = (blst_fp::default(), fp_from_u64(1));
+        // Zero, one, and elements with one zero component.
+        let mut inputs = vec![[zero, zero], [one, zero], [zero, one], [one, one]];
+        inputs.extend((0..500).map(|_| [rng.fp(), rng.fp()]));
+        inputs.extend((0..100).map(|_| [rng.fp(), zero]));
+        inputs.extend((0..100).map(|_| [zero, rng.fp()]));
+        for fp in inputs {
+            let a = blst_fp2 { fp };
+            let mut expected = blst_fp2::default();
+            unsafe { blst_fp2_inverse(&mut expected, &a) };
+            assert_eq!(fp2_inverse_vartime(&a), expected, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn p1_to_affine_matches_blst() {
+        for p in p1_jacobian_points(&mut Rng(0x2545_f491_4f6c_dd1d)) {
+            assert_eq!(p1_to_affine(&p), reference_p1_to_affine(&p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn p2_to_affine_matches_blst() {
+        for p in p2_jacobian_points(&mut Rng(0xd1b5_4a32_d192_ed03)) {
+            assert_eq!(p2_to_affine(&p), reference_p2_to_affine(&p), "{p:?}");
+        }
     }
 }
