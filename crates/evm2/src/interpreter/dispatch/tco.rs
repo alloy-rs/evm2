@@ -131,7 +131,9 @@ fn step<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>(
         }
         return false;
     }
-    super::inc_pc(pc, OP);
+    if !instruction.flags.contains(InstructionFlags::SETS_PC) {
+        super::inc_pc(pc, OP);
+    }
     if hooked {
         state.note_inspector_config_change();
         if !M::INSPECT && state.reload_requested() {
