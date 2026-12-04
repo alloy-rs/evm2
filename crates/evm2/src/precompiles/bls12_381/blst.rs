@@ -44,9 +44,7 @@ fn fp_inverse_vartime(a: &blst_fp) -> blst_fp {
     let mut limbs = [0u64; 6];
     // SAFETY: `limbs` holds the 6 limbs of a field element, and `a` is a blst value.
     unsafe { blst_uint64_from_fp(limbs.as_mut_ptr(), a) };
-    let Some(inverse) = U384::from_limbs(limbs).inv_mod(MODULUS) else {
-        return blst_fp::default();
-    };
+    let inverse = U384::from_limbs(limbs).inv_mod(MODULUS).unwrap_or_default();
     let mut out = blst_fp::default();
     // SAFETY: `inverse` has 6 limbs and is below the modulus, and `out` is a blst value.
     unsafe { blst_fp_from_uint64(&mut out, inverse.as_limbs().as_ptr()) };
