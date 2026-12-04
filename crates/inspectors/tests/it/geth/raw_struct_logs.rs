@@ -1095,103 +1095,132 @@ fn raw_logs_within(db: &InMemoryDB, tx: &TxEnv, bytes: usize) -> Vec<String> {
     logs.iter().map(|log| log.get().to_owned()).collect()
 }
 
-/// Counts the callbacks requested by the tracer without requesting any itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Counts step callbacks, optionally requesting them independently of the tracer.
 struct StepHookCounter {
-    steps: u64,
-    step_ends: u64,
+    steps: OpcodeSet,
+    count: u64,
 }
 
 impl Inspector<BaseEvmTypes> for StepHookCounter {
     fn inspector_config(&self) -> InspectorConfig {
-        InspectorConfig::without_steps()
+        InspectorConfig::new().with_steps(self.steps)
     }
 
     fn step(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
-        self.steps += 1;
-    }
-
-    fn step_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
-        self.step_ends += 1;
+        self.count += 1;
     }
 }
 
-/// Traces a cheap loop, optionally reached through a call after the recording limit.
-fn trace_loop_with_step_count(
+/// Traces a transaction and returns its output, callback count and final requested steps.
+fn trace_with_step_count(
+    db: &InMemoryDB,
     mode: StructLogMode,
     config: GethDefaultTracingOptions,
     limits: TraceLimits,
-    nested: bool,
-) -> (Value, StepHookCounter, OpcodeSet) {
-    let looping = hex!("5b5f56").to_vec();
-    let code = if nested { call(op::CALL, LOOPER, ALL_GAS) } else { looping.clone() };
-    let mut db = db_with(code);
-    db.insert_account_info(
-        &Address::with_last_byte(LOOPER),
-        AccountInfo::default().with_code(Bytecode::new_raw(looping.into())),
-    );
+    recorder_steps: OpcodeSet,
+) -> (Value, u64, OpcodeSet) {
     let opts = GethDebugTracingOptions { config, ..Default::default() };
     let inspector =
         DebugInspector::new_with_struct_log_mode(opts, mode).unwrap().with_limits(limits);
-    let mut inspectors = (inspector, StepHookCounter::default());
+    let mut inspectors = (inspector, StepHookCounter { steps: recorder_steps, count: 0 });
     let mut evm = Context::mainnet()
-        .with_db(db)
+        .with_db(db.clone())
         .modify_cfg_chained(|cfg| cfg.spec = SpecId::OSAKA)
         .build_mainnet_with_inspector(&mut inspectors);
     let tx = call_contract();
     let result = evm.inspect_tx(tx.clone()).unwrap();
     let (ctx, (inspector, counter)) = evm.ctx_inspector();
     let block = *ctx.block();
+    let steps = Inspector::<BaseEvmTypes>::inspector_config(inspector).steps();
     let trace =
         inspector.get_trace(None, &tx.envelope(), &block, &result.tx_result, ctx.db_mut()).unwrap();
     let trace = serde_json::to_value(trace).unwrap();
-    let steps = Inspector::<BaseEvmTypes>::inspector_config(inspector).steps();
-    eprintln!(
-        "{mode:?}, nested={nested}: hooks={counter:?}, requested={steps:?}, recorded_logs={}",
-        trace["structLogs"].as_array().unwrap().len()
-    );
-    (trace, *counter, steps)
+    inspector.fuse().unwrap();
+    assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(inspector).steps(), OpcodeSet::ALL);
+    (trace, counter.count, steps)
 }
 
 #[test]
-fn raw_struct_logs_stop_requesting_steps_after_geth_limit() {
+fn raw_struct_logs_stop_requesting_steps_after_recording_limits() {
     let config = GethDefaultTracingOptions { limit: Some(1), ..Default::default() };
-    let (typed, typed_hooks, typed_steps) =
-        trace_loop_with_step_count(StructLogMode::Typed, config, TraceLimits::default(), true);
-    let (raw, raw_hooks, raw_steps) =
-        trace_loop_with_step_count(StructLogMode::Raw, config, TraceLimits::default(), true);
-
-    assert_eq!(raw, typed);
-    assert_eq!(typed_steps, OpcodeSet::EMPTY);
-    assert_eq!(raw_hooks, typed_hooks);
-    assert_eq!(raw_steps, OpcodeSet::EMPTY);
+    for nested in [false, true] {
+        let looping = hex!("5b5f56").to_vec();
+        let code = if nested { call(op::CALL, LOOPER, ALL_GAS) } else { looping.clone() };
+        let mut db = db_with(code);
+        db.insert_account_info(
+            &Address::with_last_byte(LOOPER),
+            AccountInfo::default().with_code(Bytecode::new_raw(looping.into())),
+        );
+        for (config, limits, expected) in [
+            (config, TraceLimits::default(), OpcodeSet::EMPTY),
+            (
+                GethDefaultTracingOptions::default(),
+                TraceLimits::default().set_max_recorded_bytes(Some(0)),
+                OpcodeSet::EMPTY,
+            ),
+            (
+                config,
+                TraceLimits::default()
+                    .set_max_recorded_bytes(Some(1 << 30))
+                    .set_behavior(TraceLimitBehavior::Halt),
+                OpcodeSet::ALL,
+            ),
+        ] {
+            let (typed, typed_count, typed_steps) =
+                trace_with_step_count(&db, StructLogMode::Typed, config, limits, OpcodeSet::EMPTY);
+            let (raw, raw_count, raw_steps) =
+                trace_with_step_count(&db, StructLogMode::Raw, config, limits, OpcodeSet::EMPTY);
+            assert_eq!(raw, typed);
+            assert_eq!(raw_count, typed_count);
+            assert_eq!(raw_steps, expected);
+            assert_eq!(typed_steps, expected);
+            if nested && expected == OpcodeSet::EMPTY {
+                assert_eq!(raw_count, 8);
+            } else {
+                // A frame rechecks its config after a hooked instruction, not an ordinary step.
+                assert!(raw_count > 100_000);
+            }
+        }
+    }
 }
 
 #[test]
-fn raw_struct_logs_stop_requesting_steps_after_skip_budget() {
-    let limits = TraceLimits::default()
-        .set_max_recorded_bytes(Some(0))
-        .set_behavior(TraceLimitBehavior::Skip);
-    let (typed, typed_hooks, typed_steps) =
-        trace_loop_with_step_count(StructLogMode::Typed, Default::default(), limits, true);
-    let (raw, raw_hooks, raw_steps) =
-        trace_loop_with_step_count(StructLogMode::Raw, Default::default(), limits, true);
-
-    assert_eq!(raw, typed);
-    assert_eq!(typed_steps, OpcodeSet::EMPTY);
-    assert_eq!(raw_hooks, typed_hooks);
-    assert_eq!(raw_steps, OpcodeSet::EMPTY);
-}
-
-#[test]
-fn struct_log_limits_do_not_disable_steps_mid_frame() {
-    let config = GethDefaultTracingOptions { limit: Some(1), ..Default::default() };
-    let (typed, typed_hooks, _) =
-        trace_loop_with_step_count(StructLogMode::Typed, config, TraceLimits::default(), false);
-    let (raw, raw_hooks, _) =
-        trace_loop_with_step_count(StructLogMode::Raw, config, TraceLimits::default(), false);
-
-    assert_eq!(raw, typed);
-    assert_eq!(raw_hooks, typed_hooks);
-    assert!(typed_hooks.steps > 100_000);
+fn raw_struct_logs_preserve_call_steps_with_selective_stepping() {
+    let db = db_with(busy_code());
+    let full = serde_json::from_str::<Value>(&trace(
+        &db,
+        SpecId::OSAKA,
+        &call_contract(),
+        Default::default(),
+        StructLogMode::Raw,
+    ))
+    .unwrap();
+    let mut bytes = 0;
+    // Sweep capture limits and JSON boundaries before, inside and after nested calls.
+    for (index, log) in full["structLogs"].as_array().unwrap().iter().enumerate() {
+        bytes += serde_json::to_vec(log).unwrap().len();
+        for limit in [index * 48 + 1, bytes - 1, bytes] {
+            for (config, limits) in [
+                (
+                    GethDefaultTracingOptions { limit: Some(limit as u64), ..Default::default() },
+                    TraceLimits::default(),
+                ),
+                (
+                    GethDefaultTracingOptions::default(),
+                    TraceLimits::default().set_max_recorded_bytes(Some(limit)),
+                ),
+            ] {
+                let (selective, _, _) = trace_with_step_count(
+                    &db,
+                    StructLogMode::Raw,
+                    config,
+                    limits,
+                    OpcodeSet::EMPTY,
+                );
+                let (forced, _, _) =
+                    trace_with_step_count(&db, StructLogMode::Raw, config, limits, OpcodeSet::ALL);
+                assert_eq!(selective, forced, "{config:?}, {limits:?}");
+            }
+        }
+    }
 }

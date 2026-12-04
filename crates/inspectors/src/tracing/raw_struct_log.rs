@@ -13,7 +13,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
 use alloy_rpc_types_trace::geth::GethDefaultTracingOptions;
 use core::{mem, ops::Range};
 use evm2::{
-    EvmFeatures, EvmTypes, Inspector, TxResultExt,
+    EvmFeatures, EvmTypes, Inspector, InspectorConfig, TxResultExt,
     interpreter::{InstrStop, Interpreter, Message, MessageResult, opcode::OpCode},
 };
 use serde_json::value::RawValue;
@@ -579,6 +579,17 @@ impl<T: EvmTypes> Inspector<T> for RawStructLogInspector {
     #[inline]
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         self.features = interp.version().features;
+    }
+
+    #[inline]
+    fn inspector_config(&self) -> InspectorConfig {
+        // A halting budget needs step hooks even after recording has stopped.
+        // The capture limit spans roots, so the JSON cutoff alone must not disable them.
+        if !self.budget.can_halt() && (self.steps_left == Some(0) || self.budget.exceeded()) {
+            InspectorConfig::without_steps()
+        } else {
+            InspectorConfig::new()
+        }
     }
 
     #[inline]
