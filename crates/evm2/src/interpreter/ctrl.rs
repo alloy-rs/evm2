@@ -6,7 +6,8 @@ use core::ptr::NonNull;
 pub struct BytecodeRef<'a> {
     /// The bytes of the bytecode, which the accessors read.
     base: NonNull<u8>,
-    /// The bytes that program counters point into: those of the bytecode, or of its tier-1 copy.
+    /// The bytes that program counters point into: those of the bytecode, or of its copy with
+    /// superinstructions.
     pc_base: NonNull<u8>,
     jump_table: JumpTableRef<'a>,
 }
@@ -58,8 +59,8 @@ impl<'a> BytecodeRef<'a> {
 
     /// Returns the bytecode-relative offset for `pc`.
     ///
-    /// A `pc` that points elsewhere, such as one saved before the frame moved to the tier-1 copy,
-    /// gives a meaningless offset.
+    /// A `pc` that points elsewhere, such as one saved before the frame moved to the copy with
+    /// superinstructions, gives a meaningless offset.
     #[inline]
     pub fn pc_offset(&self, pc: Pc) -> usize {
         pc.as_ptr().addr().wrapping_sub(self.pc_base.as_ptr().addr())

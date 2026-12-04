@@ -31,9 +31,9 @@ pub(in crate::interpreter) unsafe fn run<T: EvmTypesHost, C: EvmConfig<T>>(
                     $(
                         $op => {
                             // The table maps the unknown opcodes of a spec to `INVALID`, except
-                            // the super opcodes, which run the sites of a tier-1 copy.
+                            // the superinstruction opcodes, which run the sites of a copy with superinstructions.
                             let opcode = if C::OPCODE_CONFIG.is_unknown_opcode($op)
-                                && !tier::is_super($op)
+                                && !tier::is_superinstruction($op)
                             {
                                 op::INVALID
                             } else {

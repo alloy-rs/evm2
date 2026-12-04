@@ -58,8 +58,8 @@ extern_table! {
         state: &mut InterpreterState<'_, '_, T>,
         instructions: *const (),
     ) {
-        let ok = if super::is_super_slot::<T, C>(OP) {
-            step_super::<T, C, M, OP>(&mut pc, &mut stack, &mut remaining_gas, state)
+        let ok = if super::is_superinstruction_slot::<T, C>(OP) {
+            step_superinstruction::<T, C, M, OP>(&mut pc, &mut stack, &mut remaining_gas, state)
         } else {
             step::<T, C, M, OP>(&mut pc, &mut stack, &mut remaining_gas, state)
         };
@@ -152,22 +152,22 @@ fn step<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>(
     true
 }
 
-/// Runs the instructions of the site that the super opcode `OP` at `pc` starts, or halts if the
-/// frame runs no tier-1 copy, and returns whether the frame goes on.
+/// Runs the instructions of the site that the superinstruction `OP` at `pc` starts, or halts if the
+/// frame runs no superinstructions, and returns whether the frame goes on.
 #[inline(always)]
-fn step_super<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>(
+fn step_superinstruction<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>(
     pc: &mut Pc,
     stack: &mut RawStack<'_>,
     remaining_gas: &mut RemainingGas,
     state: &mut InterpreterState<'_, '_, T>,
 ) -> bool {
     // The byte is undefined in the original code, so it halts like any other undefined opcode.
-    if M::INSPECT || !state.tier1() {
+    if M::INSPECT || !state.superinstructions() {
         return step::<T, C, M, { op::INVALID }>(pc, stack, remaining_gas, state);
     }
-    macro_rules! super_arms {
+    macro_rules! superinstruction_arms {
         ($($idx:literal => [$($sop:ident),+],)*) => {
-            match OP - tier::SUPER_BASE {
+            match OP - tier::FIRST_SUPERINSTRUCTION {
                 $(
                     $idx => {
                         $(
@@ -178,12 +178,12 @@ fn step_super<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>
                         true
                     }
                 )*
-                // SAFETY: `is_super_slot` checked that `OP` is a super opcode.
+                // SAFETY: `is_superinstruction_slot` checked that `OP` is a superinstruction opcode.
                 _ => unsafe { core::hint::unreachable_unchecked() },
             }
         };
     }
-    tier::for_each_super_pattern!(super_arms)
+    tier::for_each_superinstruction!(superinstruction_arms)
 }
 
 extern_table! {

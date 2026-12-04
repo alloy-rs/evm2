@@ -5,8 +5,7 @@ use evm2::{
     EvmTypesHost, ExecutionConfig, InterpreterRunner, SpecId,
     bytecode::Bytecode,
     interpreter::{Host, InstrStop, Interpreter},
-    jit_glue::{BytecodeGlue, CompiledEntry, Tier2State, TierConfigGlue},
-    tier::TierConfig,
+    tier::{BytecodeTier, CompileState, CompiledCode, TierConfig},
 };
 use evm2_jit_context::can_run_compiled;
 use std::{
@@ -14,12 +13,12 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-/// External interpreter runner backed by [`JitBackend`], which runs tier 2.
+/// External interpreter runner backed by [`JitBackend`], which runs compiled code.
 ///
 /// A frame of bytecode that holds compiled code of this backend calls it. Other frames return to
-/// the interpreter without hashing the code or reading the resident map, unless tier 2 applies to
-/// them: the [`TierConfig`] of the host enables it, the code fits its
-/// length limit, and its hotness reached the tier-2 threshold. Then the first frame of each
+/// the interpreter without hashing the code or reading the resident map, unless compiled code
+/// applies to them: the [`TierConfig`] of the host enables it, the code fits its
+/// length limit, and its hotness reached the compile threshold. Then the first frame of each
 /// bytecode instance reads the backend by code hash, and a bytecode that has no compiled code
 /// asks the backend to compile it.
 ///
@@ -101,20 +100,22 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
         return None;
     }
     let bytecode = interpreter.active_bytecode();
+    // Empty bytecode and delegation designators never tier up.
+    let tier = bytecode.tier()?;
     let spec_id = host.execution_config().base_spec_id();
-    if let Some(entry) = bytecode.compiled()
-        && entry.owner() == backend.owner()
-        && entry.spec() == spec_id
-        && let Some(program) = entry.keepalive().downcast_ref::<CompiledProgram>()
+    if let Some(code) = tier.compiled()
+        && code.owner() == backend.owner()
+        && code.spec() == spec_id
+        && let Some(program) = code.keepalive().downcast_ref::<CompiledProgram>()
     {
         return run_program(backend, program, interpreter, host);
     }
     let program =
-        request_program(backend, host.execution_config(), bytecode, spec_id, interpreter)?;
+        request_program(backend, host.execution_config(), bytecode, tier, spec_id, interpreter)?;
     // A slot that holds the code of another backend or spec stays, and the frame runs `program`
     // without it.
-    if bytecode.compiled().is_none() {
-        fill_slot(backend, bytecode, &program, spec_id);
+    if tier.compiled().is_none() {
+        fill_slot(backend, tier, &program, spec_id);
     }
     run_program(backend, &program, interpreter, host)
 }
@@ -127,19 +128,17 @@ fn request_program<T: EvmTypesHost>(
     backend: &JitBackend,
     config: &ExecutionConfig<T>,
     bytecode: &Bytecode,
+    tier: &BytecodeTier,
     spec_id: SpecId,
     interpreter: &Interpreter<'_, '_, T>,
 ) -> Option<Arc<CompiledProgram>> {
-    let tier = config.tier_config();
+    let tier_config = config.tier_config();
     let len = bytecode.len();
-    // Delegation designators never tier up.
-    if !tier.tier2_applies(len)
-        || !bytecode.is_legacy()
-        || bytecode.hotness() < tier.tier2_threshold(len)
+    if !tier_config.compile_applies(len) || tier.hotness() < tier_config.compile_threshold_for(len)
     {
         return None;
     }
-    if bytecode.tier2_state() == Tier2State::Failed {
+    if tier.compile_state() == CompileState::Failed {
         backend.count_interpreter_fallback();
         return None;
     }
@@ -150,8 +149,8 @@ fn request_program<T: EvmTypesHost>(
         return None;
     }
     // The runtime may have a tighter limit than the host's.
-    if !backend.tier_config().tier2_fits(len) {
-        bytecode.set_tier2_state(Tier2State::Failed);
+    if !backend.tier_config().compile_fits(len) {
+        tier.set_compile_state(CompileState::Failed);
         backend.count_interpreter_fallback();
         return None;
     }
@@ -167,33 +166,33 @@ fn request_program<T: EvmTypesHost>(
         }
         status = backend.status(&key);
         if matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
-            bytecode.set_tier2_state(Tier2State::Idle);
+            tier.set_compile_state(CompileState::Idle);
             backend.count_interpreter_fallback();
             return None;
         }
     }
     let program = match status {
         CompileStatus::Ready(program) => {
-            bytecode.set_tier2_state(Tier2State::Idle);
+            tier.set_compile_state(CompileState::Idle);
             Some(program)
         }
         CompileStatus::Failed => {
-            bytecode.set_tier2_state(Tier2State::Failed);
+            tier.set_compile_state(CompileState::Failed);
             None
         }
         CompileStatus::Pending => {
-            bytecode.set_tier2_state(Tier2State::Requested);
+            tier.set_compile_state(CompileState::Requested);
             None
         }
         // The backend forgot the request this bytecode awaits: ask again at the next frame.
-        CompileStatus::Absent if bytecode.tier2_state() == Tier2State::Requested => {
-            bytecode.set_tier2_state(Tier2State::Idle);
+        CompileStatus::Absent if tier.compile_state() == CompileState::Requested => {
+            tier.set_compile_state(CompileState::Idle);
             None
         }
         CompileStatus::Absent => {
-            if bytecode.request_tier2() && !backend.compile_jit(key, bytecode.original_bytes()) {
+            if tier.request_compile() && !backend.compile_jit(key, bytecode.original_bytes()) {
                 // The request did not reach the backend: the next frame asks again.
-                bytecode.set_tier2_state(Tier2State::Idle);
+                tier.set_compile_state(CompileState::Idle);
             }
             None
         }
@@ -208,17 +207,15 @@ fn request_program<T: EvmTypesHost>(
 #[inline(never)]
 fn fill_slot(
     backend: &JitBackend,
-    bytecode: &Bytecode,
+    tier: &BytecodeTier,
     program: &Arc<CompiledProgram>,
     spec_id: SpecId,
 ) {
-    let entry = CompiledEntry::new(
+    tier.set_compiled(CompiledCode::new(
         backend.owner(),
         spec_id,
-        program.func.into_inner() as *const (),
         Arc::clone(program) as Arc<dyn Any + Send + Sync>,
-    );
-    let _ = bytecode.set_compiled(entry);
+    ));
 }
 
 /// Runs `program` on the frame, or returns `None` if compiled code cannot run it.
@@ -1173,12 +1170,16 @@ mod slot_tests {
         ethereum::ethereum_tx_registry,
         evm::EmptyDB,
         interpreter::{MessageExt, op},
-        tier::{Tier2Compile, TierConfig},
+        tier::{CompileMode, TierConfig},
     };
     use std::time::{Duration, Instant};
 
     const RET42: &[u8] =
         &[op::PUSH1, 0x42, op::PUSH0, op::MSTORE, op::PUSH1, 0x20, op::PUSH0, op::RETURN];
+
+    fn bytecode_tier(code: &Bytecode) -> &BytecodeTier {
+        code.tier().unwrap()
+    }
 
     fn host(spec: SpecId, tier: TierConfig) -> Evm<'static, BaseEvmTypes> {
         let mut host = Evm::<BaseEvmTypes>::new(
@@ -1208,7 +1209,7 @@ mod slot_tests {
 
     /// A tier config that asks for the compilation at the first frame, without waiting.
     const fn background() -> TierConfig {
-        TierConfig { tier2_compile: Tier2Compile::Background, ..TierConfig::eager() }
+        TierConfig { compile_mode: CompileMode::Background, ..TierConfig::eager() }
     }
 
     fn background_backend() -> JitBackend {
@@ -1233,10 +1234,10 @@ mod slot_tests {
         let backend = blocking_backend();
         let mut host = host(SpecId::CANCUN, TierConfig::eager());
         let code = code();
-        assert!(code.compiled().is_none());
+        assert!(bytecode_tier(&code).compiled().is_none());
 
         assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
-        let entry = code.compiled().unwrap();
+        let entry = bytecode_tier(&code).compiled().unwrap();
         assert_eq!((entry.owner(), entry.spec()), (backend.owner(), SpecId::CANCUN));
         let stats = backend.stats();
         assert_eq!((stats.compilations_dispatched, stats.compiled_runs), (1, 1));
@@ -1265,29 +1266,29 @@ mod slot_tests {
     #[test]
     fn frames_below_the_threshold_do_no_backend_work() {
         let backend = background_backend();
-        // The default thresholds: one frame is far below the tier-2 threshold.
+        // The default thresholds: one frame is far below the compile threshold.
         let mut host = host(SpecId::CANCUN, TierConfig::reth());
         let code = code();
         for _ in 0..3 {
             assert_eq!(run_frame(&backend, &mut host, &code), None);
         }
-        assert_eq!(code.tier2_state(), Tier2State::Idle);
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Idle);
         let stats = backend.stats();
         assert_eq!((stats.compilations_dispatched, stats.interpreter_fallbacks), (0, 0));
         assert_eq!(stats.command_queue_len, 0);
 
-        // Frames that tier 2 does not apply to do none either.
+        // Frames that compiled code does not apply to do none either.
         let mut host = crate::evm2_evm::slot_tests::host(
             SpecId::CANCUN,
-            TierConfig { tier2_enabled: false, ..TierConfig::eager() },
+            TierConfig { compile: false, ..TierConfig::eager() },
         );
         assert_eq!(run_frame(&backend, &mut host, &code), None);
         let mut host = crate::evm2_evm::slot_tests::host(
             SpecId::CANCUN,
-            TierConfig { tier2_max_bytecode_len: RET42.len() as u32 - 1, ..TierConfig::eager() },
+            TierConfig { compile_max_bytecode_len: RET42.len() as u32 - 1, ..TierConfig::eager() },
         );
         assert_eq!(run_frame(&backend, &mut host, &code), None);
-        assert_eq!(code.tier2_state(), Tier2State::Idle);
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Idle);
         assert_eq!(backend.stats().interpreter_fallbacks, 0);
         assert_eq!(backend.stats().compilations_dispatched, 0);
     }
@@ -1299,12 +1300,12 @@ mod slot_tests {
         let code = code();
 
         assert_eq!(run_frame(&backend, &mut host, &code), None);
-        assert_eq!(code.tier2_state(), Tier2State::Requested);
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Requested);
         wait_ready(&backend, &code, SpecId::CANCUN);
         assert_eq!(backend.stats().compilations_dispatched, 1);
 
         assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
-        assert!(code.compiled().is_some());
+        assert!(bytecode_tier(&code).compiled().is_some());
         let stats = backend.stats();
         assert_eq!((stats.compiled_runs, stats.interpreter_fallbacks), (1, 1));
         assert_eq!(stats.compilations_dispatched, 1);
@@ -1318,9 +1319,9 @@ mod slot_tests {
         assert_eq!(run_frame(&backend, &mut host, &first), Some(InstrStop::Return));
 
         let second = code();
-        assert!(second.compiled().is_none());
+        assert!(bytecode_tier(&second).compiled().is_none());
         assert_eq!(run_frame(&backend, &mut host, &second), Some(InstrStop::Return));
-        assert!(second.compiled().is_some());
+        assert!(bytecode_tier(&second).compiled().is_some());
         assert_eq!(backend.stats().compilations_dispatched, 1);
     }
 
@@ -1336,7 +1337,7 @@ mod slot_tests {
         let code = code();
         for _ in 0..3 {
             assert_eq!(run_frame(&backend, &mut host, &code), None);
-            assert_eq!(code.tier2_state(), Tier2State::Idle);
+            assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Idle);
         }
         assert_eq!(backend.stats().interpreter_fallbacks, 3);
     }
@@ -1369,7 +1370,7 @@ mod slot_tests {
         for _ in 0..3 {
             assert_eq!(run_frame(&backend, &mut host, &code), None);
         }
-        assert_eq!(code.tier2_state(), Tier2State::Failed);
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Failed);
         let stats = backend.stats();
         assert_eq!((stats.compilations_dispatched, stats.compilations_failed), (1, 1));
         assert_eq!(stats.interpreter_fallbacks, 3);
@@ -1390,7 +1391,7 @@ mod slot_tests {
         // The other backend compiles its own program and runs it, and the slot stays.
         assert_eq!(run_frame(&second, &mut cancun, &code), Some(InstrStop::Return));
         assert_eq!(second.stats().compilations_dispatched, 1);
-        assert_eq!(code.compiled().unwrap().owner(), first.owner());
+        assert_eq!(bytecode_tier(&code).compiled().unwrap().owner(), first.owner());
 
         // Another spec of the same backend compiles for that spec.
         let other = code_of_spec_test();
@@ -1398,7 +1399,7 @@ mod slot_tests {
         let mut prague = host(SpecId::PRAGUE, TierConfig::eager());
         assert_eq!(run_frame(&first, &mut prague, &other), Some(InstrStop::Stop));
         assert_eq!(first.stats().compilations_dispatched, 3);
-        assert_eq!(other.compiled().unwrap().spec(), SpecId::CANCUN);
+        assert_eq!(bytecode_tier(&other).compiled().unwrap().spec(), SpecId::CANCUN);
     }
 
     fn code_of_spec_test() -> Bytecode {
@@ -1431,8 +1432,14 @@ mod slot_tests {
         let mut host = host(SpecId::CANCUN, TierConfig::eager());
         let code = code();
         assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
-        let program =
-            || code.compiled().unwrap().keepalive().downcast_ref::<CompiledProgram>().unwrap();
+        let program = || {
+            bytecode_tier(&code)
+                .compiled()
+                .unwrap()
+                .keepalive()
+                .downcast_ref::<CompiledProgram>()
+                .unwrap()
+        };
 
         let first = program().last_used.load(Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -20,7 +20,7 @@ use alloy_primitives::{
 };
 use crossbeam_channel as chan;
 use dashmap::DashMap;
-use evm2::{jit_glue::TierConfigGlue, tier::TierConfig};
+use evm2::tier::TierConfig;
 use quanta::Instant;
 #[cfg(feature = "llvm")]
 use std::ffi::CString;
@@ -336,7 +336,7 @@ impl BackendState {
             return;
         }
 
-        if !self.tier.tier2_fits(bytecode.len()) {
+        if !self.tier.compile_fits(bytecode.len()) {
             self.inner.jobs.remove(&key);
             sync_notifier.notify();
             return;
@@ -966,7 +966,7 @@ pub(crate) fn run(
 mod notifier_tests {
     use super::*;
     use crate::runtime::{BackendShared, stats::RuntimeStats};
-    use evm2::{SpecId, tier::Tier2Compile};
+    use evm2::{SpecId, tier::CompileMode};
     use std::sync::atomic::{AtomicU32, AtomicUsize};
 
     /// Creates backend state without starting compiler workers.
@@ -1121,7 +1121,7 @@ mod notifier_tests {
 
         // A caller that waits on compilation never pauses the helper.
         let mut blocking =
-            new_state(TierConfig { tier2_compile: Tier2Compile::Blocking, ..TierConfig::reth() });
+            new_state(TierConfig { compile_mode: CompileMode::Blocking, ..TierConfig::reth() });
         blocking.inner.pause_depth.store(1, Ordering::Relaxed);
         blocking.tick();
         assert!(!blocking.paused);
@@ -1235,7 +1235,7 @@ mod notifier_tests {
         let key = key_of(&bytecode);
         for tier in [
             TierConfig { max_pending_jobs: 0, ..TierConfig::reth() },
-            TierConfig { tier2_max_bytecode_len: 1, ..TierConfig::reth() },
+            TierConfig { compile_max_bytecode_len: 1, ..TierConfig::reth() },
             // No worker has room: the pool has none.
             TierConfig::reth(),
         ] {

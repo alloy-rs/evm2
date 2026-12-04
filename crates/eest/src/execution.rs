@@ -9,8 +9,9 @@ pub enum ExecutionMode {
     /// Run through the evm2 interpreter.
     #[default]
     Interpreter,
-    /// Run through the interpreter on the tier-1 copy of every bytecode from its first entry.
-    Tier1,
+    /// Run through the interpreter on the copy with superinstructions of every bytecode from its
+    /// first entry.
+    Superinstructions,
     /// Run through the evm2 JIT runtime, falling back to the interpreter for unsupported code.
     #[cfg(feature = "jit")]
     Jit,
@@ -67,7 +68,7 @@ impl ExecutionResources {
     #[cfg(feature = "jit")]
     pub(crate) fn new(mode: ExecutionMode) -> Result<Self, ExecutionResourceError> {
         let backend = match mode {
-            ExecutionMode::Interpreter | ExecutionMode::Tier1 => None,
+            ExecutionMode::Interpreter | ExecutionMode::Superinstructions => None,
             ExecutionMode::Jit | ExecutionMode::Aot => {
                 let aot = mode == ExecutionMode::Aot;
                 Some(crate::jit::make_backend(aot).map_err(ExecutionResourceError)?)
@@ -137,11 +138,13 @@ impl ExecutionResources {
     fn tier(&self) -> TierConfig {
         match self.mode {
             ExecutionMode::Interpreter => {
-                TierConfig { tier1_enabled: false, tier2_enabled: false, ..TierConfig::reth() }
+                TierConfig { superinstructions: false, compile: false, ..TierConfig::reth() }
             }
-            ExecutionMode::Tier1 => {
-                TierConfig { tier1_threshold: 0, tier1_per_byte: 0, ..TierConfig::reth() }
-            }
+            ExecutionMode::Superinstructions => TierConfig {
+                superinstructions_threshold: 0,
+                superinstructions_per_byte: 0,
+                ..TierConfig::reth()
+            },
             #[cfg(feature = "jit")]
             ExecutionMode::Jit | ExecutionMode::Aot => crate::jit::tier_config(),
         }

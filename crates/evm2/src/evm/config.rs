@@ -7,7 +7,7 @@ use crate::{
         Host,
         dispatch::{ConfigInstrTables, InstrTable, SelectorInstrTables},
     },
-    tier::{self, TierConfig},
+    tier::{Policy, TierConfig},
     version::Version,
 };
 use core::fmt::Debug;
@@ -152,15 +152,7 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     #[cfg(dispatch_match)]
     #[derive_where(skip)]
     pub(crate) match_loop: MatchLoop<T>,
-    pub(crate) tier: TierConfig,
-    /// The tier-1 patterns that the opcode config allows.
-    pub(crate) tier1_mask: u16,
-    /// Whether frames count their work: some tier is on.
-    pub(crate) counts: bool,
-    /// Whether frames may run a tier-1 copy: tier 1 is on and the opcode config allows a pattern.
-    pub(crate) tier1_active: bool,
-    /// Whether the opcode config adds opcodes that the base spec leaves undefined.
-    pub(crate) adds_opcodes: bool,
+    pub(crate) tier: Policy,
 }
 
 impl<T: EvmTypesHost> ExecutionConfig<T> {
@@ -215,13 +207,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
                 &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
             #[cfg(dispatch_match)]
             match_loop,
-            tier: TierConfig::reth(),
-            tier1_mask: tier::mask(opcode_config),
-            adds_opcodes: opcode_config.adds_opcodes(),
-            counts: false,
-            tier1_active: false,
+            tier: Policy::new(TierConfig::reth(), opcode_config),
         }
-        .with_tier(TierConfig::reth())
     }
 
     /// Creates an execution config for concrete EVM configuration `C`.
@@ -236,13 +223,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
             #[cfg(dispatch_match)]
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
-            tier: TierConfig::reth(),
-            tier1_mask: tier::mask(C::OPCODE_CONFIG),
-            adds_opcodes: C::OPCODE_CONFIG.adds_opcodes(),
-            counts: false,
-            tier1_active: false,
+            tier: Policy::new(TierConfig::reth(), C::OPCODE_CONFIG),
         }
-        .with_tier(TierConfig::reth())
     }
 
     /// Creates an execution config for `spec_id` with dynamic runtime version data.
@@ -276,23 +258,14 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     /// the config the runner was built with.
     #[inline]
     pub const fn with_tier(mut self, tier: TierConfig) -> Self {
-        self.set_tier(tier);
+        self.tier = Policy::new(tier, self.opcode_config);
         self
-    }
-
-    /// Sets the tier config and the flags that the frames read from it.
-    pub(crate) const fn set_tier(&mut self, tier: TierConfig) {
-        self.tier = tier;
-        self.counts = tier.tier1_enabled || tier.tier2_enabled;
-        self.tier1_active = tier.tier1_enabled
-            && self.tier1_mask != 0
-            && (!self.adds_opcodes || tier.tier1_added_opcodes);
     }
 
     /// Returns the thresholds at which bytecode moves up the tiers.
     #[inline]
     pub const fn tier_config(&self) -> &TierConfig {
-        &self.tier
+        &self.tier.config
     }
 
     /// Returns the active base specification ID.

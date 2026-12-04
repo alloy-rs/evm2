@@ -1,4 +1,4 @@
-use super::{DynInspector, InspectMode, NoInspector, inc_pc, is_super_slot, run_state};
+use super::{DynInspector, InspectMode, NoInspector, inc_pc, is_superinstruction_slot, run_state};
 use crate::{
     EvmConfig, EvmTypesHost, OpcodeSet,
     interpreter::{
@@ -105,7 +105,8 @@ impl DispatchGas for () {
     }
 }
 
-/// Runs the instruction at `pc`, which is `op`, or the sequence of instructions of a tier-1 site.
+/// Runs the instruction at `pc`, which is `op`, or the sequence of instructions of a
+/// superinstruction site.
 #[cold] // Not cold, but avoids MIR inlining.
 #[inline(always)]
 fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchGas>(
@@ -115,16 +116,21 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: Dispat
     state: &mut InterpreterState<'_, '_, T>,
     op: u8,
 ) -> (Pc, G) {
-    if is_super_slot::<T, C>(op) {
-        return dispatch_super::<T, C, M, G>(pc, stack, gas, state, op);
+    if is_superinstruction_slot::<T, C>(op) {
+        return dispatch_superinstruction::<T, C, M, G>(pc, stack, gas, state, op);
     }
     dispatch_op::<T, C, M, G>(pc, stack, gas, state, op)
 }
 
-/// Runs the sequence of the super opcode `op`, or halts if the frame runs no tier-1 copy.
+/// Runs the sequence of the superinstruction `op`, or halts if the frame runs no superinstructions.
 #[cold] // Not cold, but avoids MIR inlining.
 #[inline(always)]
-fn dispatch_super<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchGas>(
+fn dispatch_superinstruction<
+    T: EvmTypesHost,
+    C: EvmConfig<T>,
+    M: InspectMode<T>,
+    G: DispatchGas,
+>(
     mut pc: Pc,
     mut stack: StackMut<'_>,
     mut gas: G,
@@ -132,12 +138,12 @@ fn dispatch_super<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: Dispat
     op: u8,
 ) -> (Pc, G) {
     // The byte is undefined in the original code, so it halts like any other undefined opcode.
-    if M::INSPECT || !state.tier1() {
+    if M::INSPECT || !state.superinstructions() {
         return dispatch_op::<T, C, M, G>(pc, stack, gas, state, op::INVALID);
     }
-    macro_rules! super_arms {
+    macro_rules! superinstruction_arms {
         ($($idx:literal => [$($sop:ident),+],)*) => {
-            match op - tier::SUPER_BASE {
+            match op - tier::FIRST_SUPERINSTRUCTION {
                 $(
                     $idx => {
                         $(
@@ -157,12 +163,12 @@ fn dispatch_super<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: Dispat
                         (pc, gas)
                     }
                 )*
-                // SAFETY: `is_super_slot` checked that `op` is a super opcode.
+                // SAFETY: `is_superinstruction_slot` checked that `op` is a superinstruction opcode.
                 _ => unsafe { core::hint::unreachable_unchecked() },
             }
         };
     }
-    tier::for_each_super_pattern!(super_arms)
+    tier::for_each_superinstruction!(superinstruction_arms)
 }
 
 /// Runs the instruction at `pc`, which is `op`.

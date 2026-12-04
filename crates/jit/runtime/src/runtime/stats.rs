@@ -44,7 +44,7 @@ impl Counter {
 pub(crate) struct RuntimeStats {
     /// Total frames that ran compiled code.
     pub(crate) compiled_runs: Counter,
-    /// Total frames that fell back to the interpreter although tier 2 applied to them.
+    /// Total frames that fell back to the interpreter although compiled code applied to them.
     pub(crate) interpreter_fallbacks: Counter,
     /// Total control commands dropped because the command channel was full.
     pub(crate) commands_dropped: AtomicU64,
@@ -96,8 +96,9 @@ pub(crate) struct RuntimeStatsGauges {
 pub struct RuntimeStatsSnapshot {
     /// Total frames that ran compiled code, counted by the runners.
     pub compiled_runs: u64,
-    /// Total frames that ran on the interpreter although tier 2 applied to them: the bytecode was
-    /// hot enough and fit the length limit, and the runner had no compiled code to run.
+    /// Total frames that ran on the interpreter although compiled code applied to them: the
+    /// bytecode was hot enough and fit the length limit, and the runner had no compiled code to
+    /// run.
     ///
     /// A frame of bytecode that awaits its compilation counts, as does one whose compilation
     /// failed, timed out, was dropped by the pending-job cap or a saturated worker pool, or whose

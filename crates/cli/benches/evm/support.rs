@@ -127,18 +127,16 @@ fn new_evm(spec: SpecId, block: BlockEnv, db: InMemoryDB) -> BenchEvm {
 }
 
 /// The tiers of the benchmark EVMs: `EVM2_BENCH_TIER` is `off` for the interpreter alone, `tempo`
-/// for that preset, `reth-pb<N>` for the `reth` preset with `tier1_per_byte` set to `N`, and the
-/// `reth` preset otherwise.
+/// for that preset, `reth-pb<N>` for the `reth` preset with `superinstructions_per_byte` set to
+/// `N`, and the `reth` preset otherwise.
 fn tier_config() -> TierConfig {
     match env::var("EVM2_BENCH_TIER").as_deref() {
-        Ok("off") => {
-            TierConfig { tier1_enabled: false, tier2_enabled: false, ..TierConfig::reth() }
-        }
+        Ok("off") => TierConfig { superinstructions: false, compile: false, ..TierConfig::reth() },
         Ok("tempo") => TierConfig::tempo(),
         Ok(tier) => TierConfig {
-            tier1_per_byte: tier
+            superinstructions_per_byte: tier
                 .strip_prefix("reth-pb")
-                .map_or(TierConfig::reth().tier1_per_byte, |n| {
+                .map_or(TierConfig::reth().superinstructions_per_byte, |n| {
                     n.parse().expect("`reth-pb<N>` takes a number")
                 }),
             ..TierConfig::reth()

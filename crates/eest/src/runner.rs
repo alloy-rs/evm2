@@ -16,7 +16,7 @@ pub fn run() -> ExitCode {
 pub(crate) fn suites() -> Vec<TestSuite> {
     #[cfg(feature = "jit")]
     {
-        let mut suites = vec![suite(), tier1_suite()];
+        let mut suites = vec![suite(), superinstructions_suite()];
         suites.push(TestSuite {
             name: "statetests::jit",
             roots: compiled_roots(state_test_roots(), CompiledMode::Jit),
@@ -38,18 +38,18 @@ pub(crate) fn suites() -> Vec<TestSuite> {
 
     #[cfg(not(feature = "jit"))]
     {
-        vec![suite(), tier1_suite()]
+        vec![suite(), superinstructions_suite()]
     }
 }
 
-/// Runs every fixture with each bytecode on its tier-1 copy from the first entry.
-fn tier1_suite() -> TestSuite {
+/// Runs every fixture with each bytecode on its copy with superinstructions from the first entry.
+fn superinstructions_suite() -> TestSuite {
     TestSuite {
-        name: "statetests::tier1",
-        roots: suffixed_roots(state_test_roots(), "tier1"),
+        name: "statetests::superinstructions",
+        roots: suffixed_roots(state_test_roots(), "superinstructions"),
         should_descend: descend_all,
         should_ignore,
-        run_file: run_file_tier1,
+        run_file: run_file_superinstructions,
         run_files: None,
     }
 }
@@ -69,8 +69,8 @@ fn run_file(path: PathBuf) -> Result<(), Failed> {
     run_file_with_mode(path, ExecutionMode::Interpreter)
 }
 
-fn run_file_tier1(path: PathBuf) -> Result<(), Failed> {
-    run_file_with_mode(path, ExecutionMode::Tier1)
+fn run_file_superinstructions(path: PathBuf) -> Result<(), Failed> {
+    run_file_with_mode(path, ExecutionMode::Superinstructions)
 }
 
 fn run_file_with_mode(path: PathBuf, mode: ExecutionMode) -> Result<(), Failed> {

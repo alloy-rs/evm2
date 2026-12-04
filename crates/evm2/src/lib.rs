@@ -19,8 +19,6 @@ pub mod constants;
 mod error;
 pub mod ethereum;
 pub mod interpreter;
-#[doc(hidden)]
-pub mod jit_glue;
 pub mod tier;
 pub mod utils;
 pub use error::{AnyError, DatabaseError, ExecutionError, HostError, LoadError};

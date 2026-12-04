@@ -1,4 +1,4 @@
-//! Runtime JIT backend: a compile service and code store for tier 2.
+//! Runtime JIT backend: a compile service and code store for compiled code.
 //!
 //! The tier policy of `evm2` decides which code is hot enough to compile: this runtime counts
 //! nothing. A [`JitBackend`] compiles what its runner asks for on a worker pool and keeps the
@@ -8,7 +8,7 @@ use crate::eyre::{self, WrapErr};
 use alloy_primitives::Bytes;
 use backend::{Command, CompileJitRequest, JitObjectLinker, JobMap, JobPhase, ResidentMap};
 use crossbeam_channel as chan;
-use evm2::{jit_glue::TierConfigGlue, tier::TierConfig};
+use evm2::tier::TierConfig;
 use stats::RuntimeStats;
 use std::{
     ops::ControlFlow,
@@ -117,7 +117,7 @@ pub(crate) struct BackendInner {
     started: AtomicBool,
     /// The tier config the backend was built with.
     tier: TierConfig,
-    /// What tells programs of this backend from those of others in a `CompiledEntry`: never
+    /// What tells programs of this backend from those of others in a `CompiledCode`: never
     /// reused, unlike the address of this allocation.
     owner: usize,
     host: config::HostConfig,
@@ -182,7 +182,7 @@ impl JitBackend {
     /// leaves frames of any other schedule or table to the interpreter.
     ///
     /// Spawns the backend thread and workers unless
-    /// [`tier2_enabled`](TierConfig::tier2_enabled) is off, in which case the backend
+    /// [`compile`](TierConfig::compile) is off, in which case the backend
     /// compiles nothing and its runner runs only the interpreter.
     pub fn new<T: evm2::EvmTypesHost>(
         config: RuntimeConfig,
@@ -204,7 +204,7 @@ impl JitBackend {
     /// Compiled code still runs, and requests still queue. Pausing is a scheduling signal for
     /// moments when the machine has no CPU to spare for compiling, such as validating a payload.
     /// In in-process mode, and in
-    /// [`Tier2Compile::Blocking`](evm2::tier::Tier2Compile::Blocking) mode, where the caller
+    /// [`CompileMode::Blocking`](evm2::tier::CompileMode::Blocking) mode, where the caller
     /// itself waits on compilation, the pause is only counted: [`stats`](Self::stats) reports it.
     ///
     /// Never blocks: if the backend thread is not running or its command channel is full, the
@@ -232,7 +232,7 @@ impl JitBackend {
             config.host.is_default() || (!config.aot && config.store.is_none()),
             "custom hosts require JIT without an artifact store"
         );
-        let enabled = config.tier.tier2_enabled;
+        let enabled = config.tier.compile;
         let (tx, rx) = chan::bounded::<Command>(config.tuning.channel_capacity);
         let shared = Arc::new(BackendShared {
             resident: ResidentMap::default(),
@@ -362,7 +362,7 @@ impl JitBackend {
     }
 
     /// Returns what tells programs of this backend from those of others in a
-    /// [`CompiledEntry`](evm2::jit_glue::CompiledEntry).
+    /// [`CompiledCode`](evm2::tier::CompiledCode).
     #[inline]
     pub(crate) fn owner(&self) -> usize {
         self.inner.owner

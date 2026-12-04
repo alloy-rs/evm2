@@ -10,7 +10,7 @@ use crate::{
         dispatch::{self, InstrTable},
         opcode::OpCode,
     },
-    trustme,
+    tier, trustme,
     version::{EvmFeatures, GasParams},
 };
 use alloc::{boxed::Box, format, vec::Vec};
@@ -58,10 +58,10 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     /// Whether the inspector's config changed while the last `hooked` instruction ran. The frame
     /// leaves the dispatch after the instruction and continues on the table for the new config.
     reload: bool,
-    /// Whether `pc` points into the tier-1 copy of the bytecode, which holds super opcodes that
-    /// the dispatch runs as the sequences they stand for. `bytecode_ref` goes on showing the
-    /// bytecode.
-    tier1: bool,
+    /// Whether `pc` points into the copy of the bytecode with superinstructions, which holds
+    /// opcodes that the dispatch runs as the sequences they stand for. `bytecode_ref` goes on
+    /// showing the bytecode.
+    superinstructions: bool,
     /// The last sparse inspected run's step set, the config table it was built from, and the
     /// table.
     #[derive_where(skip)]
@@ -127,7 +127,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             inspector: None,
             steps: OpcodeSet::EMPTY,
             reload: false,
-            tier1: false,
+            superinstructions: false,
             inspect_table: None,
             spec: SpecId::DEFAULT,
             features: EvmFeatures::empty(),
@@ -159,14 +159,14 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     pub(crate) fn set_bytecode(&mut self, bytecode: &'frame Bytecode) {
         self.pc = bytecode.bytes_slice().as_ptr();
         self.bytecode_ref = None;
-        self.tier1 = false;
+        self.superinstructions = false;
         self.bytecode = bytecode;
     }
 
     pub(crate) fn clear_frame_refs(&mut self) {
         self.bytecode = Default::default();
         self.bytecode_ref = None;
-        self.tier1 = false;
+        self.superinstructions = false;
         self.message = None;
         self.input = &[];
         self.host = None;
@@ -204,8 +204,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         unsafe { self.pc.offset_from(self.base()) as usize }
     }
 
-    /// Returns the start of the bytes that `pc` points into: those of the bytecode, or of its
-    /// tier-1 copy.
+    /// Returns the start of the bytes that `pc` points into: those of the bytecode, or of its copy
+    /// with superinstructions.
     #[inline]
     fn base(&self) -> *const u8 {
         match &self.bytecode_ref {
@@ -230,7 +230,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     /// Returns the current opcode.
     #[inline]
     pub fn opcode(&self) -> u8 {
-        if self.tier1 {
+        if self.superinstructions {
             return self.bytecode.bytes_slice()[self.pc()];
         }
         // SAFETY: `pc` is always in bounds of `bytecode`.
@@ -358,10 +358,10 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.lends_memory = true;
     }
 
-    /// Returns whether the frame runs the tier-1 copy of its bytecode.
+    /// Returns whether the frame runs the copy of its bytecode with superinstructions.
     #[cfg(test)]
-    pub(crate) const fn is_tier1(&self) -> bool {
-        self.tier1
+    pub(crate) const fn has_superinstructions(&self) -> bool {
+        self.superinstructions
     }
 
     /// Returns the current interpreter result.
@@ -527,8 +527,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     #[inline]
     #[doc(hidden)]
     pub fn prepare_run(&mut self, host: &mut T::Host<'host>) {
-        if self.tier1 {
-            self.leave_tier1();
+        if self.superinstructions {
+            self.leave_superinstructions();
         }
         if self.bytecode_ref.is_none() {
             // SAFETY: The view borrows immutable allocations of the frame's `Bytecode`, which
@@ -638,7 +638,13 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                     // SAFETY: `prepare_run` initialized the host, and the config is only read
                     // here.
                     let config = unsafe { self.execution_config_detached() };
-                    self.enter_tier(config);
+                    // The copy is rewritten along the instructions that start at the first byte,
+                    // so a frame that starts elsewhere, in what may be data, runs the original.
+                    if let Some(copy) = tier::enter(self.bytecode, &config.tier)
+                        && self.pc() == 0
+                    {
+                        self.enter_superinstructions(copy.bytes.as_ptr());
+                    }
                     let stop = core::cfg_select! {
                         // SAFETY: `prepare_run` prepared the interpreter, and the config is the one
                         // of its message.
@@ -647,7 +653,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                     };
                     // The opcodes may have borrowed the host mutably, which owns the config.
                     // SAFETY: As above.
-                    self.charge_frame(unsafe { self.execution_config_detached() });
+                    let config = unsafe { self.execution_config_detached() };
+                    tier::exit(self.bytecode, &config.tier, &self.gas);
                     stop
                 }
             }
@@ -655,78 +662,26 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.finish_run(stop)
     }
 
-    /// Starts the frame on the tier-1 copy of its bytecode if the bytecode is hot enough.
-    #[inline(always)]
-    fn enter_tier(&mut self, config: &ExecutionConfig<T>) {
-        if !config.tier1_active {
-            return;
-        }
-        // The threshold of the length is at least the base one, which a bytecode that is cold
-        // fails without reading its length.
-        let hotness = self.bytecode.hotness();
-        if hotness < config.tier.tier1_threshold
-            || hotness < config.tier.tier1_threshold_for(self.bytecode.len())
-        {
-            return;
-        }
-        // The copy is rewritten along the instructions that start at the first byte, so a frame
-        // that starts elsewhere, in what may be data, runs the original.
-        if self.pc() != 0 {
-            return;
-        }
-        // A bytecode without sites, or built for another config, runs the original.
-        let Some(code) = self.bytecode.tier1(config.tier1_mask) else { return };
-        if !code.bytes.is_empty() && code.usable_with(config.tier1_mask) {
-            self.enter_tier1(code.bytes.as_ptr());
-        }
-    }
-
-    /// Points the frame at the tier-1 copy of its bytecode, which starts at `base`.
+    /// Points the frame at the copy of its bytecode with superinstructions, which starts at `base`.
     #[inline(never)]
-    fn enter_tier1(&mut self, base: *const u8) {
+    fn enter_superinstructions(&mut self, base: *const u8) {
         let pc = self.pc();
         if let Some(bytecode) = &mut self.bytecode_ref {
             bytecode.set_pc_base(base);
         }
         // SAFETY: `pc` is in bounds of the copy, which is as long as the bytecode.
         self.pc = unsafe { base.add(pc) };
-        self.tier1 = true;
+        self.superinstructions = true;
     }
 
     /// Points the frame back at the original bytes of its bytecode.
     #[inline(never)]
-    fn leave_tier1(&mut self) {
+    fn leave_superinstructions(&mut self) {
         let pc = self.pc();
-        self.tier1 = false;
+        self.superinstructions = false;
         self.bytecode_ref = None;
         // SAFETY: `pc` is in bounds of the bytecode, which is as long as its copy.
         self.pc = unsafe { self.bytecode.bytes_slice().as_ptr().add(pc) };
-    }
-
-    /// Adds the work of this frame to the hotness of its bytecode, until the hotness is high enough
-    /// for every tier, where it saturates.
-    #[inline(always)]
-    fn charge_frame(&self, config: &ExecutionConfig<T>) {
-        if !config.counts {
-            return;
-        }
-        let bytecode = self.bytecode;
-        let hotness = bytecode.hotness();
-        if hotness == u32::MAX {
-            return;
-        }
-        let cap = config.tier.hotness_cap(bytecode.len());
-        if hotness >= cap {
-            return;
-        }
-        // A frame that ran out of gas leaves its remaining gas wrapped, and has spent all of it.
-        let (limit, remaining) = (self.gas.limit(), self.gas.remaining());
-        let charge = config.tier.frame_charge(limit.checked_sub(remaining).unwrap_or(limit));
-        let hotness = hotness.saturating_add(charge).min(cap);
-        // A derived cap is the highest threshold, which a bytecode that reached it keeps passing,
-        // so later frames need not compute it again.
-        let saturated = hotness == cap && config.tier.max_hotness == 0;
-        bytecode.set_hotness(if saturated { u32::MAX } else { hotness });
     }
 
     /// Runs the frame on the table for its inspector's config, and again on the table for the new
@@ -899,11 +854,11 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
         self.0.reload
     }
 
-    /// Returns whether the frame runs the tier-1 copy of its bytecode, so that super opcodes run
-    /// their sequences.
+    /// Returns whether the frame runs the copy of its bytecode with superinstructions, so that
+    /// their opcodes run their sequences.
     #[inline(always)]
-    pub(crate) const fn tier1(&self) -> bool {
-        self.0.tier1
+    pub(crate) const fn superinstructions(&self) -> bool {
+        self.0.superinstructions
     }
 
     #[inline]

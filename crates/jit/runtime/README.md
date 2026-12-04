@@ -22,7 +22,7 @@ if maybe_run_jit_helper()?.is_break() {
 // Node startup, once. `exec` is the `ExecutionConfig` that the EVMs run with.
 let jit = JitBackend::new(
     RuntimeConfig {
-        tier: TierConfig { tier2_enabled: args.jit, ..TierConfig::reth() },
+        tier: TierConfig { compile: args.jit, ..TierConfig::reth() },
         mode: JitMode::OutOfProcess,
         ..Default::default()
     },
@@ -43,17 +43,17 @@ metrics.record(jit.stats());
 
 `JitBackend::pause` returns a guard. Compiled code keeps running while it lives, and compile requests queue. In out-of-process mode the helper process stops until every guard has dropped. `RuntimeStatsSnapshot` reports compile counts and time, resident code, and whether a guard is alive.
 
-Without the JIT, tiers 0 and 1 need only `ExecutionConfig::with_tier(TierConfig::reth())`.
+Without the JIT, the interpreter and superinstructions need only `ExecutionConfig::with_tier(TierConfig::reth())`.
 
-## Tier 2
+## Compiled code
 
-One `evm2::tier::TierConfig` configures the whole path. `evm2` reads its policy fields (`tier2_enabled`, `entry_cost`, `frame_gas_cap`, `tier2_base`, `tier2_per_byte`, `tier2_max_bytecode_len`, `tier2_compile`) and this crate reads its resource fields (`worker_count`, `worker_queue_capacity`, `max_pending_jobs`, `code_cache_bytes`, `idle_evict`, `eviction_sweep_interval`, `compile_timeout`, `sync_compile_timeout`) from `RuntimeConfig::tier`. `TierConfig::reth()` and `TierConfig::tempo()` are presets, and `TierConfig::eager()` compiles every bytecode at its first frame and waits for it, for tests and debugging. With `tier2_enabled` off, the backend spawns no threads and its runner runs nothing.
+One `evm2::tier::TierConfig` configures the whole path. `evm2` reads its policy fields (`compile`, `entry_cost`, `frame_gas_cap`, `compile_threshold`, `compile_per_byte`, `compile_max_bytecode_len`, `compile_mode`) and this crate reads its resource fields (`worker_count`, `worker_queue_capacity`, `max_pending_jobs`, `code_cache_bytes`, `idle_evict`, `eviction_sweep_interval`, `compile_timeout`, `sync_compile_timeout`) from `RuntimeConfig::tier`. `TierConfig::reth()` and `TierConfig::tempo()` are presets, and `TierConfig::eager()` compiles every bytecode at its first frame and waits for it, for tests and debugging. With `compile` off, the backend spawns no threads and its runner runs nothing.
 
 The runner of a frame:
 
 - A bytecode that holds compiled code of this backend and the frame's spec calls it, without hashing the code or reading the backend.
-- A bytecode below the tier-2 threshold, over the length limit, or that failed to compile returns to the interpreter at once.
-- A hot bytecode reads the backend by code hash, which fills its slot if the code is compiled. If not, it asks the backend once, which never blocks, and goes on in the interpreter. With `Tier2Compile::Blocking`, the frame waits for the compilation instead.
+- A bytecode below the compile threshold, over the length limit, or that failed to compile returns to the interpreter at once.
+- A hot bytecode reads the backend by code hash, which fills its slot if the code is compiled. If not, it asks the backend once, which never blocks, and goes on in the interpreter. With `CompileMode::Blocking`, the frame waits for the compilation instead.
 
 The backend advances an epoch on each eviction sweep, and runners store it into the programs they run, so idle eviction needs no per-frame event. Bytecode keeps the compiled code it holds after the backend evicts it, until the bytecode drops.
 

@@ -95,11 +95,11 @@ pub(crate) const fn instruction_len(op: u8) -> usize {
     }
 }
 
-/// Returns whether `op` is a super opcode that `C` leaves undefined, which is where the sites of a
-/// tier-1 copy run.
+/// Returns whether `op` is a superinstruction opcode that `C` leaves undefined, which is where the
+/// sites of a copy with superinstructions run.
 #[inline(always)]
-const fn is_super_slot<T: EvmTypesHost, C: EvmConfig<T>>(op: u8) -> bool {
-    tier::is_super(op) && C::OPCODE_CONFIG.is_unknown_opcode(op)
+const fn is_superinstruction_slot<T: EvmTypesHost, C: EvmConfig<T>>(op: u8) -> bool {
+    tier::is_superinstruction(op) && C::OPCODE_CONFIG.is_unknown_opcode(op)
 }
 
 /// Instruction dispatch table.
@@ -132,24 +132,24 @@ where
 
     for_each_opcode_value!(assign_instruction_table_entries);
 
-    // A super opcode's handler runs the instructions of its site with the static gas of `C`, so it
-    // never comes from the previous table. A table that inspects halts like on any undefined
-    // opcode, since a frame that is inspected runs no tier-1 copy.
-    macro_rules! assign_super_table_entries {
+    // A superinstruction handler runs the instructions of its site with the static gas of `C`, so
+    // it never comes from the previous table. A table that inspects halts like on any undefined
+    // opcode, since a frame that is inspected runs no superinstructions.
+    macro_rules! assign_superinstruction_table_entries {
         ($($idx:literal => [$($sop:ident),+],)*) => {
             $(
-                if vt.is_unknown_opcode(tier::SUPER_BASE + $idx) {
-                    table[(tier::SUPER_BASE + $idx) as usize] = if M::INSPECT {
+                if vt.is_unknown_opcode(tier::FIRST_SUPERINSTRUCTION + $idx) {
+                    table[(tier::FIRST_SUPERINSTRUCTION + $idx) as usize] = if M::INSPECT {
                         imp::dispatch::<T, C, M, { op::INVALID }> as imp::RawInstrFn<T>
                     } else {
-                        imp::dispatch::<T, C, M, { tier::SUPER_BASE + $idx }> as imp::RawInstrFn<T>
+                        imp::dispatch::<T, C, M, { tier::FIRST_SUPERINSTRUCTION + $idx }> as imp::RawInstrFn<T>
                     };
                 }
             )*
         };
     }
 
-    tier::for_each_super_pattern!(assign_super_table_entries);
+    tier::for_each_superinstruction!(assign_superinstruction_table_entries);
     table
 }
 

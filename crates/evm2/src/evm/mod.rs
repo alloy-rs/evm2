@@ -127,7 +127,7 @@ use crate::{
         MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
     },
     registry::{HandlerResult, TxRegistry},
-    tier::TierConfig,
+    tier::{Policy, TierConfig},
     trustme,
     version::{EvmFeatures, GasId, GasParams},
 };
@@ -470,8 +470,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // Frames of an unsupported config never run compiled code, so they should not ask for it.
         if let Some(tier) = self.interpreter_runner.as_ref().and_then(|runner| runner.tier_config())
         {
-            self.execution_config
-                .set_tier(TierConfig { tier2_enabled: tier.tier2_enabled && supported, ..tier });
+            let config = TierConfig { compile: tier.compile && supported, ..tier };
+            self.execution_config.tier = Policy::new(config, self.execution_config.opcode_config());
         }
     }
 
@@ -3880,7 +3880,7 @@ mod tests {
         evm.set_interpreter_runner(TieredRunner { supports: false });
         assert_eq!(
             evm.execution_config.tier_config(),
-            &TierConfig { tier2_enabled: false, ..TierConfig::eager() }
+            &TierConfig { compile: false, ..TierConfig::eager() }
         );
     }
 

@@ -6,7 +6,7 @@ use crate::{
 };
 use evm2::{
     BaseEvmTypes, EvmTypesHost, ExecutionConfig, OpcodeConfig, OpcodeView, Version,
-    jit_glue::TierConfigGlue, tier::TierConfig, version::GasParams,
+    tier::TierConfig, version::GasParams,
 };
 use evm2_jit_builtins::Builtin;
 use evm2_jit_codegen::HostLayout;
@@ -20,8 +20,8 @@ pub struct RuntimeConfig {
     /// When code is compiled, and the resources that compiling may use. The EVM applies the same
     /// value to its frames when the runner of the backend is set on it, so it is given once.
     ///
-    /// With [`tier2_enabled`](TierConfig::tier2_enabled) off the backend spawns no threads and
-    /// compiles nothing. With [`Tier2Compile::Blocking`](evm2::tier::Tier2Compile::Blocking) the
+    /// With [`compile`](TierConfig::compile) off the backend spawns no threads and
+    /// compiles nothing. With [`CompileMode::Blocking`](evm2::tier::CompileMode::Blocking) the
     /// caller waits for each compilation, for tests and debugging.
     ///
     /// Defaults to [`TierConfig::default`].
@@ -232,7 +232,7 @@ impl FromStr for JitMode {
 impl Default for BackendConfig {
     fn default() -> Self {
         Self {
-            tier: TierConfig { tier2_enabled: false, ..TierConfig::reth() },
+            tier: TierConfig { compile: false, ..TierConfig::reth() },
             thread_name: "evm2-jit-backend".into(),
             store: None,
             tuning: Tuning::default(),
@@ -290,7 +290,7 @@ impl BackendConfig {
     }
 
     /// Returns whether callers wait for each compilation.
-    pub(crate) fn blocking(&self) -> bool {
+    pub(crate) const fn blocking(&self) -> bool {
         self.tier.is_blocking()
     }
 }
