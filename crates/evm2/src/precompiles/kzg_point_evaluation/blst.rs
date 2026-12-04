@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 use crate::precompiles::{
-    OnceLock, PrecompileHalt, bls12_381::blst::p1_in_g1, bls12_381::blst::p1_to_affine,
+    OnceLock, PrecompileHalt,
+    bls12_381::blst::{p1_in_g1, p1_to_affine},
     bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES,
 };
 use ::blst::{

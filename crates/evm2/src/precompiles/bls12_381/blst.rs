@@ -10,26 +10,16 @@ use alloc::vec::Vec;
 use alloy_primitives::aliases::U384;
 use blst::{
     MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
-    blst_fp_from_bendian, blst_fp_inverse, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub,
-    blst_fp2, blst_fp2_add, blst_fp2_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
-    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
-    blst_p1, blst_p1_add, blst_p1_add_affine, blst_p1_add_or_double, blst_p1_add_or_double_affine,
-    blst_p1_affine, blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg, blst_p1_double,
-    blst_p1_from_affine, blst_p1_is_equal, blst_p1_is_inf, blst_p1_mult, blst_p1_to_affine,
-    blst_p2, blst_p2_add_affine, blst_p2_add_or_double_affine, blst_p2_affine,
-    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_cneg, blst_p2_double,
-    blst_p2_from_affine, blst_p2_is_equal, blst_p2_is_inf, blst_p2_mult, blst_p2_to_affine,
-    blst_scalar, blst_scalar_from_be_bytes, blst_scalar_from_bendian,
-};
-use blst::{
-    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
     blst_fp_from_bendian, blst_fp_from_uint64, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr,
     blst_fp_sub, blst_fp2, blst_fp2_add, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
     blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
-    blst_p1, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine,
-    blst_p1_mult, blst_p2, blst_p2_affine, blst_p2_affine_in_g2, blst_p2_affine_on_curve,
-    blst_p2_from_affine, blst_p2_mult, blst_scalar, blst_scalar_from_be_bytes,
-    blst_scalar_from_bendian, blst_uint64_from_fp,
+    blst_p1, blst_p1_add, blst_p1_add_affine, blst_p1_add_or_double, blst_p1_add_or_double_affine,
+    blst_p1_affine, blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg, blst_p1_double,
+    blst_p1_from_affine, blst_p1_is_equal, blst_p1_is_inf, blst_p1_mult, blst_p2,
+    blst_p2_add_affine, blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_is_inf,
+    blst_p2_affine_on_curve, blst_p2_cneg, blst_p2_double, blst_p2_from_affine, blst_p2_is_equal,
+    blst_p2_is_inf, blst_p2_mult, blst_scalar, blst_scalar_from_be_bytes, blst_scalar_from_bendian,
+    blst_uint64_from_fp,
 };
 
 // Big-endian non-Montgomery form.
@@ -1005,7 +995,10 @@ pub(crate) fn pairing_check_bytes(
 mod tests {
     use super::*;
     use alloc::vec;
-    use blst::{ blst_fp_sqrt, blst_fp2_sqrt, blst_p1_affine_in_g1, blst_p1_generator, blst_p2_affine_in_g2, blst_p2_generator, blst_fp_inverse, blst_fp2_inverse, blst_p1_add_or_double, blst_p1_to_affine, blst_p2_add_or_double, blst_p2_to_affine,
+    use blst::{
+        blst_fp_inverse, blst_fp_sqrt, blst_fp2_inverse, blst_fp2_sqrt, blst_p1_add_or_double,
+        blst_p1_affine_in_g1, blst_p1_generator, blst_p1_to_affine, blst_p2_add_or_double,
+        blst_p2_affine_in_g2, blst_p2_generator, blst_p2_to_affine,
     };
 
     fn fp_from_u64(value: u64) -> blst_fp {
