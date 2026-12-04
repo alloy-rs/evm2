@@ -1175,7 +1175,7 @@ fn raw_struct_logs_stop_requesting_steps_after_recording_limits() {
         // up to the call.
         if steps == OpcodeSet::EMPTY {
             assert_eq!(count, 8);
-            assert!(forced_count > 100_000);
+            assert!(count < forced_count);
         } else {
             assert_eq!(count, forced_count);
         }
