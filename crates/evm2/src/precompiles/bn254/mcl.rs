@@ -132,7 +132,43 @@ impl Bn254Ops for MclOps {
 
     #[inline]
     fn g1_add(p1: Self::G1, p2: Self::G1) -> Self::G1 {
-        &p1 + &p2
+        // `read_g1` returns `z = 1` or the point at infinity, so both inputs are affine and
+        // the chord and tangent formulas need one inversion and no Jacobian arithmetic.
+        if p1.is_zero() {
+            return p2;
+        }
+        if p2.is_zero() {
+            return p1;
+        }
+
+        let mut num = Fp::zero();
+        let mut den = Fp::zero();
+        if p1.x == p2.x {
+            // `p2` is `p1` or `-p1`. The curve has odd order, so no point has `y = 0`.
+            if p1.y != p2.y {
+                return G1::zero();
+            }
+            // Tangent: `3 x^2 / 2 y`.
+            Fp::sqr(&mut den, &p1.x);
+            Fp::add(&mut num, &den, &den);
+            num += &den;
+            Fp::add(&mut den, &p1.y, &p1.y);
+        } else {
+            // Chord: `(y2 - y1) / (x2 - x1)`.
+            Fp::sub(&mut num, &p2.y, &p1.y);
+            Fp::sub(&mut den, &p2.x, &p1.x);
+        }
+        let mut lambda = Fp::zero();
+        Fp::div(&mut lambda, &num, &den);
+
+        let mut r = p1.clone();
+        Fp::sqr(&mut r.x, &lambda);
+        r.x -= &p1.x;
+        r.x -= &p2.x;
+        Fp::sub(&mut r.y, &p1.x, &r.x);
+        r.y *= &lambda;
+        r.y -= &p1.y;
+        r
     }
 
     #[inline]
