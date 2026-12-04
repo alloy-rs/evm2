@@ -109,8 +109,6 @@ impl Case<'_> {
         let mut db = InMemoryDB::default();
         for (address, account) in &self.unit.pre {
             let bytecode = Bytecode::from_stored(account.code.clone());
-            // Keep first-use jump analysis outside the timed execution.
-            let _ = bytecode.legacy_jump_table();
             let mut info = AccountInfo::default().with_code(bytecode);
             info.balance = account.balance;
             info.nonce = account.nonce;
