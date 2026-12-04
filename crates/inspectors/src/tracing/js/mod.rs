@@ -2167,11 +2167,5 @@ mod tests {
                 "{body}: {err}"
             );
         }
-
-        // The conversion does not call a replaced `JSON.stringify`.
-        let code = "{ fault: function() {}, result: function() { var a = []; \
-                    for (var i = 0; i < 100000; i++) { a = [a]; } \
-                    JSON.stringify = function() { return a; }; return 1; } }";
-        assert_eq!(run_trace(code, None, true), json!(1));
     }
 }

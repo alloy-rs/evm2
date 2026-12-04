@@ -43,11 +43,12 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
     // `JSON.stringify` recurses natively, so bound the depth with a replacer that tracks the
     // current path of holders (serialization is depth-first).
     let path = Gc::new(GcRefCell::new(Vec::<JsObject>::new()));
-    let is_raw_json = json_builtins(ctx)?.is_raw_json.clone();
+    let (stringify, is_raw_json) = json_builtins(ctx)?;
     let replacer =
         NativeFunction::from_copy_closure_with_captures(depth_replacer, (path, is_raw_json))
             .to_js_function(ctx.realm());
-    let json = json_stringify(val, replacer.into(), ctx)?;
+    let json =
+        stringify.call(&JsValue::undefined(), &[val, replacer.into()], ctx)?.to_string(ctx)?;
     let json = json.to_std_string().map_err(|err| {
         JsError::from_native(
             JsNativeError::error().with_message(format!("failed to convert JSON to string: {err}")),
@@ -85,7 +86,8 @@ fn depth_replacer(
         }
         // `JSON.rawJSON` values are leaves too; its marker slot is private to Boa, so only ask
         // `JSON.isRawJSON` at the limit.
-        if path.borrow_mut().len() >= MAX_RESULT_DEPTH && !call_predicate(is_raw_json, &value, ctx)?
+        if GcRefCell::borrow(path).len() >= MAX_RESULT_DEPTH
+            && !call_predicate(is_raw_json, &value, ctx)?
         {
             return Err(JsNativeError::range()
                 .with_message(format!("result exceeds maximum depth of {MAX_RESULT_DEPTH}"))
@@ -101,33 +103,24 @@ fn call_predicate(predicate: &JsObject, val: &JsValue, ctx: &mut Context) -> JsR
     Ok(predicate.call(&JsValue::undefined(), core::slice::from_ref(val), ctx)?.to_boolean())
 }
 
-/// Stringifies the given value with the `JSON.stringify` captured by [`register_builtins`] and the
-/// given replacer, which may be `undefined`.
-pub(crate) fn json_stringify(
-    val: JsValue,
-    replacer: JsValue,
-    ctx: &mut Context,
-) -> JsResult<JsString> {
-    let stringify = json_builtins(ctx)?.stringify.clone();
-    stringify.call(&JsValue::undefined(), &[val, replacer], ctx)?.to_string(ctx)
-}
-
-/// Returns the `JSON` builtins captured by [`register_builtins`].
-fn json_builtins(ctx: &Context) -> JsResult<JsonBuiltins> {
-    ctx.realm().host_defined().get::<JsonBuiltins>().cloned().ok_or_else(|| {
-        JsError::from_native(JsNativeError::typ().with_message("JSON builtins are not registered"))
-    })
+/// Returns `JSON.stringify` and `JSON.isRawJSON` as captured by [`register_builtins`].
+fn json_builtins(ctx: &Context) -> JsResult<(JsObject, JsObject)> {
+    let host_defined = ctx.realm().host_defined();
+    let builtins = host_defined.get::<JsonBuiltins>().ok_or_else(|| {
+        JsError::from(JsNativeError::typ().with_message("JSON builtins are not registered"))
+    })?;
+    Ok((builtins.stringify.clone(), builtins.is_raw_json.clone()))
 }
 
 /// Captures `JSON.stringify` and `JSON.isRawJSON` for the result conversion.
 fn capture_json_builtins(ctx: &mut Context) -> JsResult<()> {
     let json = ctx.global_object().get(js_string!("JSON"), ctx)?;
-    let json = json.as_object().ok_or_else(|| {
-        JsError::from_native(JsNativeError::typ().with_message("JSON is not an object"))
-    })?;
+    let json = json
+        .as_object()
+        .ok_or_else(|| JsError::from(JsNativeError::typ().with_message("JSON is not an object")))?;
     let mut capture = |name| {
         json.get(name, ctx)?.as_callable().ok_or_else(|| {
-            JsError::from_native(JsNativeError::typ().with_message("JSON builtin is not callable"))
+            JsError::from(JsNativeError::typ().with_message("JSON builtin is not callable"))
         })
     };
     let builtins = JsonBuiltins {
