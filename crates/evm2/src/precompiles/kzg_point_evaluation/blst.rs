@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use crate::precompiles::{
-    OnceLock, PrecompileHalt, bls12_381::blst::p1_in_g1,
+    OnceLock, PrecompileHalt, bls12_381::blst::p1_in_g1, bls12_381::blst::p1_to_affine,
     bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES,
 };
 use ::blst::{
@@ -79,7 +79,6 @@ fn p1_lhs(
     let mut acc = blst_p1::default();
     let mut proof_jacobian = blst_p1::default();
     let mut z_proof = blst_p1::default();
-    let mut out = blst_p1_affine::default();
     // `[y]G₁` is the sum of `[y_i][2^(32i)]G₁` over the 32-bit little-endian chunks `y_i`.
     let y_chunks = [y.b.as_ptr(), ptr::null()];
     // SAFETY: all arguments are valid blst types, `y_chunks` is a null-terminated array pointing
@@ -101,9 +100,8 @@ fn p1_lhs(
         blst_p1_from_affine(&mut proof_jacobian, proof);
         blst_p1_mult(&mut z_proof, &proof_jacobian, z.b.as_ptr(), 256);
         blst_p1_add_or_double(acc_ptr, acc_ptr, &z_proof);
-        blst_p1_to_affine(&mut out, &acc);
     }
-    out
+    p1_to_affine(&acc)
 }
 
 /// Returns the `blst_p1s_mult_wbits` table of `[2^(G1_CHUNK_BITS * i)]G₁` for `i` in
