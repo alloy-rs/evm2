@@ -68,9 +68,9 @@ core::cfg_select! {
 mod tests {
     use super::*;
     use ::k256::{
-        FieldBytes, Scalar, Secp256k1,
+        FieldBytes, ProjectivePoint, Scalar, Secp256k1,
         ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey},
-        elliptic_curve::{Curve, PrimeField, bigint::U256, ops::Reduce},
+        elliptic_curve::{Curve, PrimeField, bigint::U256, ops::Reduce, sec1::ToSec1Point},
     };
     use alloy_primitives::{B256, B512, keccak256};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -164,6 +164,17 @@ mod tests {
         }
         // Small `r` must recover for the x-reduced ids too.
         assert!(recovered.iter().all(|&c| c > 0), "{recovered:?}");
+
+        // With `R = k*G`, `r = x(R)`, `s = 1` and message `k` the recovered point is the identity.
+        for k in 1u8..20 {
+            let point = (ProjectivePoint::GENERATOR * Scalar::from(u64::from(k))).to_affine();
+            let encoded = point.to_sec1_point(true);
+            let r = encoded.x().unwrap();
+            let sig = sig_bytes(&(*r).into(), &be(U256::ONE));
+            let recid = encoded.as_bytes()[0] & 1;
+            let msg = B256::from(be(U256::from(k)));
+            assert!(!check(&sig, recid, &msg));
+        }
 
         let mut rng = StdRng::seed_from_u64(0x6563_7265);
         let mut recovered = [0usize; 4];
