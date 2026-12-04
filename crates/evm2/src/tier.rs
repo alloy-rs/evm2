@@ -555,7 +555,7 @@ mod tests {
         utils::WordExt,
         version::OpcodeConfig,
     };
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
     use evm2_macros::instruction;
 
     const ALWAYS: TierConfig = TierConfig {
