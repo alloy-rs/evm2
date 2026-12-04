@@ -60,7 +60,7 @@ impl Keccak256PreimageInspector {
         Self { inner: HashMap::default(), budget: TraceBudget { limits, ..Default::default() } }
     }
 
-    /// Returns whether a preimage was omitted after reaching the byte limit.
+    /// Returns whether the byte limit was reached, which may have omitted a preimage.
     pub const fn limit_exceeded(&self) -> bool {
         self.budget.exceeded()
     }

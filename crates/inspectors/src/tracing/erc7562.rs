@@ -144,7 +144,7 @@ impl Erc7562Inspector {
         self.calls.recorded_bytes()
     }
 
-    /// Returns whether a preimage or a call input was omitted after reaching a byte limit.
+    /// Returns whether a byte limit was reached, which may have omitted a preimage or a call input.
     pub const fn limit_exceeded(&self) -> bool {
         self.budget.exceeded() || self.calls.limit_exceeded()
     }
