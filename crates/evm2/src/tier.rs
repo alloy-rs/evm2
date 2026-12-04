@@ -77,16 +77,16 @@ pub struct TierConfig {
     /// gas. One entry cost is the second entry, since the first one adds at least that. Zero makes
     /// every entry run the copy.
     pub superinstructions_threshold: u32,
-    /// What each byte of bytecode adds to the superinstructions threshold, in gas, since building
-    /// the copy costs time in proportion to the bytecode: about 1.7 ns per byte, measured on the
-    /// build of a 20 KB contract.
+    /// What each byte of bytecode adds to the superinstructions threshold, in gas, since
+    /// translating the code costs time in proportion to the bytecode.
     ///
     /// The `evm` bench measured the first run of its 31 transactions, on bytecode that no tier has
     /// counted, against the interpreter alone, as a geometric mean over the cases (the worst case
-    /// in brackets). Zero, the second entry whatever the length, took 1.13 (2.94), 4 took 1.05
-    /// (1.71) and 16 took 1.00 (1.04), which is the noise of the bench. 64 and 256 took 1.01. The
-    /// repeated runs of the same bytecode took 0.93 to 0.96 of the time of the interpreter at
-    /// every value, so the knob only delays promotion.
+    /// in brackets). Zero, the second entry whatever the length, took 1.22 (5.7) on the tco
+    /// backend and 1.21 (5.8) on the match backend. 4 took 1.08 (2.3) and 1.08 (2.4), 16 took 1.01
+    /// (1.04) and 1.00 (1.05), and 64 took 1.02 (1.13) and 1.00 (1.04). The repeated runs of the
+    /// same bytecode took 0.89 to 0.90 of the time of the interpreter at every value on tco and
+    /// 0.90 on match, so the knob only delays promotion.
     pub superinstructions_per_byte: u32,
     /// The compile threshold of empty bytecode, in gas.
     pub compile_threshold: u32,

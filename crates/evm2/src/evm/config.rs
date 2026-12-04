@@ -14,7 +14,7 @@ use core::fmt::Debug;
 use derive_where::derive_where;
 
 #[cfg(dispatch_match)]
-use crate::interpreter::dispatch::{BaseMatchLoops, MatchLoop};
+use crate::interpreter::dispatch::{BaseMatchLoops, BaseSxMatchLoops, MatchLoop};
 
 use crate::interpreter::dispatch::SxTable;
 
@@ -65,6 +65,11 @@ pub trait EvmTypesHost: Sized + 'static {
     #[cfg(dispatch_match)]
     #[doc(hidden)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
+
+    /// The match loops with superinstructions of the base configs, as [`Self::BASE_MATCH_LOOPS`].
+    #[cfg(dispatch_match)]
+    #[doc(hidden)]
+    const BASE_SX_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
 }
 
 /// Runtime EVM type family whose host is [`Evm`] for every stored-object lifetime.
@@ -154,6 +159,10 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     #[cfg(dispatch_match)]
     #[derive_where(skip)]
     pub(crate) match_loop: MatchLoop<T>,
+    /// The match loop of frames that run superinstructions.
+    #[cfg(dispatch_match)]
+    #[derive_where(skip)]
+    pub(crate) sx_match_loop: MatchLoop<T>,
     pub(crate) tier: Policy,
     /// The dispatch table with superinstructions, if any apply to this config.
     #[derive_where(skip)]
@@ -181,6 +190,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             base_spec_id,
             #[cfg(dispatch_match)]
             SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::MATCH_LOOPS[base_spec_id as usize],
+            #[cfg(dispatch_match)]
+            SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::SX_MATCH_LOOPS[base_spec_id as usize],
         )
     }
 
@@ -193,6 +204,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             base_spec_id,
             #[cfg(dispatch_match)]
             BaseMatchLoops::<T>::LOOPS[base_spec_id as usize],
+            #[cfg(dispatch_match)]
+            BaseSxMatchLoops::<T>::LOOPS[base_spec_id as usize],
         )
     }
 
@@ -200,6 +213,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     const fn for_selector<F: EvmConfigSelector<T>, const CUSTOM_SPEC_ID: u32>(
         base_spec_id: SpecId,
         #[cfg(dispatch_match)] match_loop: MatchLoop<T>,
+        #[cfg(dispatch_match)] sx_match_loop: MatchLoop<T>,
     ) -> Self {
         let i = base_spec_id as usize;
         let opcode_config = SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i];
@@ -212,6 +226,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
                 &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
             #[cfg(dispatch_match)]
             match_loop,
+            #[cfg(dispatch_match)]
+            sx_match_loop,
             tier: Policy::new(
                 TierConfig::reth(),
                 opcode_config,
@@ -233,6 +249,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
             #[cfg(dispatch_match)]
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
+            #[cfg(dispatch_match)]
+            sx_match_loop: ConfigInstrTables::<T, C>::SX_MATCH_LOOP,
             tier: Policy::new(
                 TierConfig::reth(),
                 C::OPCODE_CONFIG,
@@ -349,6 +367,10 @@ impl EvmTypesHost for BaseEvmTypes {
     #[cfg(dispatch_match)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> =
         Some(crate::interpreter::dispatch::base_match_loops::all());
+
+    #[cfg(dispatch_match)]
+    const BASE_SX_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> =
+        Some(crate::interpreter::dispatch::base_sx_match_loops::all());
 }
 
 /// Base EVM configuration for an inherited base specification ID.

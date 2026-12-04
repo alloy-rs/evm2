@@ -648,9 +648,13 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                         self.enter_superinstructions(copy.as_ptr());
                     }
                     let stop = match config.sx_table() {
-                        Some(table) if self.superinstructions => {
-                            dispatch::run(self, &table.instructions)
-                        }
+                        #[cfg_attr(dispatch_match, allow(unused_variables))]
+                        Some(table) if self.superinstructions => core::cfg_select! {
+                            // SAFETY: `prepare_run` prepared the interpreter, and the config is the
+                            // one of its message, with the superinstructions it translated for.
+                            dispatch_match => unsafe { (config.sx_match_loop)(self) },
+                            _ => dispatch::run(self, &table.instructions),
+                        },
                         _ => core::cfg_select! {
                             // SAFETY: `prepare_run` prepared the interpreter, and the config is the
                             // one of its message.

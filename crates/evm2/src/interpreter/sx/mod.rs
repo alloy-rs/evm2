@@ -21,9 +21,12 @@
 //! A superinstruction runs each opcode through the [`InstructionLogic`] of its configuration's
 //! instruction, on words it keeps in registers, so custom instructions fuse too. PUSH, DUP, SWAP
 //! and POP only rename words, and a final jump to a constant that translation checked skips the
-//! run-time check. The dispatch charges the summed static gas up front, and stack bounds are
-//! checked once for the whole sequence. Charging and checking up front only changes which
-//! exceptional halt a failing sequence ends with, and every exceptional halt consumes all gas.
+//! run-time check. The dispatch checks the stack bounds once for the whole sequence, and charges
+//! the static gas of the opcodes that cannot fail up front. When the stack or that gas does not
+//! fit, the dispatch runs the first opcode of the sequence on its own, and the rest follow in the
+//! code, so each opcode halts at its own check. Opcodes that may fail, such as memory accesses,
+//! charge their own static gas as they run, so they halt with the gas the opcodes before them
+//! left.
 //!
 //! [`InstructionLogic`]: super::private::InstructionLogic
 
