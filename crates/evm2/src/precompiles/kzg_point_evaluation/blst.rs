@@ -2,15 +2,18 @@
 
 #![allow(dead_code)]
 
-use crate::precompiles::{OnceLock, PrecompileHalt, bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES};
+use crate::precompiles::{
+    OnceLock, PrecompileHalt, bls12_381::blst::p1_in_g1,
+    bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES,
+};
 use ::blst::{
     BLS12_381_G1, BLS12_381_NEG_G2, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
     blst_fp_mul, blst_fp6, blst_fp12, blst_fp12_conjugate, blst_fp12_is_one,
     blst_fp12_mul_by_xy00z0, blst_fp12_one, blst_fp12_sqr, blst_p1, blst_p1_add_or_double,
-    blst_p1_add_or_double_affine, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_is_inf,
-    blst_p1_affine_on_curve, blst_p1_cneg, blst_p1_double, blst_p1_from_affine, blst_p1_mult,
-    blst_p1_to_affine, blst_p1s_mult_wbits, blst_p1s_mult_wbits_precompute, blst_p2_affine,
-    blst_precompute_lines, blst_scalar, blst_scalar_fr_check, blst_scalar_from_bendian,
+    blst_p1_add_or_double_affine, blst_p1_affine, blst_p1_affine_is_inf, blst_p1_affine_on_curve,
+    blst_p1_cneg, blst_p1_double, blst_p1_from_affine, blst_p1_mult, blst_p1_to_affine,
+    blst_p1s_mult_wbits, blst_p1s_mult_wbits_precompute, blst_p2_affine, blst_precompute_lines,
+    blst_scalar, blst_scalar_fr_check, blst_scalar_from_bendian,
 };
 use core::ptr;
 
@@ -229,7 +232,7 @@ fn parse_g1_compressed(bytes: &[u8; 48]) -> Result<blst_p1_affine, PrecompileHal
         }
 
         // Verify the point is in the correct subgroup
-        if !blst_p1_affine_in_g1(&point) {
+        if !p1_in_g1(&point) {
             return Err(PrecompileHalt::KzgG1PointNotInSubgroup);
         }
     }

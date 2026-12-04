@@ -8,14 +8,17 @@ use crate::precompiles::{
 };
 use alloc::vec::Vec;
 use blst::{
-    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_from_bendian,
-    blst_fp_inverse, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub, blst_fp2,
-    blst_fp2_add, blst_fp2_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr, blst_fp2_sub,
-    blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n, blst_p1,
-    blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine,
-    blst_p1_mult, blst_p1_to_affine, blst_p2, blst_p2_affine, blst_p2_affine_in_g2,
-    blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult, blst_p2_to_affine, blst_scalar,
-    blst_scalar_from_be_bytes, blst_scalar_from_bendian,
+    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
+    blst_fp_from_bendian, blst_fp_inverse, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub,
+    blst_fp2, blst_fp2_add, blst_fp2_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
+    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
+    blst_p1, blst_p1_add, blst_p1_add_affine, blst_p1_add_or_double, blst_p1_add_or_double_affine,
+    blst_p1_affine, blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg, blst_p1_double,
+    blst_p1_from_affine, blst_p1_is_equal, blst_p1_is_inf, blst_p1_mult, blst_p1_to_affine,
+    blst_p2, blst_p2_add_affine, blst_p2_add_or_double_affine, blst_p2_affine,
+    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_cneg, blst_p2_double,
+    blst_p2_from_affine, blst_p2_is_equal, blst_p2_is_inf, blst_p2_mult, blst_p2_to_affine,
+    blst_scalar, blst_scalar_from_be_bytes, blst_scalar_from_bendian,
 };
 
 // Big-endian non-Montgomery form.
@@ -190,6 +193,156 @@ fn p2_scalar_mul(p: &blst_p2_affine, scalar: &blst_scalar) -> blst_p2_affine {
 
     // Convert result back to affine coordinates
     p2_to_affine(&result)
+}
+
+/// Computes `[-z]P` for the BLS12-381 parameter `z = -0xd201000000010000`, starting from `$start`,
+/// which is `P` in Jacobian form, and adding `$base`, which is also `P`.
+///
+/// This is the chain of blst's `POINTonE{1,2}_times_minus_z`: a double, then an add and a run of
+/// doubles for each of the runs 2, 3, 9, 32 and 16. The additions use the incomplete `$add`, which
+/// returns `Z = 0` when the operands are equal or opposite. That result goes through the
+/// complete `$add_or_double` instead, so the output is the same as with the complete addition
+/// throughout.
+macro_rules! times_minus_z {
+    ($start:expr, $base:expr, $double:ident, $add:ident, $add_or_double:ident, $is_inf:ident) => {{
+        let mut acc = $start;
+        let out = &raw mut acc;
+        $double(out, out);
+        for doublings in [2, 3, 9, 32, 16] {
+            let prev = acc;
+            $add(out, out, $base);
+            if $is_inf(out) {
+                $add_or_double(out, &prev, $base);
+            }
+            for _ in 0..doublings {
+                $double(out, out);
+            }
+        }
+        acc
+    }};
+}
+
+/// `β²` in Montgomery form, where `β` is the cube root of unity in `Fp` that blst's `σ` uses. It
+/// maps the affine point `(x, y)` to `(β² x, y)`.
+const BETA_SQUARED: blst_fp = blst_fp {
+    l: [
+        0x30f1361b798a64e8,
+        0xf3b8ddab7ece5a2a,
+        0x16a8ca3ac61577f7,
+        0xc26a2ff874fd029b,
+        0x3636b76660701c6e,
+        0x051ba4ab241b6160,
+    ],
+};
+
+/// `1 / (1 + u)^((p - 1) / 3)` in Montgomery form, the `x` factor of the `ψ` endomorphism.
+const PSI_X: blst_fp2 = blst_fp2 {
+    fp: [
+        blst_fp { l: [0; 6] },
+        blst_fp {
+            l: [
+                0x890dc9e4867545c3,
+                0x2af322533285a5d5,
+                0x50880866309b7e2c,
+                0xa20d1b8c7e881024,
+                0x14e4f04fe2db9068,
+                0x14e56d3f1564853a,
+            ],
+        },
+    ],
+};
+
+/// `1 / (1 + u)^((p - 1) / 2)` in Montgomery form, the `y` factor of the `ψ` endomorphism.
+const PSI_Y: blst_fp2 = blst_fp2 {
+    fp: [
+        blst_fp {
+            l: [
+                0x3e2f585da55c9ad1,
+                0x4294213d86c18183,
+                0x382844c88b623732,
+                0x92ad2afd19103e18,
+                0x1d794e4fac7cf0b9,
+                0x0bd592fc7d825ec8,
+            ],
+        },
+        blst_fp {
+            l: [
+                0x7bcfa7a25aa30fda,
+                0xdc17dec12a927e7c,
+                0x2f088dd86b4ebef1,
+                0xd1ca2087da74d4a7,
+                0x2da2596696cebc1d,
+                0x0e2b7eedbbfd87d2,
+            ],
+        },
+    ],
+};
+
+/// Checks that an on-curve G1 point is in the prime-order subgroup.
+///
+/// This is blst's `blst_p1_affine_in_g1` test, `[-z²]P == σ²(P)`, with the same result for every
+/// on-curve input. It does less work: the first chain adds the affine input directly, the
+/// additions are incomplete, and `σ²(P)` is built from the affine coordinates. The input is
+/// public, so the branches on infinity and on equal operands leak nothing.
+pub(crate) fn p1_in_g1(p: &blst_p1_affine) -> bool {
+    // SAFETY: all arguments are valid blst types.
+    unsafe {
+        if blst_p1_affine_is_inf(p) {
+            return true;
+        }
+        let minus_z = times_minus_z!(
+            p1_from_affine(p),
+            p,
+            blst_p1_double,
+            blst_p1_add_affine,
+            blst_p1_add_or_double_affine,
+            blst_p1_is_inf
+        );
+        let mut minus_z_squared = times_minus_z!(
+            minus_z,
+            &minus_z,
+            blst_p1_double,
+            blst_p1_add,
+            blst_p1_add_or_double,
+            blst_p1_is_inf
+        );
+        blst_p1_cneg(&mut minus_z_squared, true);
+
+        let mut sigma_squared = *p;
+        blst_fp_mul(&mut sigma_squared.x, &sigma_squared.x, &BETA_SQUARED);
+        blst_p1_is_equal(&p1_from_affine(&sigma_squared), &minus_z_squared)
+    }
+}
+
+/// Checks that an on-curve G2 point is in the prime-order subgroup.
+///
+/// This is blst's `blst_p2_affine_in_g2` test, `ψ(P) == [z]P`, with the same result for every
+/// on-curve input. It does less work: the chain adds the affine input directly, the additions are
+/// incomplete, and `ψ(P)` is built from the affine coordinates. The input is public, so the
+/// branches on infinity and on equal operands leak nothing.
+fn p2_in_g2(p: &blst_p2_affine) -> bool {
+    // SAFETY: all arguments are valid blst types.
+    unsafe {
+        if blst_p2_affine_is_inf(p) {
+            return true;
+        }
+        let mut z = times_minus_z!(
+            p2_from_affine(p),
+            p,
+            blst_p2_double,
+            blst_p2_add_affine,
+            blst_p2_add_or_double_affine,
+            blst_p2_is_inf
+        );
+        blst_p2_cneg(&mut z, true);
+
+        let mut psi = *p;
+        blst_fp_cneg(&mut psi.x.fp[1], &psi.x.fp[1], true);
+        blst_fp_cneg(&mut psi.y.fp[1], &psi.y.fp[1], true);
+        blst_fp2_mul(&mut psi.x, &psi.x, &PSI_X);
+        blst_fp2_mul(&mut psi.y, &psi.y, &PSI_Y);
+        blst_p2_is_equal(&p2_from_affine(&psi), &z)
+    }
 }
 
 /// Performs multi-scalar multiplication (MSM) for G1 points
@@ -455,7 +608,7 @@ fn _extract_g1_input(
         //
         // As endomorphism acceleration requires input on the correct subgroup, implementers MAY
         // use endomorphism acceleration.
-        if unsafe { !blst_p1_affine_in_g1(&out) } {
+        if !p1_in_g1(&out) {
             return Err(PrecompileHalt::Bls12381G1NotInSubgroup);
         }
     }
@@ -573,7 +726,7 @@ fn _extract_g2_input(
         //
         // As endomorphism acceleration requires input on the correct subgroup, implementers MAY
         // use endomorphism acceleration.
-        if unsafe { !blst_p2_affine_in_g2(&out) } {
+        if !p2_in_g2(&out) {
             return Err(PrecompileHalt::Bls12381G2NotInSubgroup);
         }
     }
@@ -783,9 +936,8 @@ mod tests {
     use super::*;
     use alloc::vec;
     use blst::{
-        blst_fp_from_uint64, blst_fp_sqrt, blst_fp2_sqrt, blst_p1_add_or_double_affine,
-        blst_p1_cneg, blst_p1_generator, blst_p2_add_or_double_affine, blst_p2_cneg,
-        blst_p2_generator,
+        blst_fp_from_uint64, blst_fp_sqrt, blst_fp2_sqrt, blst_p1_affine_in_g1, blst_p1_generator,
+        blst_p2_affine_in_g2, blst_p2_generator,
     };
 
     fn fp_from_u64(value: u64) -> blst_fp {
@@ -922,13 +1074,134 @@ mod tests {
         points
     }
 
+    /// The G1 cofactor `(z - 1)² / 3`, big endian.
+    const G1_COFACTOR: [u8; 16] = [
+        0x39, 0x6c, 0x8c, 0x00, 0x55, 0x55, 0xe1, 0x56, 0x8c, 0x00, 0xaa, 0xab, 0x00, 0x00, 0xaa,
+        0xab,
+    ];
+
+    /// The G2 cofactor, big endian.
+    const G2_COFACTOR: [u8; 64] = [
+        0x05, 0xd5, 0x43, 0xa9, 0x54, 0x14, 0xe7, 0xf1, 0x09, 0x1d, 0x50, 0x79, 0x28, 0x76, 0xa2,
+        0x02, 0xcd, 0x91, 0xde, 0x45, 0x47, 0x08, 0x5a, 0xba, 0xa6, 0x8a, 0x20, 0x5b, 0x2e, 0x5a,
+        0x7d, 0xdf, 0xa6, 0x28, 0xf1, 0xcb, 0x4d, 0x9e, 0x82, 0xef, 0x21, 0x53, 0x7e, 0x29, 0x3a,
+        0x66, 0x91, 0xae, 0x16, 0x16, 0xec, 0x6e, 0x78, 0x6f, 0x0c, 0x70, 0xcf, 0x1c, 0x38, 0xe3,
+        0x1c, 0x72, 0x38, 0xe5,
+    ];
+
+    /// Divides a big-endian integer by `d`, which must divide it.
+    fn div_be(n: &[u8], d: u32) -> Vec<u8> {
+        let mut rem = 0u64;
+        let out = n
+            .iter()
+            .map(|&byte| {
+                let acc = (rem << 8) | u64::from(byte);
+                rem = acc % u64::from(d);
+                (acc / u64::from(d)) as u8
+            })
+            .collect();
+        assert_eq!(rem, 0);
+        out
+    }
+
+    fn le_bytes(be: &[u8]) -> Vec<u8> {
+        be.iter().rev().copied().collect()
+    }
+
+    fn p1_mul_be(p: &blst_p1_affine, be: &[u8]) -> blst_p1_affine {
+        let scalar = le_bytes(be);
+        let mut out = blst_p1::default();
+        unsafe { blst_p1_mult(&mut out, &p1_from_affine(p), scalar.as_ptr(), scalar.len() * 8) };
+        p1_to_affine(&out)
+    }
+
+    fn p2_mul_be(p: &blst_p2_affine, be: &[u8]) -> blst_p2_affine {
+        let scalar = le_bytes(be);
+        let mut out = blst_p2::default();
+        unsafe { blst_p2_mult(&mut out, &p2_from_affine(p), scalar.as_ptr(), scalar.len() * 8) };
+        p2_to_affine(&out)
+    }
+
+    fn p1_neg(p: &blst_p1_affine) -> blst_p1_affine {
+        let mut negated = p1_from_affine(p);
+        unsafe { blst_p1_cneg(&mut negated, true) };
+        p1_to_affine(&negated)
+    }
+
+    fn p2_neg(p: &blst_p2_affine) -> blst_p2_affine {
+        let mut negated = p2_from_affine(p);
+        unsafe { blst_p2_cneg(&mut negated, true) };
+        p2_to_affine(&negated)
+    }
+
+    #[test]
+    fn p1_in_g1_matches_blst() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut points = p1_points(&mut rng);
+        let generator = points[0];
+        for _ in 0..4 {
+            // `[r]P` has order dividing the cofactor, so it is in the torsion subgroup.
+            let torsion = p1_mul_be(&rng.p1_on_curve(), &SCALAR_MODULUS_REPR);
+            points.push(torsion);
+            for prime in [3, 11, 10177, 859267, 52437899] {
+                let small = p1_mul_be(&torsion, &div_be(&G1_COFACTOR, prime));
+                points.push(small);
+                points.push(p1_add_affine(&small, &generator));
+            }
+            for prime in [11, 10177, 859267, 52437899] {
+                points.push(p1_mul_be(&torsion, &div_be(&div_be(&G1_COFACTOR, prime), prime)));
+            }
+        }
+
+        let (mut inside, mut outside) = (0, 0);
+        for p in points.iter().flat_map(|p| [*p, p1_neg(p)]) {
+            let expected = unsafe { blst_p1_affine_in_g1(&p) };
+            assert_eq!(p1_in_g1(&p), expected, "{p:?}");
+            if expected {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        assert!(inside > 200 && outside > 200, "{inside} inside, {outside} outside");
+    }
+
+    #[test]
+    fn p2_in_g2_matches_blst() {
+        let mut rng = Rng(0x0fed_cba9_8765_4321);
+        let mut points = p2_points(&mut rng);
+        let generator = points[0];
+        for _ in 0..4 {
+            let torsion = p2_mul_be(&rng.p2_on_curve(), &SCALAR_MODULUS_REPR);
+            points.push(torsion);
+            for prime in [13, 23, 2713, 11953, 262069] {
+                let small = p2_mul_be(&torsion, &div_be(&G2_COFACTOR, prime));
+                points.push(small);
+                points.push(p2_add_affine(&small, &generator));
+            }
+            for prime in [13, 23] {
+                points.push(p2_mul_be(&torsion, &div_be(&div_be(&G2_COFACTOR, prime), prime)));
+            }
+        }
+
+        let (mut inside, mut outside) = (0, 0);
+        for p in points.iter().flat_map(|p| [*p, p2_neg(p)]) {
+            let expected = unsafe { blst_p2_affine_in_g2(&p) };
+            assert_eq!(p2_in_g2(&p), expected, "{p:?}");
+            if expected {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        assert!(inside > 200 && outside > 200, "{inside} inside, {outside} outside");
+    }
+
     #[test]
     fn p1_add_affine_matches_blst() {
         let points = p1_points(&mut Rng(0x9e37_79b9_7f4a_7c15));
         for (i, a) in points.iter().enumerate() {
-            let mut negated = p1_from_affine(a);
-            unsafe { blst_p1_cneg(&mut negated, true) };
-            let negated = p1_to_affine(&negated);
+            let negated = p1_neg(a);
             // Each point with itself, its negation and the next two points.
             for b in [*a, negated].iter().chain(points.iter().skip(i + 1).take(2)) {
                 assert_eq!(p1_add_affine(a, b), reference_p1_add(a, b), "{a:?} + {b:?}");
@@ -941,9 +1214,7 @@ mod tests {
     fn p2_add_affine_matches_blst() {
         let points = p2_points(&mut Rng(0x2545_f491_4f6c_dd1d));
         for (i, a) in points.iter().enumerate() {
-            let mut negated = p2_from_affine(a);
-            unsafe { blst_p2_cneg(&mut negated, true) };
-            let negated = p2_to_affine(&negated);
+            let negated = p2_neg(a);
             for b in [*a, negated].iter().chain(points.iter().skip(i + 1).take(2)) {
                 assert_eq!(p2_add_affine(a, b), reference_p2_add(a, b), "{a:?} + {b:?}");
                 assert_eq!(p2_add_affine(b, a), reference_p2_add(b, a), "{b:?} + {a:?}");
