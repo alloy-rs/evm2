@@ -106,14 +106,14 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
     if let Some(code) = tier.compiled()
         && code.owner() == backend.owner()
         && code.spec() == spec_id
-        && let Some(program) = code.keepalive().downcast_ref::<CompiledProgram>()
+        && let Some(program) = code.program().downcast_ref::<CompiledProgram>()
     {
         return run_program(backend, program, interpreter, host);
     }
     let program =
         request_program(backend, host.execution_config(), bytecode, tier, spec_id, interpreter)?;
-    // A slot that holds the code of another backend or spec stays, and the frame runs `program`
-    // without it.
+    // A bytecode that holds the code of another backend or spec keeps it, and the frame runs
+    // `program` without storing it.
     if tier.compiled().is_none() {
         fill_slot(backend, tier, &program, spec_id);
     }
@@ -203,7 +203,7 @@ fn request_program<T: EvmTypesHost>(
     program
 }
 
-/// Stores `program` in the slot of `bytecode`.
+/// Stores `program` as the compiled code of the bytecode that `tier` belongs to.
 #[inline(never)]
 fn fill_slot(
     backend: &JitBackend,
@@ -1436,7 +1436,7 @@ mod slot_tests {
             bytecode_tier(&code)
                 .compiled()
                 .unwrap()
-                .keepalive()
+                .program()
                 .downcast_ref::<CompiledProgram>()
                 .unwrap()
         };

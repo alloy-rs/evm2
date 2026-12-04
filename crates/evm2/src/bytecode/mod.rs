@@ -56,7 +56,7 @@ pub struct Bytecode(Option<Arc<BytecodeInner>>);
 ///
 /// The fields that every frame reads or writes come first, in the order of the layout, so that
 /// they share the first two cache lines of the allocation with its reference counts. The state of
-/// the tiers follows `kind`, and the cached hash, which only the JIT reads, comes last.
+/// the tiers follows `kind`, and the cached hash, which frames do not read, comes last.
 #[derive(Debug)]
 #[repr(C)]
 struct BytecodeInner {

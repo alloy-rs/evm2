@@ -53,7 +53,7 @@ The runner of a frame:
 
 - A bytecode that holds compiled code of this backend and the frame's spec calls it, without hashing the code or reading the backend.
 - A bytecode below the compile threshold, over the length limit, or that failed to compile returns to the interpreter at once.
-- A hot bytecode reads the backend by code hash, which fills its slot if the code is compiled. If not, it asks the backend once, which never blocks, and goes on in the interpreter. With `CompileMode::Blocking`, the frame waits for the compilation instead.
+- A hot bytecode reads the backend by code hash, and stores the compiled code in the bytecode if there is any. If not, it asks the backend once, which never blocks, and goes on in the interpreter. With `CompileMode::Blocking`, the frame waits for the compilation instead.
 
 The backend advances an epoch on each eviction sweep, and runners store it into the programs they run, so idle eviction needs no per-frame event. Bytecode keeps the compiled code it holds after the backend evicts it, until the bytecode drops.
 

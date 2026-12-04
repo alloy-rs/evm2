@@ -643,7 +643,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                     if let Some(copy) = tier::enter(self.bytecode, &config.tier)
                         && self.pc() == 0
                     {
-                        self.enter_superinstructions(copy.bytes.as_ptr());
+                        self.enter_superinstructions(copy.as_ptr());
                     }
                     let stop = core::cfg_select! {
                         // SAFETY: `prepare_run` prepared the interpreter, and the config is the one

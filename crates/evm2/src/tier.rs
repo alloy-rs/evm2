@@ -328,7 +328,7 @@ impl Policy {
 ///
 /// The copy is built when the first frame that needs it enters.
 #[inline(always)]
-pub(crate) fn enter<'a>(code: &'a Bytecode, policy: &Policy) -> Option<&'a Superinstructions> {
+pub(crate) fn enter<'a>(code: &'a Bytecode, policy: &Policy) -> Option<&'a [u8]> {
     if policy.mask == 0 {
         return None;
     }
@@ -342,9 +342,10 @@ pub(crate) fn enter<'a>(code: &'a Bytecode, policy: &Policy) -> Option<&'a Super
     {
         return None;
     }
-    let copy = tier.superinstructions(code, policy.mask);
+    let copy =
+        tier.superinstructions.get_or_init(|| build(code.bytes_slice(), code.len(), policy.mask));
     // A bytecode without sites, or built for another config, runs the original.
-    (!copy.bytes.is_empty() && copy.usable_with(policy.mask)).then_some(copy)
+    (!copy.bytes.is_empty() && copy.usable_with(policy.mask)).then_some(&copy.bytes)
 }
 
 /// Adds the work of a frame of `code` that spent `gas` to its hotness, until the hotness is high
@@ -371,7 +372,7 @@ pub(crate) fn exit(code: &Bytecode, policy: &Policy, gas: &Gas) {
     // A derived cap is the highest threshold, which a bytecode that reached it keeps passing, so
     // later frames need not compute it again.
     let saturated = hotness == cap && config.max_hotness == 0;
-    tier.set_hotness(if saturated { u32::MAX } else { hotness });
+    tier.hotness.store(if saturated { u32::MAX } else { hotness }, Relaxed);
 }
 
 /// What a [`Bytecode`] has done and gained on the way up the tiers. Empty and EIP-7702 bytecode
@@ -386,7 +387,7 @@ pub struct BytecodeTier {
     /// Where the bytecode is on its way to compiled code, as a [`CompileState`].
     compile_state: AtomicU8,
     /// The work that frames of the bytecode did. Updated without read-modify-write, so frames that
-    /// run in parallel may lose some of it.
+    /// run in parallel may lose some of it, or overwrite what another one set.
     hotness: AtomicU32,
     /// The copy with superinstructions.
     superinstructions: OnceLock<Superinstructions>,
@@ -409,22 +410,6 @@ impl BytecodeTier {
     #[inline]
     pub fn hotness(&self) -> u32 {
         self.hotness.load(Relaxed)
-    }
-
-    /// Sets the hotness.
-    ///
-    /// Not a read-modify-write: if frames of the bytecode run in parallel, one may overwrite the
-    /// hotness another one set.
-    #[inline]
-    pub(crate) fn set_hotness(&self, hotness: u32) {
-        self.hotness.store(hotness, Relaxed);
-    }
-
-    /// Returns the copy with superinstructions for a config with the patterns `mask`, building it
-    /// from `code` unless the bytecode has one.
-    #[inline]
-    fn superinstructions(&self, code: &Bytecode, mask: u16) -> &Superinstructions {
-        self.superinstructions.get_or_init(|| build(code.bytes_slice(), code.len(), mask))
     }
 
     /// Returns where the bytecode is on its way to compiled code.
@@ -491,16 +476,16 @@ pub enum CompileState {
 pub struct CompiledCode {
     owner: usize,
     spec: SpecId,
-    keepalive: Arc<dyn Any + Send + Sync>,
+    program: Arc<dyn Any + Send + Sync>,
 }
 
 impl CompiledCode {
-    /// Creates the compiled code that `keepalive` holds, for frames of `spec`.
+    /// Creates the compiled code that `program` is, for frames of `spec`.
     ///
     /// `owner` identifies what compiled the code, such as the address of a backend.
     #[inline]
-    pub fn new(owner: usize, spec: SpecId, keepalive: Arc<dyn Any + Send + Sync>) -> Self {
-        Self { owner, spec, keepalive }
+    pub fn new(owner: usize, spec: SpecId, program: Arc<dyn Any + Send + Sync>) -> Self {
+        Self { owner, spec, program }
     }
 
     /// Returns what compiled the code.
@@ -517,8 +502,8 @@ impl CompiledCode {
 
     /// Returns the compiled code, which only the owner knows the type of.
     #[inline]
-    pub fn keepalive(&self) -> &(dyn Any + Send + Sync) {
-        &*self.keepalive
+    pub fn program(&self) -> &(dyn Any + Send + Sync) {
+        &*self.program
     }
 }
 
@@ -527,25 +512,25 @@ impl fmt::Debug for CompiledCode {
         f.debug_struct("CompiledCode")
             .field("owner", &self.owner)
             .field("spec", &self.spec)
-            .field("keepalive_refs", &Arc::strong_count(&self.keepalive))
+            .field("program_refs", &Arc::strong_count(&self.program))
             .finish()
     }
 }
 
 /// The copy of a bytecode with superinstructions.
 #[derive(Debug)]
-pub(crate) struct Superinstructions {
+struct Superinstructions {
     /// The padded code with the superinstruction opcodes in place, or empty if the code has no
     /// site.
-    pub(crate) bytes: Box<[u8]>,
+    bytes: Box<[u8]>,
     /// The patterns the copy uses, and whether it follows the immediates of `DUPN` and its kin.
-    pub(crate) mask: u16,
+    mask: u16,
 }
 
 impl Superinstructions {
     /// Returns whether a config with the mask `config` can run this copy.
     #[inline]
-    pub(crate) const fn usable_with(&self, config: u16) -> bool {
+    const fn usable_with(&self, config: u16) -> bool {
         self.mask & !config == 0 && (self.mask ^ config) & DUPN_BIT == 0
     }
 }
@@ -580,7 +565,7 @@ macro_rules! patterns {
 
 /// The opcode sequences that superinstructions replace, indexed by their opcode minus
 /// [`FIRST_SUPERINSTRUCTION`].
-pub(crate) const PATTERNS: &[&[u8]] = for_each_superinstruction!(patterns);
+const PATTERNS: &[&[u8]] = for_each_superinstruction!(patterns);
 
 /// The opcode of the first superinstruction, an opcode that no fork defines.
 pub(crate) const FIRST_SUPERINSTRUCTION: u8 = 0x21;
@@ -589,7 +574,7 @@ pub(crate) const FIRST_SUPERINSTRUCTION: u8 = 0x21;
 ///
 /// It is undefined, like the superinstruction opcodes, so it halts the frame as the original byte
 /// does.
-pub(crate) const SINK: u8 = 0x2f;
+const SINK: u8 = 0x2f;
 
 /// The bit of a mask of patterns that tells the code follows the immediates of `DUPN`, `SWAPN` and
 /// `EXCHANGE`, which only the specs that define them have.
@@ -899,7 +884,7 @@ mod tests {
                     )
                     .opcode_config(),
                 );
-                let copy = bytecode.tier().unwrap().superinstructions(&bytecode, mask);
+                let copy = build(bytecode.bytes_slice(), bytecode.len(), mask);
                 assert!(
                     copy.bytes.contains(&(FIRST_SUPERINSTRUCTION + index as u8)),
                     "pattern {index} unused in {code:02x?}"
@@ -975,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn stray_super_opcodes_halt_like_the_original() {
+    fn stray_superinstruction_opcodes_halt_like_the_original() {
         for stray in
             [FIRST_SUPERINSTRUCTION, FIRST_SUPERINSTRUCTION + PATTERNS.len() as u8 - 1, SINK]
         {
@@ -1080,7 +1065,7 @@ mod tests {
     /// A frame that starts away from the first byte may start in the data of a `PUSH`, where the
     /// instructions differ from those that the copy was rewritten along.
     #[test]
-    fn a_frame_that_starts_after_the_first_byte_runs_tier_0() {
+    fn a_frame_that_starts_after_the_first_byte_runs_the_interpreter() {
         let code = legacy_bytecode([op::PUSH1, op::PUSH2, op::PUSH1, 3, op::JUMP, op::JUMPDEST]);
         let message = Message::<TestTypes> { code, gas_limit: 1_000, ..test_message() };
         for (pc, superinstructions) in [(0, true), (1, false)] {
@@ -1340,7 +1325,7 @@ mod tests {
     /// The jump table reads the immediate of `DUPN` as an opcode, so a jump may enter the code
     /// where the walk of the copy sees the data of a `PUSH`, and run the byte after it.
     #[test]
-    fn code_with_dupn_stays_on_tier_zero_where_the_jump_table_disagrees() {
+    fn code_with_dupn_stays_on_the_interpreter_where_the_jump_table_disagrees() {
         // The jump table sees `PUSH1 0x61`, then the `JUMPDEST` at 6, then an undefined byte. The
         // walk sees `DUPN 0x60`, then `PUSH2` with the `JUMPDEST` and that byte as data.
         let code = [
@@ -1404,9 +1389,9 @@ mod tests {
         };
     }
 
-    struct DefinesSuperOpcode;
+    struct DefinesSuperinstructionOpcode;
 
-    impl EvmConfig<TestTypes> for DefinesSuperOpcode {
+    impl EvmConfig<TestTypes> for DefinesSuperinstructionOpcode {
         const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
         const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
             let mut config =
@@ -1496,7 +1481,7 @@ mod tests {
         assert_eq!(1_000 - outcome.gas_remaining, 3 + 8 + 1 + 2 + 2 + 3);
 
         // A config that defines a superinstruction opcode runs it, and runs no copy.
-        let defined = ExecutionConfig::<TestTypes>::for_config::<DefinesSuperOpcode>();
+        let defined = ExecutionConfig::<TestTypes>::for_config::<DefinesSuperinstructionOpcode>();
         assert_eq!(defined.tier.mask, 0);
         custom.execution_config = defined.with_tier(ALWAYS);
         let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, FIRST_SUPERINSTRUCTION + 3, op::STOP];
