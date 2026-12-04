@@ -282,61 +282,44 @@ macro_rules! times_minus_z {
     }};
 }
 
-/// `β²` in Montgomery form, where `β` is the cube root of unity in `Fp` that blst's `σ` uses. It
-/// maps the affine point `(x, y)` to `(β² x, y)`.
-const BETA_SQUARED: blst_fp = blst_fp {
-    l: [
-        0x30f1361b798a64e8,
-        0xf3b8ddab7ece5a2a,
-        0x16a8ca3ac61577f7,
-        0xc26a2ff874fd029b,
-        0x3636b76660701c6e,
-        0x051ba4ab241b6160,
-    ],
-};
+/// `β²`, where `β` is the cube root of unity in `Fp` that blst's `σ` uses, big endian. It maps the
+/// affine point `(x, y)` to `(β² x, y)`.
+const BETA_SQUARED: [u8; 48] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5f, 0x19, 0x67, 0x2f, 0xdf, 0x76, 0xce, 0x51,
+    0xba, 0x69, 0xc6, 0x07, 0x6a, 0x0f, 0x77, 0xea, 0xdd, 0xb3, 0xa9, 0x3b, 0xe6, 0xf8, 0x96, 0x88,
+    0xde, 0x17, 0xd8, 0x13, 0x62, 0x0a, 0x00, 0x02, 0x2e, 0x01, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xfe,
+];
 
-/// `1 / (1 + u)^((p - 1) / 3)` in Montgomery form, the `x` factor of the `ψ` endomorphism.
-const PSI_X: blst_fp2 = blst_fp2 {
-    fp: [
-        blst_fp { l: [0; 6] },
-        blst_fp {
-            l: [
-                0x890dc9e4867545c3,
-                0x2af322533285a5d5,
-                0x50880866309b7e2c,
-                0xa20d1b8c7e881024,
-                0x14e4f04fe2db9068,
-                0x14e56d3f1564853a,
-            ],
-        },
-    ],
-};
+/// `1 / (1 + u)^((p - 1) / 3)`, big endian, the `x` factor of the `ψ` endomorphism. It has no real
+/// part.
+const PSI_X_1: [u8; 48] = [
+    0x1a, 0x01, 0x11, 0xea, 0x39, 0x7f, 0xe6, 0x99, 0xec, 0x02, 0x40, 0x86, 0x63, 0xd4, 0xde, 0x85,
+    0xaa, 0x0d, 0x85, 0x7d, 0x89, 0x75, 0x9a, 0xd4, 0x89, 0x7d, 0x29, 0x65, 0x0f, 0xb8, 0x5f, 0x9b,
+    0x40, 0x94, 0x27, 0xeb, 0x4f, 0x49, 0xff, 0xfd, 0x8b, 0xfd, 0x00, 0x00, 0x00, 0x00, 0xaa, 0xad,
+];
 
-/// `1 / (1 + u)^((p - 1) / 2)` in Montgomery form, the `y` factor of the `ψ` endomorphism.
-const PSI_Y: blst_fp2 = blst_fp2 {
-    fp: [
-        blst_fp {
-            l: [
-                0x3e2f585da55c9ad1,
-                0x4294213d86c18183,
-                0x382844c88b623732,
-                0x92ad2afd19103e18,
-                0x1d794e4fac7cf0b9,
-                0x0bd592fc7d825ec8,
-            ],
-        },
-        blst_fp {
-            l: [
-                0x7bcfa7a25aa30fda,
-                0xdc17dec12a927e7c,
-                0x2f088dd86b4ebef1,
-                0xd1ca2087da74d4a7,
-                0x2da2596696cebc1d,
-                0x0e2b7eedbbfd87d2,
-            ],
-        },
-    ],
-};
+/// Real part of `1 / (1 + u)^((p - 1) / 2)`, big endian, the `y` factor of the `ψ` endomorphism.
+const PSI_Y_0: [u8; 48] = [
+    0x13, 0x52, 0x03, 0xe6, 0x01, 0x80, 0xa6, 0x8e, 0xe2, 0xe9, 0xc4, 0x48, 0xd7, 0x7a, 0x2c, 0xd9,
+    0x1c, 0x3d, 0xed, 0xd9, 0x30, 0xb1, 0xcf, 0x60, 0xef, 0x39, 0x64, 0x89, 0xf6, 0x1e, 0xb4, 0x5e,
+    0x30, 0x44, 0x66, 0xcf, 0x3e, 0x67, 0xfa, 0x0a, 0xf1, 0xee, 0x7b, 0x04, 0x12, 0x1b, 0xde, 0xa2,
+];
+
+/// Imaginary part of `1 / (1 + u)^((p - 1) / 2)`, big endian.
+const PSI_Y_1: [u8; 48] = [
+    0x06, 0xaf, 0x0e, 0x04, 0x37, 0xff, 0x40, 0x0b, 0x68, 0x31, 0xe3, 0x6d, 0x6b, 0xd1, 0x7f, 0xfe,
+    0x48, 0x39, 0x5d, 0xab, 0xc2, 0xd3, 0x43, 0x5e, 0x77, 0xf7, 0x6e, 0x17, 0x00, 0x92, 0x41, 0xc5,
+    0xee, 0x67, 0x99, 0x2f, 0x72, 0xec, 0x05, 0xf4, 0xc8, 0x10, 0x84, 0xfb, 0xed, 0xe3, 0xcc, 0x09,
+];
+
+/// Converts a canonical big-endian field element to blst's representation, which depends on the
+/// limb width and byte order of the target.
+fn fp_from_be(bytes: &[u8; 48]) -> blst_fp {
+    let mut fp = blst_fp::default();
+    // SAFETY: `bytes` has the 48 bytes blst reads.
+    unsafe { blst_fp_from_bendian(&mut fp, bytes.as_ptr()) };
+    fp
+}
 
 /// Checks that an on-curve G1 point is in the prime-order subgroup.
 ///
@@ -369,7 +352,7 @@ pub(crate) fn p1_in_g1(p: &blst_p1_affine) -> bool {
         blst_p1_cneg(&mut minus_z_squared, true);
 
         let mut sigma_squared = *p;
-        blst_fp_mul(&mut sigma_squared.x, &sigma_squared.x, &BETA_SQUARED);
+        blst_fp_mul(&mut sigma_squared.x, &sigma_squared.x, &fp_from_be(&BETA_SQUARED));
         blst_p1_is_equal(&p1_from_affine(&sigma_squared), &minus_z_squared)
     }
 }
@@ -399,8 +382,10 @@ fn p2_in_g2(p: &blst_p2_affine) -> bool {
         let mut psi = *p;
         blst_fp_cneg(&mut psi.x.fp[1], &psi.x.fp[1], true);
         blst_fp_cneg(&mut psi.y.fp[1], &psi.y.fp[1], true);
-        blst_fp2_mul(&mut psi.x, &psi.x, &PSI_X);
-        blst_fp2_mul(&mut psi.y, &psi.y, &PSI_Y);
+        let psi_x = blst_fp2 { fp: [blst_fp::default(), fp_from_be(&PSI_X_1)] };
+        let psi_y = blst_fp2 { fp: [fp_from_be(&PSI_Y_0), fp_from_be(&PSI_Y_1)] };
+        blst_fp2_mul(&mut psi.x, &psi.x, &psi_x);
+        blst_fp2_mul(&mut psi.y, &psi.y, &psi_y);
         blst_p2_is_equal(&p2_from_affine(&psi), &z)
     }
 }
