@@ -89,7 +89,11 @@ fn return_inner<T: EvmTypesHost>(
 #[instruction]
 pub fn invalid(cx: _) -> Result {
     cold_path();
-    let opcode = cx.pc.op();
+    // The code may be a translation that holds an undefined opcode of its own where the original
+    // has another one, so the original byte tells which halt this is.
+    let bytecode = cx.state.bytecode();
+    // SAFETY: `pc` is in bounds of the bytecode, whose bytes `as_ptr` starts.
+    let opcode = unsafe { *bytecode.as_ptr().add(bytecode.pc_offset(*cx.pc)) };
     Err(if opcode == op::INVALID {
         InstrStop::InvalidFEOpcode
     } else if OpCode::new(opcode).is_some() {

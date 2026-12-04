@@ -4,7 +4,7 @@ use crate::{
     BaseEvmConfigSelector, EvmConfig, EvmConfigSelector, EvmTypesHost, OpcodeConfig,
     evm::config::SelectorOpcodeConfig,
     interpreter::{Interpreter, InterpreterState, Pc, RawStack, op},
-    tier, trustme,
+    trustme,
 };
 
 #[cfg(dispatch_match)]
@@ -49,7 +49,6 @@ macro_rules! for_each_opcode_value {
     };
 }
 
-#[cfg(feature = "sx")]
 use crate::interpreter::sx::{self, SxConfig};
 
 core::cfg_select! {
@@ -98,13 +97,6 @@ pub(crate) const fn instruction_len(op: u8) -> usize {
     }
 }
 
-/// Returns whether `op` is a superinstruction opcode that `C` leaves undefined, which is where the
-/// sites of a copy with superinstructions run.
-#[inline(always)]
-const fn is_superinstruction_slot<T: EvmTypesHost, C: EvmConfig<T>>(op: u8) -> bool {
-    tier::is_superinstruction(op) && C::OPCODE_CONFIG.is_unknown_opcode(op)
-}
-
 /// Instruction dispatch table.
 pub(crate) type InstrTable<T> = imp::RawInstrTable<T>;
 
@@ -135,24 +127,6 @@ where
 
     for_each_opcode_value!(assign_instruction_table_entries);
 
-    // A superinstruction handler runs the instructions of its site with the static gas of `C`, so
-    // it never comes from the previous table. A table that inspects halts like on any undefined
-    // opcode, since a frame that is inspected runs no superinstructions.
-    macro_rules! assign_superinstruction_table_entries {
-        ($($idx:literal => [$($sop:ident),+],)*) => {
-            $(
-                if vt.is_unknown_opcode(tier::FIRST_SUPERINSTRUCTION + $idx) {
-                    table[(tier::FIRST_SUPERINSTRUCTION + $idx) as usize] = if M::INSPECT {
-                        imp::dispatch::<T, C, M, { op::INVALID }> as imp::RawInstrFn<T>
-                    } else {
-                        imp::dispatch::<T, C, M, { tier::FIRST_SUPERINSTRUCTION + $idx }> as imp::RawInstrFn<T>
-                    };
-                }
-            )*
-        };
-    }
-
-    tier::for_each_superinstruction!(assign_superinstruction_table_entries);
     table
 }
 
@@ -356,14 +330,12 @@ where
 }
 
 /// Dispatch table with superinstructions, and the matcher that translates code for it.
-#[cfg(feature = "sx")]
 pub(crate) struct SxTable<T: EvmTypesHost> {
     pub(crate) instructions: InstrTable<T>,
     pub(crate) matcher: sx::Matcher,
 }
 
 /// Returns `C`'s table `base` with the superinstructions that apply to `C`, if any do.
-#[cfg(feature = "sx")]
 const fn sx_table<T: EvmTypesHost, C: EvmConfig<T>>(base: &'static InstrTable<T>) -> SxTable<T> {
     SxTable {
         instructions: make_table::<T, SxConfig<C>, NoInspector>(Some(base), Some(C::OPCODE_CONFIG)),
@@ -371,7 +343,6 @@ const fn sx_table<T: EvmTypesHost, C: EvmConfig<T>>(base: &'static InstrTable<T>
     }
 }
 
-#[cfg(feature = "sx")]
 impl<T, C> ConfigInstrTables<T, C>
 where
     T: EvmTypesHost,
@@ -384,12 +355,10 @@ where
         if Self::SX_TABLE.matcher.is_active() { Some(Self::SX_TABLE) } else { None };
 }
 
-#[cfg(feature = "sx")]
 struct SelectorSxTable<T, F, const CUSTOM_SPEC_ID: u32, const SPEC_ID: u32>(
     core::marker::PhantomData<fn() -> (T, F)>,
 );
 
-#[cfg(feature = "sx")]
 impl<T, F, const CUSTOM_SPEC_ID: u32, const SPEC_ID: u32>
     SelectorSxTable<T, F, CUSTOM_SPEC_ID, SPEC_ID>
 where
@@ -403,7 +372,6 @@ where
         if Self::TABLE.matcher.is_active() { Some(Self::TABLE) } else { None };
 }
 
-#[cfg(feature = "sx")]
 const fn selector_sx_tables<T, F, const CUSTOM_SPEC_ID: u32>()
 -> [Option<&'static SxTable<T>>; crate::SpecId::COUNT]
 where
@@ -434,7 +402,6 @@ where
     #[cfg(dispatch_match)]
     pub(crate) const MATCH_LOOPS: [MatchLoop<T>; crate::SpecId::COUNT] =
         make_selector_match_loops::<T, F, CUSTOM_SPEC_ID>();
-    #[cfg(feature = "sx")]
     pub(crate) const SX: &'static [Option<&'static SxTable<T>>; crate::SpecId::COUNT] =
         &selector_sx_tables::<T, F, CUSTOM_SPEC_ID>();
 }

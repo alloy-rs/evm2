@@ -1,11 +1,10 @@
-use super::{DynInspector, InspectMode, NoInspector, inc_pc, is_superinstruction_slot, run_state};
+use super::{DynInspector, InspectMode, NoInspector, inc_pc, run_state};
 use crate::{
     EvmConfig, EvmTypesHost, OpcodeSet,
     interpreter::{
-        InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result, StackMut, op,
-        private::InstructionFlags,
+        InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result, StackMut,
+        private::InstructionFlags, sx,
     },
-    tier,
 };
 use core::hint::cold_path;
 
@@ -59,6 +58,8 @@ impl Cursor for (Pc, usize) {
 }
 
 trait DispatchGas: Copy {
+    fn remaining<T: EvmTypesHost>(&self, state: &mut InterpreterState<'_, '_, T>) -> u64;
+
     fn pre_step<T: EvmTypesHost, C: EvmConfig<T>>(
         &mut self,
         state: &mut InterpreterState<'_, '_, T>,
@@ -79,6 +80,11 @@ trait DispatchGas: Copy {
 }
 
 impl DispatchGas for () {
+    #[inline(always)]
+    fn remaining<T: EvmTypesHost>(&self, state: &mut InterpreterState<'_, '_, T>) -> u64 {
+        state.gas_mut().remaining()
+    }
+
     #[inline(always)]
     fn pre_step<T: EvmTypesHost, C: EvmConfig<T>>(
         &mut self,
@@ -105,76 +111,22 @@ impl DispatchGas for () {
     }
 }
 
-/// Runs the instruction at `pc`, which is `op`, or the sequence of instructions of a
-/// superinstruction site.
-#[cold] // Not cold, but avoids MIR inlining.
-#[inline(always)]
-fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchGas>(
+/// Runs the instruction `op` at `pc`, for a superinstruction that does not fit.
+#[cold]
+#[inline(never)]
+fn dispatch_first<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchGas>(
     pc: Pc,
     stack: StackMut<'_>,
     gas: G,
     state: &mut InterpreterState<'_, '_, T>,
     op: u8,
 ) -> (Pc, G) {
-    if is_superinstruction_slot::<T, C>(op) {
-        return dispatch_superinstruction::<T, C, M, G>(pc, stack, gas, state, op);
-    }
-    dispatch_op::<T, C, M, G>(pc, stack, gas, state, op)
+    dispatch_inner::<T, C, M, G>(pc, stack, gas, state, op)
 }
 
-/// Runs the sequence of the superinstruction `op`, or halts if the frame runs no superinstructions.
 #[cold] // Not cold, but avoids MIR inlining.
 #[inline(always)]
-fn dispatch_superinstruction<
-    T: EvmTypesHost,
-    C: EvmConfig<T>,
-    M: InspectMode<T>,
-    G: DispatchGas,
->(
-    mut pc: Pc,
-    mut stack: StackMut<'_>,
-    mut gas: G,
-    state: &mut InterpreterState<'_, '_, T>,
-    op: u8,
-) -> (Pc, G) {
-    // The byte is undefined in the original code, so it halts like any other undefined opcode.
-    if M::INSPECT || !state.superinstructions() {
-        return dispatch_op::<T, C, M, G>(pc, stack, gas, state, op::INVALID);
-    }
-    macro_rules! superinstruction_arms {
-        ($($idx:literal => [$($sop:ident),+],)*) => {
-            match op - tier::FIRST_SUPERINSTRUCTION {
-                $(
-                    $idx => {
-                        $(
-                            let (next_pc, next_gas) = dispatch_op::<T, C, M, G>(
-                                pc,
-                                stack.reborrow(),
-                                gas,
-                                state,
-                                op::$sop,
-                            );
-                            gas = next_gas;
-                            if next_pc.as_ptr().is_null() {
-                                return (next_pc, gas);
-                            }
-                            pc = next_pc;
-                        )+
-                        (pc, gas)
-                    }
-                )*
-                // SAFETY: `is_superinstruction_slot` checked that `op` is a superinstruction opcode.
-                _ => unsafe { core::hint::unreachable_unchecked() },
-            }
-        };
-    }
-    tier::for_each_superinstruction!(superinstruction_arms)
-}
-
-/// Runs the instruction at `pc`, which is `op`.
-#[cold] // Not cold, but avoids MIR inlining.
-#[inline(always)]
-fn dispatch_op<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchGas>(
+fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchGas>(
     mut pc: Pc,
     mut stack: StackMut<'_>,
     mut gas: G,
@@ -182,6 +134,12 @@ fn dispatch_op<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchG
     op: u8,
 ) -> (Pc, G) {
     let instruction = C::OPCODE_CONFIG.instruction(op);
+    if instruction.flags.contains(InstructionFlags::SUPERINSTRUCTION)
+        && !sx::admits::<T, C>(op, *stack.len, gas.remaining(state))
+    {
+        cold_path();
+        return dispatch_first::<T, C, M, G>(pc, stack, gas, state, sx::first_op(op));
+    }
     let instr = instruction.instr;
     let dynamic_gas = instruction.flags.contains(InstructionFlags::DYNAMIC_GAS);
     let hooked = instruction.flags.contains(InstructionFlags::HOOKED);

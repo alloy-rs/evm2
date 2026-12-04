@@ -36,7 +36,7 @@ mod arch {
 }
 
 use super::{
-    InstrStop, InterpreterState, Pc, Result, StackMut, Word, op,
+    InterpreterState, Pc, Result, StackMut, Word, op,
     opcode::OpCode,
     private::{Instruction, InstructionFlags, split_gas_state},
 };
@@ -45,7 +45,7 @@ use crate::{
     utils::WordExt,
 };
 use core::{hint::cold_path, marker::PhantomData};
-use patterns::{PATTERNS, Sx};
+pub(crate) use patterns::{PATTERNS, Sx};
 pub(crate) use translate::{MAX_LEN, Matcher, Ops, translate};
 
 macro_rules! for_each_pattern {
@@ -65,6 +65,45 @@ pub(crate) struct SxConfig<C>(PhantomData<fn() -> C>);
 impl<T: EvmTypesHost, C: EvmConfig<T>> EvmConfig<T> for SxConfig<C> {
     const BASE_SPEC_ID: SpecId = C::BASE_SPEC_ID;
     const OPCODE_CONFIG: &'static OpcodeConfig<T> = &opcode_config::<T, C>();
+}
+
+/// For each slot: its pattern's first opcode, the stack words the pattern reads, and the most the
+/// stack grows while it runs.
+const SLOTS: ([u8; 256], [u8; 256], [u8; 256]) = {
+    let (mut first, mut input, mut growth) = ([0; 256], [0; 256], [0; 256]);
+    let mut i = 0;
+    while i < PATTERNS.len() {
+        let sx = PATTERNS[i];
+        let (inputs, grows) = sx.stack_bounds();
+        first[sx.slot as usize] = sx.op(0);
+        input[sx.slot as usize] = inputs as u8;
+        growth[sx.slot as usize] = grows as u8;
+        i += 1;
+    }
+    (first, input, growth)
+};
+
+/// Returns the first opcode of the superinstruction in slot `op`.
+#[inline(always)]
+pub(crate) const fn first_op(op: u8) -> u8 {
+    SLOTS.0[op as usize]
+}
+
+/// Returns whether the superinstruction in slot `op` of `C` can run as one: the stack holds the
+/// words it reads, has room for the words it pushes, and `gas` covers the static gas the dispatch
+/// charges for it.
+///
+/// When it cannot, the instructions of the sequence may halt differently, each at its own check, so
+/// the dispatch runs the first one on its own and the rest follow in the code.
+#[inline(always)]
+pub(crate) const fn admits<T: EvmTypesHost, C: EvmConfig<T>>(
+    op: u8,
+    stack_len: usize,
+    gas: u64,
+) -> bool {
+    stack_len >= SLOTS.1[op as usize] as usize
+        && stack_len + SLOTS.2[op as usize] as usize <= STACK_LIMIT
+        && gas >= C::OPCODE_CONFIG.static_gas(op) as u64
 }
 
 /// Returns whether superinstructions run `op` themselves rather than through its logic.
@@ -114,8 +153,73 @@ pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
     ops
 }
 
+/// How a superinstruction of `C` charges the static gas of its opcodes.
+struct Gas<T, C>(PhantomData<fn() -> (T, C)>);
+
+/// The static gas a superinstruction charges, and when.
+#[derive(Clone, Copy)]
+struct Charges {
+    /// What the dispatch charges before the superinstruction runs: the opcodes before the first
+    /// one that may fail.
+    up_front: u16,
+    /// What the superinstruction charges before running opcode `i`: the static gas of the opcodes
+    /// since the last charge, and its own.
+    before: [u16; 8],
+    /// What it charges after the last opcode that may fail.
+    after: u16,
+}
+
+impl<T: EvmTypesHost, C: EvmConfig<T>> Gas<T, C> {
+    /// The opcodes that may fail other than by running out of static gas: those with dynamic gas,
+    /// such as memory expansion, and custom ones.
+    const FALLIBLE: OpcodeSet = {
+        let config = C::OPCODE_CONFIG;
+        let base = OpcodeConfig::<T>::base::<C>();
+        let mut set = OpcodeSet::EMPTY;
+        let mut i = 0;
+        while i < 256 {
+            let op = i as u8;
+            i += 1;
+            if !config.is_unknown_opcode(op)
+                && !is_structural(op)
+                && (config.instruction(op).flags.contains(InstructionFlags::DYNAMIC_GAS)
+                    || config.is_overridden(&base, op))
+            {
+                set.insert(op);
+            }
+        }
+        set
+    };
+
+    /// Returns the charges of `sx`.
+    ///
+    /// The interpreter charges each opcode's static gas just before it runs, so an opcode that
+    /// may fail does so with the gas that the opcodes before it left, and halts as it does there.
+    /// Opcodes that cannot fail are charged together with the next one that can, or at the
+    /// start for those before the first, which the dispatch checks (see [`admits`]).
+    const fn charges(sx: Sx) -> Charges {
+        let mut charges = Charges { up_front: 0, before: [0; 8], after: 0 };
+        let (mut fallible, mut pending) = (false, 0);
+        let mut i = 0;
+        while i < sx.len() {
+            let gas = C::OPCODE_CONFIG.static_gas(sx.op(i));
+            if Self::FALLIBLE.contains(sx.op(i)) {
+                charges.before[i] = pending + gas;
+                (fallible, pending) = (true, 0);
+            } else if fallible {
+                pending += gas;
+            } else {
+                charges.up_front += gas;
+            }
+            i += 1;
+        }
+        charges.after = pending;
+        charges
+    }
+}
+
 /// Returns `C`'s opcode config with an instruction for the slot of each superinstruction that
-/// applies, charging the static gas of the sequence it runs.
+/// applies, charging the static gas that the dispatch charges for it.
 const fn opcode_config<T: EvmTypesHost, C: EvmConfig<T>>() -> OpcodeConfig<T> {
     let ops = ops::<T, C>();
     let mut config = C::OPCODE_CONFIG.copied();
@@ -123,13 +227,7 @@ const fn opcode_config<T: EvmTypesHost, C: EvmConfig<T>>() -> OpcodeConfig<T> {
         ($($i:literal)*) => {$(
             let sx = PATTERNS[$i];
             if ops.is_active(sx) {
-                let mut gas = 0;
-                let mut j = 0;
-                while j < sx.len() {
-                    gas += C::OPCODE_CONFIG.static_gas(sx.op(j));
-                    j += 1;
-                }
-                config.set_instruction::<SxInstr<C, $i>>(sx.slot, gas);
+                config.set_instruction::<SxInstr<C, $i>>(sx.slot, Gas::<T, C>::charges(sx).up_front);
             }
         )*};
     }
@@ -154,16 +252,16 @@ impl<T: EvmTypesHost, C: EvmConfig<T>, const I: usize> Instruction<T> for SxInst
 }
 
 const fn flags<T: EvmTypesHost, C: EvmConfig<T>>(sx: Sx) -> InstructionFlags {
-    let mut flags = InstructionFlags::SETS_PC;
+    let mut flags = InstructionFlags::SETS_PC.union(InstructionFlags::SUPERINSTRUCTION);
     // A jump charges the JUMPDEST it skips.
     if matches!(sx.op(sx.len() - 1), op::JUMP | op::JUMPI) {
         flags = flags.union(InstructionFlags::DYNAMIC_GAS);
     }
+    // Opcodes that may fail charge their own gas, which the interpreter keeps current for them.
     let mut i = 0;
     while i < sx.len() {
-        if !is_structural(sx.op(i)) {
-            let own = C::OPCODE_CONFIG.instruction(sx.op(i)).flags;
-            flags = flags.union(own.intersection(InstructionFlags::DYNAMIC_GAS));
+        if Gas::<T, C>::FALLIBLE.contains(sx.op(i)) {
+            flags = flags.union(InstructionFlags::DYNAMIC_GAS);
         }
         i += 1;
     }
@@ -286,6 +384,14 @@ unsafe fn immediate(p: *const u8, n: usize) -> Word {
     Word::from_limbs(limbs)
 }
 
+/// Spends `gas`, which the interpreter keeps current for the instructions that call this.
+#[inline(always)]
+fn spend<T: EvmTypesHost>(state: &mut InterpreterState<'_, '_, T>, gas: u16) -> Result {
+    // SAFETY: `state` is valid for the call.
+    let (tracker, _) = unsafe { split_gas_state(&raw mut *state) };
+    tracker.spend(gas as u64)
+}
+
 /// Runs superinstruction `I` with `C`'s instructions.
 #[inline(always)]
 fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
@@ -299,17 +405,11 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     let len = const { PATTERNS[I].len() };
     let span = const { PATTERNS[I].offsets()[PATTERNS[I].len()] };
 
-    // SAFETY: Words below the length are initialized, and the checks keep every access in bounds.
+    // SAFETY: Words below the length are initialized, and the dispatch checked the stack bounds
+    // (see `admits`), which keep every access in bounds.
     let (base, stack_len) = unsafe { stack.into_raw_parts() };
     let height = *stack_len;
-    if height < input {
-        cold_path();
-        return Err(InstrStop::StackUnderflow);
-    }
-    if height + growth > STACK_LIMIT {
-        cold_path();
-        return Err(InstrStop::StackOverflow);
-    }
+    debug_assert!(height >= input && height + growth <= STACK_LIMIT);
     // The stack slots the sequence reads and writes, from `input` deep.
     let window = unsafe { base.add(height - input) };
     let code = pc.as_ptr();
@@ -338,6 +438,10 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
                     let Some(logic) = (const { C::OPCODE_CONFIG.instruction_logic(PATTERNS[I].op($i)) }) else {
                         unreachable!()
                     };
+                    let before = const { Gas::<T, C>::charges(PATTERNS[I]).before[$i] };
+                    if before != 0 {
+                        spend(state, before)?;
+                    }
                     // The opcode's stack slots, deepest first.
                     let mut slots = match logic.inputs {
                         2 => [v[b], v[a]],
@@ -354,6 +458,10 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
         )*};
     }
     steps!(0 1 2 3 4 5 6 7);
+    let after = const { Gas::<T, C>::charges(PATTERNS[I]).after };
+    if after != 0 {
+        spend(state, after)?;
+    }
 
     macro_rules! outputs {
         ($($k:literal)*) => {$(
@@ -423,12 +531,14 @@ mod tests {
         BaseEvmConfig, BaseEvmConfigSelector, EvmConfig, ExecutionConfig, SpecId,
         interpreter::{InstrStop, Interpreter, Message, Word, op},
         test_utils::{TestHost, TestTypes, legacy_bytecode, test_message},
+        tier::TierConfig,
         version::OpcodeConfig,
     };
     use alloc::vec::Vec;
     use evm2_macros::instruction;
 
-    /// What a frame's caller can observe, with every exceptional halt alike.
+    /// What a frame's caller can observe: the halt reason, and after a normal halt, the rest. An
+    /// exceptional halt consumes all gas and discards the frame's state.
     #[derive(Debug, PartialEq, Eq)]
     enum Outcome {
         Halted {
@@ -439,15 +549,10 @@ mod tests {
             memory: Vec<u8>,
             output: Vec<u8>,
         },
-        Exceptional,
+        Exceptional(InstrStop),
     }
 
-    fn run(
-        code: &[u8],
-        gas_limit: u64,
-        mut config: ExecutionConfig<TestTypes>,
-        sx: bool,
-    ) -> Outcome {
+    fn run(code: &[u8], gas_limit: u64, config: ExecutionConfig<TestTypes>, sx: bool) -> Outcome {
         // Call data and a value, for CALLDATALOAD, CALLDATASIZE and CALLVALUE.
         let input: Vec<u8> = (0..68u8).map(|i| i.wrapping_mul(37) ^ 0xA5).collect();
         let message = Message::<TestTypes> {
@@ -459,14 +564,13 @@ mod tests {
         };
         let mut interpreter = Interpreter::<TestTypes>::new(&message);
         let mut host = TestHost { spec_id: config.base_spec_id(), ..TestHost::default() };
-        config.set_superinstructions(sx);
-        config.analyze(&message.code);
-        host.execution_config = config;
+        host.execution_config =
+            config.with_tier(TierConfig { superinstructions: sx, ..TierConfig::eager() });
         let stop = interpreter.run(&mut host).expect("no host errors");
         let output = interpreter.output().to_vec();
         let (stack, stack_len, gas, memory, _) = interpreter.into_parts();
         if !(stop.is_success() || stop.is_revert()) {
-            return Outcome::Exceptional;
+            return Outcome::Exceptional(stop);
         }
         // SAFETY: The first `stack_len` words are initialized.
         let stack =
@@ -615,29 +719,49 @@ mod tests {
         assert_eq!((stack, gas), (alloc::vec![Word::from(7), Word::from(13)], 100 - 9 - 3 - 7));
         let matcher = super::Matcher::new(super::ops::<TestTypes, PlusOne>());
         let bytecode = legacy_bytecode(code.to_vec());
-        let out = bytecode.sx_code(&matcher, true).unwrap();
+        let jumps = bytecode.jump_table().as_slice();
+        let out = super::translate(bytecode.bytes_slice(), code.len(), &matcher, jumps);
         assert_eq!(out[4], sx(&[DUP2, ADD]).slot);
     }
 
+    /// Every exceptional halt of a sequence, at every gas limit around the point where it halts.
     #[test]
-    fn translates_after_entries() {
-        let code = legacy_bytecode(alloc::vec![op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST]);
-        let matcher = osaka_matcher();
-        for _ in 1..crate::bytecode::SX_TRANSLATE_AFTER {
-            assert!(code.sx_code(&matcher, false).is_none());
+    fn halts_like_regular_dispatch() {
+        use op::*;
+        let full = alloc::vec![PUSH0; 1024];
+        let programs: &[(&str, Vec<u8>)] = &[
+            // Underflow at the first opcode, and at a later one.
+            ("underflow", alloc::vec![DUP1, PUSH4, 1, 2, 3, 4, EQ, PUSH2, 0, 14, JUMPI, JUMPDEST]),
+            ("underflow later", alloc::vec![PUSH1, 1, SWAP1, POP, STOP]),
+            // Overflow at the last push of a sequence, and at the first.
+            ("overflow", [&full[..1022], &[PUSH1, 1, PUSH1, 2, PUSH1, 3, STOP]].concat()),
+            ("overflow first", [&full[..], &[PUSH2, 0, 0, JUMPI]].concat()),
+            // A jump to what is no JUMPDEST, as a constant that translation leaves alone and as a
+            // value that is computed.
+            ("bad constant", alloc::vec![PUSH1, 1, PUSH2, 0, 9, JUMPI, STOP, STOP, STOP, STOP]),
+            ("bad target", alloc::vec![PUSH1, 7, PUSH1, 1, SWAP1, JUMP, STOP, STOP]),
+            // Memory expansion that a later opcode's static gas would starve, then a failing
+            // one: the halts differ by where the gas runs out.
+            ("starved", alloc::vec![PUSH1, 0x38, DUP1, MLOAD, PUSH1, 1, POP, STOP]),
+            ("starved twice", alloc::vec![PUSH1, 0x38, DUP1, MLOAD, PUSH1, 0xFF, DUP1, MLOAD, POP]),
+            // A slot byte that is a later fork's opcode halts as that, not as an unknown one.
+            ("slot byte", alloc::vec![PUSH2, 0, 4, JUMP, JUMPDEST, EXCHANGE]),
+        ];
+        for (name, code) in programs {
+            let mut halted = false;
+            for gas in 0..200 {
+                let regular = run(code, gas, spec_config(SpecId::OSAKA), false);
+                let fused = run(code, gas, spec_config(SpecId::OSAKA), true);
+                assert_eq!(regular, fused, "{name}, gas {gas}");
+                halted |= matches!(regular, Outcome::Exceptional(_));
+            }
+            assert!(halted, "{name} never halts exceptionally");
         }
-        assert_eq!(code.sx_code(&matcher, false).unwrap()[0], sx(&[op::PUSH2, op::JUMP]).slot);
-        // Translated once, for good.
-        assert!(code.sx_code(&matcher, false).is_some());
     }
 
     #[test]
     fn applies_per_spec() {
-        let on = |spec| {
-            let mut config = spec_config(spec);
-            config.set_superinstructions(true);
-            config.sx_table().is_some()
-        };
+        let on = |spec| spec_config(spec).with_tier(TierConfig::eager()).sx_table().is_some();
         assert!(on(SpecId::FRONTIER));
         assert!(on(SpecId::OSAKA));
         // EIP-8024 gives DUPN, SWAPN and EXCHANGE immediates, which translation does not follow.

@@ -37,15 +37,6 @@ impl<'a> BytecodeRef<'a> {
         self.pc_base.as_ptr()
     }
 
-    /// Returns a view of `bytecode` that runs `code`, its translation to superinstructions.
-    #[cfg(feature = "sx")]
-    pub(crate) fn with_code(bytecode: &'a Bytecode, code: &'a [u8]) -> Self {
-        debug_assert_eq!(code.len(), bytecode.bytes_slice().len());
-        let mut view = Self::new(bytecode);
-        view.set_pc_base(code.as_ptr());
-        view
-    }
-
     /// Returns a pointer to the start of the bytecode.
     #[inline]
     pub const fn as_ptr(&self) -> *const u8 {

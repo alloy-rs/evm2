@@ -364,8 +364,6 @@ fn execute_spec(
     dump_state: bool,
     db_stats_counts: Option<&mut DbStatsCounts>,
 ) -> Result<SpecOutcome, Box<SpecFailure>> {
-    #[cfg(feature = "sx")]
-    crate::sx::translate(&database, spec);
     let db_stats = db_stats_counts.is_some();
     let mut evm = if db_stats {
         Evm::<BaseEvmTypes>::new_with_execution_config(
@@ -387,8 +385,6 @@ fn execute_spec(
         )
     };
     resources.configure_evm(&mut evm);
-    #[cfg(feature = "sx")]
-    evm.set_superinstructions(crate::sx::enabled());
     if trace {
         evm.set_inspector(Eip3155Tracer::to_stdout());
     }

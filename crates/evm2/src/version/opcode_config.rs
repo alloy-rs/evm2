@@ -20,8 +20,6 @@ pub struct OpcodeConfig<T: EvmTypesHost> {
     revisions: [u8; 256],
     /// Number of times each opcode's instruction was set.
     instruction_sets: [u8; 256],
-    /// Whether the instruction of each opcode was set after the base config was complete.
-    custom: [bool; 256],
     /// Whether [`Self::set_instruction`] now counts as customizing the base config.
     base_complete: bool,
     /// Whether an instruction was set for an opcode that the base config leaves undefined.
@@ -56,14 +54,13 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
             instruction_impls: InstructionImplTable::empty(),
             revisions: [0; 256],
             instruction_sets: [0; 256],
-            custom: [false; 256],
             base_complete: false,
             adds_opcodes: false,
         }
     }
 
-    /// Marks the opcodes set so far as those of the base config, so that later instructions count
-    /// as custom.
+    /// Marks the opcodes set so far as those of the base config, so that later instructions can add
+    /// opcodes.
     #[inline]
     pub(super) const fn complete_base(&mut self) {
         self.base_complete = true;
@@ -92,13 +89,6 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
     #[inline]
     pub const fn is_defined(&self, opcode: u8) -> bool {
         !self.is_unknown_opcode(opcode)
-    }
-
-    /// Returns whether a config derived from a base config replaced or added the instruction of
-    /// `opcode`.
-    #[inline]
-    pub(crate) const fn is_custom(&self, opcode: u8) -> bool {
-        self.custom[opcode as usize]
     }
 
     /// Returns whether the instruction of `opcode` was overridden or added relative to `base`, a
@@ -149,7 +139,6 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
     }
 
     /// Returns a copy of this config, for configs derived from it at compile time.
-    #[cfg(feature = "sx")]
     pub(crate) const fn copied(&self) -> Self {
         Self {
             static_gas_table: StaticGasTable { table: self.static_gas_table.table, _align: [] },
@@ -160,7 +149,6 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
             },
             revisions: self.revisions,
             instruction_sets: self.instruction_sets,
-            custom: self.custom,
             base_complete: self.base_complete,
             adds_opcodes: self.adds_opcodes,
             origin: self.origin,
@@ -209,7 +197,6 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
     }
 
     /// Returns the logic of the instruction for `opcode`, if it has one.
-    #[cfg(feature = "sx")]
     #[inline(always)]
     pub(crate) const fn instruction_logic(&self, opcode: u8) -> Option<InstructionLogic<T>> {
         self.instruction_impls.logic[opcode as usize]
@@ -231,13 +218,9 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         self.set_static_gas(opcode, gas);
         self.instruction_sets[opcode as usize] += 1;
         if self.base_complete {
-            self.custom[opcode as usize] = true;
             self.adds_opcodes |= self.is_unknown_opcode(opcode);
         }
-        #[cfg(feature = "sx")]
-        {
-            self.instruction_impls.logic[opcode as usize] = I::LOGIC;
-        }
+        self.instruction_impls.logic[opcode as usize] = I::LOGIC;
         if self.instruction_impls.set(opcode, I::execute, I::FLAGS) {
             self.bump_revision(opcode);
         }
@@ -319,7 +302,6 @@ impl StaticGasTable {
 struct InstructionImplTable<T: EvmTypesHost> {
     instrs: [Option<InstructionImplFn<T>>; 256],
     flags: [InstructionFlags; 256],
-    #[cfg(feature = "sx")]
     logic: [Option<InstructionLogic<T>>; 256],
 }
 
@@ -327,12 +309,7 @@ impl<T: EvmTypesHost> InstructionImplTable<T> {
     /// Creates an empty instruction implementation table.
     #[inline]
     const fn empty() -> Self {
-        Self {
-            instrs: [None; 256],
-            flags: [InstructionFlags::empty(); 256],
-            #[cfg(feature = "sx")]
-            logic: [None; 256],
-        }
+        Self { instrs: [None; 256], flags: [InstructionFlags::empty(); 256], logic: [None; 256] }
     }
 
     /// Returns the instruction implementation for `opcode`.

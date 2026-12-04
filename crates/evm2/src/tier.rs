@@ -15,10 +15,13 @@
 use crate::{
     EvmTypesHost, OpcodeConfig, SpecId,
     bytecode::Bytecode,
-    interpreter::{Gas, op},
+    interpreter::{
+        Gas,
+        sx::{self, Matcher, Ops},
+    },
     once_lock::OnceLock,
 };
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     any::Any,
     fmt,
@@ -300,38 +303,47 @@ impl Default for TierConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     pub(crate) config: TierConfig,
-    /// The superinstruction patterns that frames run, with the bit of the immediates of `DUPN`, or
-    /// zero if frames run none: they are off, or the opcode config allows none.
-    mask: u16,
+    /// Whether frames run superinstructions: they are on, some apply to the opcode config, and the
+    /// opcode config adds no opcodes, or the integrator asserts that those read no immediates.
+    superinstructions: bool,
     /// Whether frames count their work: some way of running is on.
     counts: bool,
 }
 
 impl Policy {
-    /// Returns the policy of `config` under `opcode_config`.
+    /// Returns the policy of `config` under `opcode_config`, where superinstructions apply if
+    /// `has_superinstructions`.
     pub(crate) const fn new<T: EvmTypesHost>(
         config: TierConfig,
         opcode_config: &OpcodeConfig<T>,
+        has_superinstructions: bool,
     ) -> Self {
-        let runs = config.superinstructions
-            && (!opcode_config.adds_opcodes() || config.superinstructions_added_opcodes);
         Self {
             config,
-            mask: if runs { mask(opcode_config) } else { 0 },
+            superinstructions: config.superinstructions
+                && has_superinstructions
+                && (!opcode_config.adds_opcodes() || config.superinstructions_added_opcodes),
             counts: config.superinstructions || config.compile,
         }
     }
+
+    /// Returns whether frames run superinstructions.
+    #[inline(always)]
+    pub(crate) const fn superinstructions(&self) -> bool {
+        self.superinstructions
+    }
 }
 
-/// Returns the copy with superinstructions that a frame of `code` starts on, or `None` if it runs
-/// the bytecode: the code is not hot, has no site, or never tiers up.
+/// Returns the copy of `code` with the superinstructions of `matcher` that a frame starts on, or
+/// `None` if it runs the bytecode: the code is not hot, has no site, or never tiers up.
 ///
-/// The copy is built when the first frame that needs it enters.
+/// The copy is built when the first frame that needs it enters, for the opcodes of `matcher`.
 #[inline(always)]
-pub(crate) fn enter<'a>(code: &'a Bytecode, policy: &Policy) -> Option<&'a [u8]> {
-    if policy.mask == 0 {
-        return None;
-    }
+pub(crate) fn enter<'a>(
+    code: &'a Bytecode,
+    policy: &Policy,
+    matcher: &Matcher,
+) -> Option<&'a [u8]> {
     let config = &policy.config;
     let tier = code.tier()?;
     let hotness = tier.hotness();
@@ -342,10 +354,15 @@ pub(crate) fn enter<'a>(code: &'a Bytecode, policy: &Policy) -> Option<&'a [u8]>
     {
         return None;
     }
-    let copy =
-        tier.superinstructions.get_or_init(|| build(code.bytes_slice(), code.len(), policy.mask));
-    // A bytecode without sites, or built for another config, runs the original.
-    (!copy.bytes.is_empty() && copy.usable_with(policy.mask)).then_some(&copy.bytes)
+    if code.len() > sx::MAX_LEN {
+        return None;
+    }
+    let (ops, copy) = tier.superinstructions.get_or_init(|| {
+        let jumps = code.jump_table().as_slice();
+        (*matcher.ops(), sx::translate(code.bytes_slice(), code.len(), matcher, jumps))
+    });
+    // The copy was translated for other opcodes if the code ran under another config first.
+    (ops == matcher.ops()).then_some(copy)
 }
 
 /// Adds the work of a frame of `code` that spent `gas` to its hotness, until the hotness is high
@@ -390,7 +407,7 @@ pub struct BytecodeTier {
     /// run in parallel may lose some of it, or overwrite what another one set.
     hotness: AtomicU32,
     /// The copy with superinstructions.
-    superinstructions: OnceLock<Superinstructions>,
+    superinstructions: OnceLock<(Ops, Box<[u8]>)>,
     /// The compiled code.
     compiled: OnceLock<CompiledCode>,
 }
@@ -517,238 +534,16 @@ impl fmt::Debug for CompiledCode {
     }
 }
 
-/// The copy of a bytecode with superinstructions.
-#[derive(Debug)]
-struct Superinstructions {
-    /// The padded code with the superinstruction opcodes in place, or empty if the code has no
-    /// site.
-    bytes: Box<[u8]>,
-    /// The patterns the copy uses, and whether it follows the immediates of `DUPN` and its kin.
-    mask: u16,
-}
-
-impl Superinstructions {
-    /// Returns whether a config with the mask `config` can run this copy.
-    #[inline]
-    const fn usable_with(&self, config: u16) -> bool {
-        self.mask & !config == 0 && (self.mask ^ config) & DUPN_BIT == 0
-    }
-}
-
-/// Calls `$m` with the patterns of opcodes that superinstructions replace.
-///
-/// The patterns are no prefix of one another, and a pattern may hold any opcode that has no effect
-/// beyond the stack, memory, gas and the program counter. The first opcode of a site is replaced
-/// by the opcode of its pattern.
-macro_rules! for_each_superinstruction {
-    ($m:ident) => {
-        $m! {
-            0 => [PUSH1, JUMP],
-            1 => [PUSH2, JUMP],
-            2 => [PUSH1, JUMPI],
-            3 => [PUSH2, JUMPI],
-            4 => [ISZERO, PUSH2, JUMPI],
-            5 => [LT, ISZERO, PUSH2, JUMPI],
-            6 => [DUP1, PUSH4, EQ, PUSH2, JUMPI],
-            7 => [DUP1, PUSH4, GT, PUSH2, JUMPI],
-            8 => [POP, POP],
-        }
-    };
-}
-pub(crate) use for_each_superinstruction;
-
-macro_rules! patterns {
-    ($($idx:literal => [$($op:ident),+],)*) => {
-        &[$(&[$(op::$op),+]),*]
-    };
-}
-
-/// The opcode sequences that superinstructions replace, indexed by their opcode minus
-/// [`FIRST_SUPERINSTRUCTION`].
-const PATTERNS: &[&[u8]] = for_each_superinstruction!(patterns);
-
-/// The opcode of the first superinstruction, an opcode that no fork defines.
-pub(crate) const FIRST_SUPERINSTRUCTION: u8 = 0x21;
-
-/// The opcode that replaces a superinstruction opcode that is not the start of a site.
-///
-/// It is undefined, like the superinstruction opcodes, so it halts the frame as the original byte
-/// does.
-const SINK: u8 = 0x2f;
-
-/// The bit of a mask of patterns that tells the code follows the immediates of `DUPN`, `SWAPN` and
-/// `EXCHANGE`, which only the specs that define them have.
-const DUPN_BIT: u16 = 1 << 15;
-
-/// The patterns that start with each opcode, as a mask, so that the walk over the code skips an
-/// instruction that starts none with one load.
-const HEADS: [u16; 256] = {
-    let mut heads = [0; 256];
-    let mut i = 0;
-    while i < PATTERNS.len() {
-        heads[PATTERNS[i][0] as usize] |= 1 << i;
-        i += 1;
-    }
-    heads
-};
-
-const _: () = {
-    assert!(PATTERNS.len() < 16);
-    assert!(FIRST_SUPERINSTRUCTION as usize + PATTERNS.len() <= SINK as usize);
-    let mut i = 0;
-    while i < PATTERNS.len() {
-        assert!(PATTERNS[i].len() >= 2);
-        let mut j = 0;
-        while j < PATTERNS.len() {
-            // No pattern is a prefix of another, so the order of the patterns does not matter.
-            assert!(i == j || !has_prefix(PATTERNS[j], PATTERNS[i]));
-            j += 1;
-        }
-        i += 1;
-    }
-};
-
-const fn has_prefix(ops: &[u8], prefix: &[u8]) -> bool {
-    if ops.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if ops[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Returns whether `opcode` is the opcode of a superinstruction.
-#[inline(always)]
-pub(crate) const fn is_superinstruction(opcode: u8) -> bool {
-    opcode.wrapping_sub(FIRST_SUPERINSTRUCTION) < PATTERNS.len() as u8
-}
-
-/// Returns the patterns that a config with `opcode_config` replaces, as a mask with bit `i` set for
-/// pattern `i`, and the bit of the immediates of `DUPN`.
-///
-/// The mask is zero if the config defines a superinstruction opcode or [`SINK`], since the frame
-/// would run that opcode where the copy holds a superinstruction. A pattern is off if the config
-/// does not define one of its opcodes or replaced the instruction of one.
-const fn mask<T: EvmTypesHost>(opcode_config: &OpcodeConfig<T>) -> u16 {
-    let mut i = 0;
-    while i < PATTERNS.len() {
-        if opcode_config.is_defined(FIRST_SUPERINSTRUCTION + i as u8) {
-            return 0;
-        }
-        i += 1;
-    }
-    if opcode_config.is_defined(SINK) {
-        return 0;
-    }
-    let mut mask = 0;
-    let mut i = 0;
-    while i < PATTERNS.len() {
-        let pattern = PATTERNS[i];
-        let mut on = true;
-        let mut j = 0;
-        while j < pattern.len() {
-            on &= opcode_config.is_defined(pattern[j]) && !opcode_config.is_custom(pattern[j]);
-            j += 1;
-        }
-        if on {
-            mask |= 1 << i;
-        }
-        i += 1;
-    }
-    if mask != 0 && opcode_config.is_defined(op::DUPN) {
-        mask |= DUPN_BIT;
-    }
-    mask
-}
-
-/// Builds the copy of `code` with superinstructions, the padded bytecode whose first `len` bytes
-/// are the code, for a config with `mask`.
-///
-/// Walks the code by instruction, so the immediates of `PUSH`, and of `DUPN` and its kin where
-/// `mask` says so, are never rewritten. Each site of a pattern in `mask` loses its first opcode to
-/// the opcode of the pattern, and a superinstruction opcode that starts no site becomes [`SINK`].
-fn build(code: &[u8], len: usize, mask: u16) -> Superinstructions {
-    let dupn = mask & DUPN_BIT != 0;
-    let mut bytes = Vec::new();
-    let mut used = 0;
-    let mut pc = 0;
-    while pc < len {
-        let opcode = code[pc];
-        // The jump table scans the immediate of these as an opcode, so a jump can enter the code
-        // where the walk sees data, and run an undefined byte that the copy did not sink. A
-        // bytecode that has them stays on the interpreter alone.
-        if dupn && matches!(opcode, op::DUPN | op::SWAPN | op::EXCHANGE) {
-            return Superinstructions { bytes: Box::default(), mask: mask & DUPN_BIT };
-        }
-        if HEADS[opcode as usize] & mask != 0
-            && let Some((pattern, site_len)) = find_site(code, pc, len, mask, dupn)
-        {
-            if bytes.is_empty() {
-                bytes.extend_from_slice(code);
-            }
-            bytes[pc] = FIRST_SUPERINSTRUCTION + pattern as u8;
-            used |= 1 << pattern;
-            pc += site_len;
-            continue;
-        }
-        if is_superinstruction(opcode) {
-            if bytes.is_empty() {
-                bytes.extend_from_slice(code);
-            }
-            bytes[pc] = SINK;
-        }
-        pc += instruction_len(opcode, dupn);
-    }
-    // Without a site the copy differs from the code only where the code halts.
-    if used == 0 {
-        bytes.clear();
-    }
-    Superinstructions { bytes: bytes.into_boxed_slice(), mask: used | (mask & DUPN_BIT) }
-}
-
-/// Returns the pattern that matches at `pc` and the length of its site.
-fn find_site(code: &[u8], pc: usize, len: usize, mask: u16, dupn: bool) -> Option<(usize, usize)> {
-    let mut candidates = HEADS[code[pc] as usize] & mask;
-    'patterns: while candidates != 0 {
-        let index = candidates.trailing_zeros() as usize;
-        candidates &= candidates - 1;
-        let mut end = pc;
-        for &opcode in PATTERNS[index] {
-            if end >= len || code[end] != opcode {
-                continue 'patterns;
-            }
-            end += instruction_len(opcode, dupn);
-        }
-        if end <= len {
-            return Some((index, end - pc));
-        }
-    }
-    None
-}
-
-/// Returns the length of the instruction that starts with `opcode`.
-const fn instruction_len(opcode: u8, dupn: bool) -> usize {
-    match opcode {
-        op::PUSH1..=op::PUSH32 => (opcode - op::PUSH1 + 2) as usize,
-        op::DUPN | op::SWAPN | op::EXCHANGE if dupn => 2,
-        _ => 1,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         BaseEvmConfig, BaseEvmConfigSelector, EvmConfig, ExecutionConfig, NoopInspector, SpecId,
         bytecode::Bytecode,
-        interpreter::{InstrStop, Interpreter, Message, Word},
-        test_utils::{TestHost, TestTypes, legacy_bytecode, push, test_message},
+        interpreter::{InstrStop, Interpreter, Message, Word, op, sx::PATTERNS},
+        test_utils::{TestHost, TestTypes, legacy_bytecode, test_message},
         utils::WordExt,
+        version::OpcodeConfig,
     };
     use alloc::vec;
     use evm2_macros::instruction;
@@ -813,188 +608,22 @@ mod tests {
         plain
     }
 
-    /// The stack contents that the programs run on, each from the bottom up.
-    const PRELUDES: &[&[u64]] = &[
-        &[],
-        &[0],
-        &[1],
-        &[1, 2],
-        &[2, 1],
-        &[2, 2],
-        &[1, 2, 3],
-        &[0x0102_0304],
-        &[0x0102_0304, 0x0102_0304],
-    ];
-
-    fn prelude_code(values: &[u64]) -> Vec<u8> {
-        let mut code = Vec::new();
-        for &value in values {
-            push(&mut code, value);
-        }
-        code
-    }
-
-    /// One program per pattern, in the order of the patterns, each run after `base` bytes of
-    /// prelude. Every jump goes to the `JUMPDEST` in the program, and the code before it halts.
-    fn programs(base: usize) -> Vec<Vec<u8>> {
-        let at = |offset: usize| (base + offset) as u8;
-        let tail = [op::PUSH1, 9, op::STOP];
-        let program = |site: &[u8]| [site, &[op::STOP, op::JUMPDEST], &tail[..]].concat();
-        vec![
-            // PUSH1 JUMP.
-            [&[op::PUSH1, at(4), op::JUMP, op::INVALID, op::JUMPDEST][..], &tail].concat(),
-            // PUSH2 JUMP.
-            [&[op::PUSH2, 0, at(5), op::JUMP, op::INVALID, op::JUMPDEST][..], &tail].concat(),
-            // PUSH1 JUMPI.
-            program(&[op::PUSH1, at(4), op::JUMPI]),
-            // PUSH2 JUMPI.
-            program(&[op::PUSH2, 0, at(5), op::JUMPI]),
-            // ISZERO PUSH2 JUMPI.
-            program(&[op::ISZERO, op::PUSH2, 0, at(6), op::JUMPI]),
-            // LT ISZERO PUSH2 JUMPI.
-            program(&[op::LT, op::ISZERO, op::PUSH2, 0, at(7), op::JUMPI]),
-            // DUP1 PUSH4 EQ PUSH2 JUMPI.
-            program(&[op::DUP1, op::PUSH4, 1, 2, 3, 4, op::EQ, op::PUSH2, 0, at(13), op::JUMPI]),
-            // DUP1 PUSH4 GT PUSH2 JUMPI.
-            program(&[op::DUP1, op::PUSH4, 1, 2, 3, 4, op::GT, op::PUSH2, 0, at(13), op::JUMPI]),
-            // POP POP.
-            [&[op::POP, op::POP][..], &tail].concat(),
-        ]
-    }
-
-    /// Runs every pattern's program on every prelude with every gas limit that makes an
-    /// instruction run out of gas, and on every spec for a limit that does not.
-    #[test]
-    fn sites_match_the_interpreter() {
-        assert_eq!(programs(0).len(), PATTERNS.len());
-        for prelude in PRELUDES {
-            let prelude = prelude_code(prelude);
-            for (index, site) in programs(prelude.len()).into_iter().enumerate() {
-                let code = [&prelude[..], &site].concat();
-                let outcome = assert_tiers_agree(&code, SpecId::OSAKA, 10_000);
-                let spent = 10_000 - outcome.gas_remaining;
-                for gas_limit in 0..=spent + 1 {
-                    assert_tiers_agree(&code, SpecId::OSAKA, gas_limit);
-                }
-                // The copy holds the superinstruction opcode of the pattern where the site starts.
-                let bytecode = legacy_bytecode(code.clone());
-                let mask = mask(
-                    ExecutionConfig::<TestTypes>::for_base_spec::<BaseEvmConfigSelector>(
-                        SpecId::OSAKA,
-                    )
-                    .opcode_config(),
-                );
-                let copy = build(bytecode.bytes_slice(), bytecode.len(), mask);
-                assert!(
-                    copy.bytes.contains(&(FIRST_SUPERINSTRUCTION + index as u8)),
-                    "pattern {index} unused in {code:02x?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn sites_match_the_interpreter_on_every_spec() {
-        for spec in SpecId::FRONTIER as u32..=SpecId::AMSTERDAM as u32 {
-            let spec = SpecId::try_from_u32(spec).unwrap();
-            for prelude in [&[1u64, 2][..], &[0, 0], &[0x0102_0304]] {
-                let prelude = prelude_code(prelude);
-                for site in programs(prelude.len()) {
-                    assert_tiers_agree(&[&prelude[..], &site].concat(), spec, 10_000);
-                }
-            }
-        }
-    }
-
-    /// A site runs out of stack or room at its own instruction and not before.
-    #[test]
-    fn sites_overflow_the_stack_like_the_interpreter() {
-        for depth in [1022, 1023, 1024] {
-            let prelude = vec![op::PUSH0; depth];
-            for site in programs(prelude.len().min(250)) {
-                let code = [&prelude[..], &site].concat();
-                let outcome = assert_tiers_agree(&code, SpecId::OSAKA, 100_000);
-                let spent = 100_000 - outcome.gas_remaining;
-                for gas_limit in spent.saturating_sub(40)..=spent + 1 {
-                    assert_tiers_agree(&code, SpecId::OSAKA, gas_limit);
-                }
-            }
-        }
-        // The stack is full: the site's first push overflows.
-        let code = [&vec![op::PUSH0; 1024][..], &[op::PUSH2, 0, 0, op::JUMPI]].concat();
-        let outcome = assert_tiers_agree(&code, SpecId::OSAKA, 100_000);
-        assert_eq!(outcome.stop, InstrStop::StackOverflow);
-    }
-
-    #[test]
-    fn jumps_to_the_inside_of_a_site_are_invalid() {
-        // The second instruction of each site is no `JUMPDEST`, nor is a byte of a push.
-        let jump = |target: u8| {
-            vec![op::PUSH1, target, op::JUMP, op::PUSH1, 0x5b, op::JUMP, op::JUMPDEST, op::STOP]
-        };
-        for target in [4, 5, 6] {
-            let outcome = assert_tiers_agree(&jump(target), SpecId::OSAKA, 1_000);
-            assert_eq!(
-                outcome.stop,
-                if target == 6 { InstrStop::Stop } else { InstrStop::InvalidJump }
-            );
-        }
-        // A jump to a site is a jump to its superinstruction opcode.
-        let outcome = assert_tiers_agree(
-            &[
-                op::PUSH1,
-                3,
-                op::JUMP,
-                op::JUMPDEST,
-                op::PUSH1,
-                9,
-                op::JUMP,
-                op::INVALID,
-                op::JUMPDEST,
-                op::STOP,
-            ],
-            SpecId::OSAKA,
-            1_000,
-        );
-        assert_eq!(outcome.stop, InstrStop::InvalidJump);
-    }
-
-    #[test]
-    fn stray_superinstruction_opcodes_halt_like_the_original() {
-        for stray in
-            [FIRST_SUPERINSTRUCTION, FIRST_SUPERINSTRUCTION + PATTERNS.len() as u8 - 1, SINK]
-        {
-            // A site first, so that the frame runs a copy; the stray byte is an instruction that a
-            // jump reaches.
-            let code = [op::PUSH1, 4, op::JUMP, op::INVALID, op::JUMPDEST, stray, op::STOP];
-            let outcome = assert_tiers_agree(&code, SpecId::OSAKA, 1_000);
-            assert_eq!(outcome.stop, InstrStop::OpcodeNotFound);
-
-            // The same byte as an immediate is data.
-            let code =
-                [op::PUSH1, 4, op::JUMP, op::INVALID, op::JUMPDEST, op::PUSH1, stray, op::STOP];
-            let outcome = assert_tiers_agree(&code, SpecId::OSAKA, 1_000);
-            assert_eq!(outcome.stop, InstrStop::Stop);
-            assert_eq!(outcome.stack, [Word::from(stray)]);
-        }
-    }
-
     #[test]
     fn pc_opcode_and_pc_instruction_read_the_original() {
-        let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::PC, op::STOP];
+        let code = [op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::PC, op::STOP];
         let outcome = assert_tiers_agree(&code, SpecId::OSAKA, 1_000);
-        assert_eq!(outcome.stack, [Word::from(4)]);
+        assert_eq!(outcome.stack, [Word::from(5)]);
 
-        // Out of gas at the first instruction of a site leaves the program counter on the super
-        // opcode, which reads as the opcode it replaced.
+        // Out of gas at the first instruction of a site leaves the program counter on the opcode
+        // of the superinstruction, which reads as the opcode it replaced.
         let outcome = assert_tiers_agree(&code, SpecId::OSAKA, 2);
         assert_eq!(outcome.stop, InstrStop::OutOfGas);
-        assert_eq!((outcome.pc, outcome.opcode), (0, op::PUSH1));
+        assert_eq!((outcome.pc, outcome.opcode), (0, op::PUSH2));
     }
 
     #[test]
     fn set_pc_and_pc_follow_the_copy() {
-        let code = legacy_bytecode([op::JUMPDEST, op::PUSH1, 0, op::JUMP]);
+        let code = legacy_bytecode([op::JUMPDEST, op::PUSH2, 0, 0, op::JUMP]);
         let message = Message::<TestTypes> { code, gas_limit: 100, ..test_message() };
         let mut interp = Interpreter::<TestTypes>::new(&message);
         interp.run(&mut host(SpecId::OSAKA, ALWAYS)).unwrap();
@@ -1002,68 +631,11 @@ mod tests {
         // Runs until it is out of gas, and shows the bytes of the bytecode.
         assert_eq!(interp.opcode(), interp.original_bytecode_slice()[interp.pc()]);
         interp.set_pc(1);
-        assert_eq!((interp.pc(), interp.opcode()), (1, op::PUSH1));
-    }
-
-    #[test]
-    fn build_rewrites_sites_and_strays_only() {
-        let all = mask(
-            ExecutionConfig::<TestTypes>::for_base_spec::<BaseEvmConfigSelector>(SpecId::OSAKA)
-                .opcode_config(),
-        );
-        assert_eq!(all & !DUPN_BIT, (1 << PATTERNS.len()) - 1);
-        let stray = FIRST_SUPERINSTRUCTION + 1;
-        let code = legacy_bytecode([
-            op::PUSH1,
-            stray, // Data.
-            op::POP,
-            op::PUSH2,
-            op::POP,
-            op::POP, // Data that would be a site.
-            op::POP,
-            op::POP, // Site 8.
-            stray,   // Stray.
-            op::PUSH1,
-            1,
-            op::JUMPI, // Site 2.
-            op::PUSH1,
-            1, // Truncated site.
-        ]);
-        let copy = build(code.bytes_slice(), code.len(), all);
-        assert_eq!(copy.mask, (1 << 8) | (1 << 2) | (all & DUPN_BIT));
-        let mut expected = code.bytes_slice().to_vec();
-        expected[6] = FIRST_SUPERINSTRUCTION + 8;
-        expected[8] = SINK;
-        expected[9] = FIRST_SUPERINSTRUCTION + 2;
-        assert_eq!(&copy.bytes[..], &expected[..]);
-        // Without a site there is no copy.
-        let plain = legacy_bytecode([op::PUSH1, 1, op::STOP, stray]);
-        assert!(build(plain.bytes_slice(), plain.len(), all).bytes.is_empty());
-    }
-
-    #[test]
-    fn build_follows_the_immediates_of_dupn() {
-        let dupn =
-            ExecutionConfig::<TestTypes>::for_base_spec::<BaseEvmConfigSelector>(SpecId::AMSTERDAM);
-        let before =
-            ExecutionConfig::<TestTypes>::for_base_spec::<BaseEvmConfigSelector>(SpecId::OSAKA);
-        let (with, without) = (mask(dupn.opcode_config()), mask(before.opcode_config()));
-        assert_eq!(with & DUPN_BIT, DUPN_BIT);
-        assert_eq!(without & DUPN_BIT, 0);
-        // The immediate of `DUPN` that is `POP`, followed by `POP`, is no site where `DUPN` has
-        // one.
-        let code = legacy_bytecode([op::DUPN, op::POP, op::POP, op::STOP]);
-        assert!(build(code.bytes_slice(), code.len(), with).bytes.is_empty());
-        let copy = build(code.bytes_slice(), code.len(), without);
-        assert_eq!(copy.bytes[1], FIRST_SUPERINSTRUCTION + 8);
-        // A copy follows one convention only.
-        assert!(copy.usable_with(without));
-        assert!(!copy.usable_with(with));
-        assert!(!Superinstructions { bytes: Box::default(), mask: with }.usable_with(without));
+        assert_eq!((interp.pc(), interp.opcode()), (1, op::PUSH2));
     }
 
     /// A frame that starts away from the first byte may start in the data of a `PUSH`, where the
-    /// instructions differ from those that the copy was rewritten along.
+    /// instructions differ from those that the copy was translated along.
     #[test]
     fn a_frame_that_starts_after_the_first_byte_runs_the_interpreter() {
         let code = legacy_bytecode([op::PUSH1, op::PUSH2, op::PUSH1, 3, op::JUMP, op::JUMPDEST]);
@@ -1295,17 +867,17 @@ mod tests {
         assert_eq!(hotness(&code), 0);
         assert!(run(&code, &mut host, 1_000).1);
     }
-
-    /// A run on another spec or config than the copy was built for falls back to the interpreter.
+    /// A run on another spec or config than the copy was translated for runs the interpreter.
     #[test]
-    fn a_copy_runs_only_under_a_compatible_config() {
-        let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::POP, op::POP, op::STOP];
+    fn a_copy_runs_only_under_the_opcodes_it_was_translated_for() {
+        let code = [op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::POP, op::POP, op::STOP];
         let bytecode = legacy_bytecode(code);
-        assert!(run(&bytecode, &mut host(SpecId::OSAKA, ALWAYS), 1_000).1);
-        // Another spec with the same conventions reuses it.
         assert!(run(&bytecode, &mut host(SpecId::CANCUN, ALWAYS), 1_000).1);
-        // One that follows the immediates of `DUPN` does not, and runs the interpreter with the
-        // same result.
+        // Another spec with the same opcodes reuses it.
+        assert!(run(&bytecode, &mut host(SpecId::PRAGUE, ALWAYS), 1_000).1);
+        // One with other opcodes does not.
+        assert!(!run(&bytecode, &mut host(SpecId::OSAKA, ALWAYS), 1_000).1);
+        // One that gives `DUPN` an immediate runs no superinstructions, with the same result.
         let (outcome, superinstructions) =
             run(&bytecode, &mut host(SpecId::AMSTERDAM, ALWAYS), 1_000);
         assert!(!superinstructions);
@@ -1314,7 +886,7 @@ mod tests {
             run(&legacy_bytecode(code), &mut host(SpecId::AMSTERDAM, NEVER), 1_000).0
         );
 
-        // A config without the patterns of the copy runs the interpreter as well.
+        // A config with other opcodes runs the interpreter on the copy of this one's.
         let mut custom = host(SpecId::OSAKA, ALWAYS);
         custom.execution_config = ExecutionConfig::for_config::<OverridesPop>().with_tier(ALWAYS);
         let (outcome, superinstructions) = run(&bytecode, &mut custom, 1_000);
@@ -1322,34 +894,8 @@ mod tests {
         assert_eq!(outcome.stop, InstrStop::Stop);
     }
 
-    /// The jump table reads the immediate of `DUPN` as an opcode, so a jump may enter the code
-    /// where the walk of the copy sees the data of a `PUSH`, and run the byte after it.
-    #[test]
-    fn code_with_dupn_stays_on_the_interpreter_where_the_jump_table_disagrees() {
-        // The jump table sees `PUSH1 0x61`, then the `JUMPDEST` at 6, then an undefined byte. The
-        // walk sees `DUPN 0x60`, then `PUSH2` with the `JUMPDEST` and that byte as data.
-        let code = [
-            op::PUSH1,
-            6,
-            op::JUMP,
-            op::DUPN,
-            op::PUSH1,
-            op::PUSH2,
-            op::JUMPDEST,
-            FIRST_SUPERINSTRUCTION + 8,
-            op::STOP,
-        ];
-        let (outcome, superinstructions) =
-            run(&legacy_bytecode(code), &mut host(SpecId::AMSTERDAM, ALWAYS), 1_000);
-        assert!(!superinstructions);
-        assert_eq!(
-            outcome,
-            run(&legacy_bytecode(code), &mut host(SpecId::AMSTERDAM, NEVER), 1_000).0
-        );
-        assert_eq!(outcome.stop, InstrStop::OpcodeNotFound);
-    }
-
-    /// A pop that needs no stack. The patterns with `POP` are off where it replaces the pop.
+    /// A pop that needs no stack. The superinstructions with `POP` are off where it replaces the
+    /// pop.
     #[instruction(no_stack_preamble, EvmTypes = TestTypes)]
     fn lenient_pop() -> Result {}
 
@@ -1389,14 +935,17 @@ mod tests {
         };
     }
 
-    struct DefinesSuperinstructionOpcode;
+    /// The slot of `[PUSH2, JUMPI]`.
+    const SLOT: u8 = PATTERNS[0].slot;
 
-    impl EvmConfig<TestTypes> for DefinesSuperinstructionOpcode {
+    struct DefinesSlot;
+
+    impl EvmConfig<TestTypes> for DefinesSlot {
         const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
         const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
             let mut config =
                 OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
-            config.set_instruction::<push_seven>(FIRST_SUPERINSTRUCTION + 3, 1);
+            config.set_instruction::<push_seven>(SLOT, 1);
             config
         };
     }
@@ -1426,19 +975,19 @@ mod tests {
         };
     }
 
-    /// The copy cannot tell where an added opcode has immediates, so a config that adds one runs
-    /// interpreter unless the integrator asserts that it has none.
+    /// Translation cannot tell where an added opcode has immediates, so a config that adds one
+    /// runs the interpreter unless the integrator asserts that it has none.
     #[test]
     fn a_config_that_adds_opcodes_runs_superinstructions_only_when_allowed() {
         let allowed = TierConfig { superinstructions_added_opcodes: true, ..ALWAYS };
         let adds = ExecutionConfig::<TestTypes>::for_config::<AddsOpcode>();
-        assert_eq!(adds.clone().with_tier(ALWAYS).tier.mask, 0);
-        assert_ne!(adds.clone().with_tier(allowed).tier.mask, 0);
+        assert!(!adds.clone().with_tier(ALWAYS).tier.superinstructions());
+        assert!(adds.clone().with_tier(allowed).tier.superinstructions());
         // An override adds no opcode.
         let overrides = ExecutionConfig::<TestTypes>::for_config::<OverridesPop>();
-        assert_ne!(overrides.with_tier(ALWAYS).tier.mask, 0);
+        assert!(overrides.with_tier(ALWAYS).tier.superinstructions());
 
-        let code = legacy_bytecode([op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::STOP]);
+        let code = legacy_bytecode([op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::STOP]);
         let mut custom = host(SpecId::OSAKA, ALWAYS);
         custom.execution_config = adds.clone().with_tier(ALWAYS);
         assert!(!run(&code, &mut custom, 1_000).1);
@@ -1451,42 +1000,44 @@ mod tests {
     #[test]
     fn instructions_read_the_bytecode_and_not_the_copy() {
         let tier = TierConfig { superinstructions_added_opcodes: true, ..ALWAYS };
-        let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, 0x0c, op::PC, op::STOP];
+        let code = [op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, 0x0c, op::PC, op::STOP];
         let mut host = host(SpecId::OSAKA, tier);
         host.execution_config = ExecutionConfig::for_config::<ReadsCode>().with_tier(tier);
         let (outcome, superinstructions) = run(&legacy_bytecode(code), &mut host, 1_000);
         assert!(superinstructions);
-        assert_eq!(outcome.stack, [Word::from(op::PUSH1), Word::from(5)]);
+        assert_eq!(outcome.stack, [Word::from(op::PUSH2), Word::from(6)]);
         host.execution_config = ExecutionConfig::for_config::<ReadsCode>().with_tier(NEVER);
         assert_eq!(run(&legacy_bytecode(code), &mut host, 1_000).0, outcome);
     }
 
     #[test]
-    fn a_custom_config_turns_off_the_patterns_it_changes() {
-        let base =
-            ExecutionConfig::<TestTypes>::for_config::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
-        assert_eq!(base.tier.mask & !DUPN_BIT, 0x1ff);
-
-        // `POP POP` is the only pattern with `POP`.
-        let pop = ExecutionConfig::<TestTypes>::for_config::<OverridesPop>();
-        assert_eq!(pop.tier.mask, base.tier.mask & !(1 << 8));
-        // The instruction that the config set runs where the site was.
-        let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::POP, op::POP, op::PUSH1, 1, op::STOP];
+    fn a_custom_config_turns_off_the_superinstructions_it_changes() {
+        let ops = |ops| sx::Matcher::new(ops);
+        let base = sx::ops::<TestTypes, BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        let pop = sx::ops::<TestTypes, OverridesPop>();
+        let pop_pop = PATTERNS.iter().find(|p| p.ops == (op::POP as u64) << 8 | op::POP as u64);
+        let pop_pop = *pop_pop.unwrap();
+        assert!(base.is_active(pop_pop) && !pop.is_active(pop_pop));
+        // The others stay on, and the instruction that the config set runs where the site was.
+        assert!(pop.is_active(PATTERNS[0]) && ops(pop).is_active());
+        let code =
+            [op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::POP, op::POP, op::PUSH1, 1, op::STOP];
         let mut custom = host(SpecId::OSAKA, ALWAYS);
-        custom.execution_config = pop.with_tier(ALWAYS);
+        custom.execution_config = ExecutionConfig::for_config::<OverridesPop>().with_tier(ALWAYS);
         let (outcome, superinstructions) = run(&legacy_bytecode(code), &mut custom, 1_000);
         assert!(superinstructions);
         assert_eq!(outcome.stop, InstrStop::Stop);
         assert_eq!(outcome.stack, [Word::from(1)]);
         assert_eq!(1_000 - outcome.gas_remaining, 3 + 8 + 1 + 2 + 2 + 3);
 
-        // A config that defines a superinstruction opcode runs it, and runs no copy.
-        let defined = ExecutionConfig::<TestTypes>::for_config::<DefinesSuperinstructionOpcode>();
-        assert_eq!(defined.tier.mask, 0);
-        custom.execution_config = defined.with_tier(ALWAYS);
-        let code = [op::PUSH1, 3, op::JUMP, op::JUMPDEST, FIRST_SUPERINSTRUCTION + 3, op::STOP];
+        // A config that defines the slot of a superinstruction runs that instruction there.
+        let defined = sx::ops::<TestTypes, DefinesSlot>();
+        assert!(!defined.is_active(PATTERNS[0]) && base.is_active(PATTERNS[0]));
+        let allowed = TierConfig { superinstructions_added_opcodes: true, ..ALWAYS };
+        custom.execution_config = ExecutionConfig::for_config::<DefinesSlot>().with_tier(allowed);
+        let code = [op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, SLOT, op::STOP];
         let (outcome, superinstructions) = run(&legacy_bytecode(code), &mut custom, 1_000);
-        assert!(!superinstructions);
+        assert!(superinstructions);
         assert_eq!((outcome.stop, outcome.stack), (InstrStop::Stop, vec![Word::from(7)]));
     }
 
@@ -1507,15 +1058,5 @@ mod tests {
         let (plain_dear, _) = run(&legacy_bytecode(program), &mut dear, 1_000);
         assert_eq!(fused_dear, plain_dear);
         assert_eq!(fused.gas_remaining - fused_dear.gas_remaining, 99 - 10);
-    }
-
-    #[test]
-    fn sites_cover_the_bytes_that_the_code_hash_does_not() {
-        // The copy has the length of the padded code, so a site at the end reads its immediates.
-        let code = [op::PUSH1, 0, op::STOP, op::PUSH2, 0, 0, op::JUMPI];
-        let bytecode = legacy_bytecode(code);
-        let copy = build(bytecode.bytes_slice(), bytecode.len(), 0x1ff);
-        assert_eq!(copy.bytes.len(), bytecode.bytes_slice().len());
-        assert_eq!(copy.bytes[3], FIRST_SUPERINSTRUCTION + 3);
     }
 }
