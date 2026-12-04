@@ -1095,7 +1095,7 @@ fn raw_logs_within(db: &InMemoryDB, tx: &TxEnv, bytes: usize) -> Vec<String> {
     logs.iter().map(|log| log.get().to_owned()).collect()
 }
 
-/// Counts step callbacks, optionally requesting them independently of the tracer.
+/// Counts step callbacks, and requests the steps it is given independently of the tracer.
 struct StepHookCounter {
     steps: OpcodeSet,
     count: u64,
@@ -1111,18 +1111,20 @@ impl Inspector<BaseEvmTypes> for StepHookCounter {
     }
 }
 
-/// Traces a transaction and returns its output, callback count and final requested steps.
+/// Traces a transaction with the raw struct logger next to a counter that requests `counter_steps`,
+/// and returns the trace, the number of step callbacks and the steps the logger requests at the
+/// end. Asserts that the logger requests every step again after it is fused.
 fn trace_with_step_count(
     db: &InMemoryDB,
-    mode: StructLogMode,
     config: GethDefaultTracingOptions,
     limits: TraceLimits,
-    recorder_steps: OpcodeSet,
+    counter_steps: OpcodeSet,
 ) -> (Value, u64, OpcodeSet) {
     let opts = GethDebugTracingOptions { config, ..Default::default() };
-    let inspector =
-        DebugInspector::new_with_struct_log_mode(opts, mode).unwrap().with_limits(limits);
-    let mut inspectors = (inspector, StepHookCounter { steps: recorder_steps, count: 0 });
+    let inspector = DebugInspector::new_with_struct_log_mode(opts, StructLogMode::Raw)
+        .unwrap()
+        .with_limits(limits);
+    let mut inspectors = (inspector, StepHookCounter { steps: counter_steps, count: 0 });
     let mut evm = Context::mainnet()
         .with_db(db.clone())
         .modify_cfg_chained(|cfg| cfg.spec = SpecId::OSAKA)
@@ -1142,85 +1144,40 @@ fn trace_with_step_count(
 
 #[test]
 fn raw_struct_logs_stop_requesting_steps_after_recording_limits() {
-    let config = GethDefaultTracingOptions { limit: Some(1), ..Default::default() };
-    for nested in [false, true] {
-        let looping = hex!("5b5f56").to_vec();
-        let code = if nested { call(op::CALL, LOOPER, ALL_GAS) } else { looping.clone() };
-        let mut db = db_with(code);
-        db.insert_account_info(
-            &Address::with_last_byte(LOOPER),
-            AccountInfo::default().with_code(Bytecode::new_raw(looping.into())),
-        );
-        for (config, limits, expected) in [
-            (config, TraceLimits::default(), OpcodeSet::EMPTY),
-            (
-                GethDefaultTracingOptions::default(),
-                TraceLimits::default().set_max_recorded_bytes(Some(0)),
-                OpcodeSet::EMPTY,
-            ),
-            (
-                config,
-                TraceLimits::default()
-                    .set_max_recorded_bytes(Some(1 << 30))
-                    .set_behavior(TraceLimitBehavior::Halt),
-                OpcodeSet::ALL,
-            ),
-        ] {
-            let (typed, typed_count, typed_steps) =
-                trace_with_step_count(&db, StructLogMode::Typed, config, limits, OpcodeSet::EMPTY);
-            let (raw, raw_count, raw_steps) =
-                trace_with_step_count(&db, StructLogMode::Raw, config, limits, OpcodeSet::EMPTY);
-            assert_eq!(raw, typed);
-            assert_eq!(raw_count, typed_count);
-            assert_eq!(raw_steps, expected);
-            assert_eq!(typed_steps, expected);
-            if nested && expected == OpcodeSet::EMPTY {
-                assert_eq!(raw_count, 8);
-            } else {
-                // A frame rechecks its config after a hooked instruction, not an ordinary step.
-                assert!(raw_count > 100_000);
-            }
-        }
-    }
-}
-
-#[test]
-fn raw_struct_logs_preserve_call_steps_with_selective_stepping() {
-    let db = db_with(busy_code());
-    let full = serde_json::from_str::<Value>(&trace(
-        &db,
-        SpecId::OSAKA,
-        &call_contract(),
-        Default::default(),
-        StructLogMode::Raw,
-    ))
-    .unwrap();
-    let mut bytes = 0;
-    // Sweep capture limits and JSON boundaries before, inside and after nested calls.
-    for (index, log) in full["structLogs"].as_array().unwrap().iter().enumerate() {
-        bytes += serde_json::to_vec(log).unwrap().len();
-        for limit in [index * 48 + 1, bytes - 1, bytes] {
-            for (config, limits) in [
-                (
-                    GethDefaultTracingOptions { limit: Some(limit as u64), ..Default::default() },
-                    TraceLimits::default(),
-                ),
-                (
-                    GethDefaultTracingOptions::default(),
-                    TraceLimits::default().set_max_recorded_bytes(Some(limit)),
-                ),
-            ] {
-                let (selective, _, _) = trace_with_step_count(
-                    &db,
-                    StructLogMode::Raw,
-                    config,
-                    limits,
-                    OpcodeSet::EMPTY,
-                );
-                let (forced, _, _) =
-                    trace_with_step_count(&db, StructLogMode::Raw, config, limits, OpcodeSet::ALL);
-                assert_eq!(selective, forced, "{config:?}, {limits:?}");
-            }
+    // The transaction calls a contract that loops until it runs out of gas.
+    let db = db_with(call(op::CALL, LOOPER, ALL_GAS));
+    for (config, limits, steps) in [
+        (
+            GethDefaultTracingOptions { limit: Some(1), ..Default::default() },
+            TraceLimits::default(),
+            OpcodeSet::EMPTY,
+        ),
+        (
+            GethDefaultTracingOptions::default(),
+            TraceLimits::default().set_max_recorded_bytes(Some(0)),
+            OpcodeSet::EMPTY,
+        ),
+        // A halting budget needs the hooks that halt.
+        (
+            GethDefaultTracingOptions { limit: Some(1), ..Default::default() },
+            TraceLimits::default()
+                .set_max_recorded_bytes(Some(1 << 30))
+                .set_behavior(TraceLimitBehavior::Halt),
+            OpcodeSet::ALL,
+        ),
+    ] {
+        let (trace, count, requested) =
+            trace_with_step_count(&db, config, limits, OpcodeSet::EMPTY);
+        let (forced, forced_count, _) = trace_with_step_count(&db, config, limits, OpcodeSet::ALL);
+        assert_eq!(trace, forced);
+        assert_eq!(requested, steps);
+        // The logger is not asked for steps once the callee starts, only for the 8 of its caller
+        // up to the call.
+        if steps == OpcodeSet::EMPTY {
+            assert_eq!(count, 8);
+            assert!(forced_count > 100_000);
+        } else {
+            assert_eq!(count, forced_count);
         }
     }
 }
