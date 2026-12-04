@@ -2,7 +2,7 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Group, TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
 use syn::{
     AngleBracketedGenericArguments, FnArg, GenericArgument, GenericParam, Ident, ItemFn, LitStr,
@@ -356,9 +356,13 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             {
                 /// Runs the instruction on `slots`, the stack slots it reads and writes, deepest
                 /// first: see [`InstructionLogic`](evm2::interpreter::private::InstructionLogic).
+                ///
+                /// # Safety
+                ///
+                /// `slots` must hold at least as many words as the instruction reads or writes.
                 #[inline(always)]
                 #[allow(unused_variables)]
-                #vis fn logic(
+                #vis unsafe fn logic(
                     __evm2_pc: &mut evm2::interpreter::Pc,
                     __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
                     slots: &mut [evm2::interpreter::Word],
@@ -374,8 +378,14 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         let logic_const = quote! {
             const LOGIC: Option<evm2::interpreter::private::InstructionLogic<#evm_types>> =
                 Some(evm2::interpreter::private::InstructionLogic {
-                    inputs: #input_count as u8,
-                    outputs: #output_count as u8,
+                    inputs: {
+                        assert!(#input_count <= u8::MAX as usize);
+                        #input_count as u8
+                    },
+                    outputs: {
+                        assert!(#output_count <= u8::MAX as usize);
+                        #output_count as u8
+                    },
                     run: Self::logic,
                 });
         };
@@ -533,12 +543,15 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
 /// the store. Instruction logic runs on words its caller may keep in registers, where those stores
 /// would force each word through memory.
 fn plain_writes(body: TokenStream2, outputs: &[Ident]) -> TokenStream2 {
-    use proc_macro2::{Group, TokenTree};
     let mut out = Vec::new();
     let mut tokens = body.into_iter().peekable();
     while let Some(token) = tokens.next() {
         match token {
-            TokenTree::Ident(ident) if outputs.contains(&ident) => {
+            // A field or method that is named like an output is not the output.
+            TokenTree::Ident(ident)
+                if outputs.contains(&ident)
+                    && !matches!(out.last(), Some(TokenTree::Punct(dot)) if dot.as_char() == '.') =>
+            {
                 let mut rest = tokens.clone();
                 let rewritten = match (rest.next(), rest.next(), rest.next()) {
                     (

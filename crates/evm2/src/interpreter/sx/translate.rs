@@ -3,6 +3,7 @@
 use super::patterns::{PATTERNS, Sx, instruction_len};
 use crate::{OpcodeSet, interpreter::op};
 use alloc::{boxed::Box, vec::Vec};
+use core::hint::select_unpredictable as select;
 
 /// The opcodes of a configuration, as far as superinstructions are concerned.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -377,7 +378,6 @@ pub(super) unsafe fn translate_with<K: Kernel>(
     matcher: &Matcher,
     out: &mut [u8],
 ) -> Vec<u32> {
-    use core::hint::select_unpredictable as select;
     // Candidates as pc << 11 | key, then the positions of matches that jump to a constant.
     let mut list = Vec::<u32>::with_capacity(fast + 64);
     let (src, dst, buf) = (code.as_ptr(), out.as_mut_ptr(), list.as_mut_ptr());
@@ -457,6 +457,7 @@ fn valid_target(bytes: &[u8], len: usize, marks: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::interpreter::sx::patterns::tests::sx;
+    use op::*;
 
     /// Prague's opcodes, none hooked: every pattern applies.
     fn prague() -> Ops {
@@ -561,7 +562,6 @@ mod tests {
 
     #[test]
     fn fuses_longest_and_keeps_layout() {
-        use op::*;
         // DUP1 PUSH4 sel EQ PUSH2 dst JUMPI, then PUSH2 dst JUMPI, to the JUMPDEST at 15.
         let mut code =
             [DUP1, PUSH4, 1, 2, 3, 4, EQ, PUSH2, 0, 15, JUMPI, PUSH2, 0, 15, JUMPI, JUMPDEST];
@@ -579,7 +579,6 @@ mod tests {
 
     #[test]
     fn slot_bytes_in_code_become_undefined() {
-        use op::*;
         let slot = sx(&[PUSH2, JUMPI]).slot;
         // A slot as an instruction, and as PUSH data, which is no instruction.
         let code = [slot, PUSH1, slot, PUSH2, 0, 7, JUMPI, JUMPDEST];
@@ -593,7 +592,6 @@ mod tests {
 
     #[test]
     fn nothing_fuses_when_other_instructions_take_immediates() {
-        use op::*;
         // EIP-8024's DUPN, SWAPN and EXCHANGE, defined even if hooked, so not fusable.
         let ops = Ops { free: without(prague().free, &[DUPN, SWAPN, EXCHANGE]), ..prague() };
         assert!(PATTERNS.iter().all(|sx| !ops.is_active(*sx)));

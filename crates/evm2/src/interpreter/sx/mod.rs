@@ -140,6 +140,11 @@ pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
     let base = OpcodeConfig::<T>::base::<C>();
     let mut ops =
         Ops { fusable: OpcodeSet::EMPTY, first: OpcodeSet::EMPTY, free: OpcodeSet::EMPTY };
+    // The overrides are told from the base table by counting installs, which a table that started
+    // from another spec than `C`'s does not allow.
+    if config.origin_spec() as u32 != base.origin_spec() as u32 {
+        return ops;
+    }
     // A jump runs the JUMPDEST it lands on itself, so it fuses only if the JUMPDEST is the base
     // one.
     let jumpdest = !config.is_unknown_opcode(op::JUMPDEST)
@@ -477,7 +482,8 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
                     // The opcode sees its own place in the code.
                     // SAFETY: The opcode is in the code.
                     let mut here = Pc::new(unsafe { code.add(const { PATTERNS[I].offsets()[$i] }) });
-                    (logic.run)(&mut here, state, &mut slots[..used])?;
+                    // SAFETY: `slots` holds the `used` words of the opcode.
+                    unsafe { (logic.run)(&mut here, state, &mut slots[..used])? };
                     if logic.outputs == 1 {
                         v[out] = slots[0];
                     }
@@ -536,7 +542,8 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
             };
             let mut slots = [v[cond as usize % VALS], v[target as usize % VALS]];
             let slots = if cond == NONE { &mut slots[1..] } else { &mut slots[..] };
-            (jump.run)(pc, state, slots)?;
+            // SAFETY: `slots` holds the condition and the target the jump reads.
+            unsafe { (jump.run)(pc, state, slots)? };
         }
     }
     // Run the JUMPDEST the jump lands on, unless translation fused it with what follows, and
@@ -563,6 +570,7 @@ mod tests {
     };
     use alloc::vec::Vec;
     use evm2_macros::instruction;
+    use op::*;
 
     /// What a frame's caller can observe: the halt reason, and after a normal halt, the rest. An
     /// exceptional halt consumes all gas and discards the frame's state.
@@ -750,7 +758,8 @@ mod tests {
         };
     }
 
-    /// A JUMPDEST that costs more, and one that does something else.
+    /// A JUMPDEST that costs more, a PUSH1 whose static gas with that of the opcodes it fuses with
+    /// overflows a `u16`, and a JUMPDEST that does something else.
     struct DearJumpdest;
 
     impl EvmConfig<TestTypes> for DearJumpdest {
@@ -759,19 +768,21 @@ mod tests {
             let mut config =
                 OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
             config.set_static_gas(op::JUMPDEST, 5);
+            config.set_static_gas(op::PUSH1, u16::MAX);
             config
         };
     }
 
-    /// A PUSH1 whose static gas, with that of the opcodes it fuses with, overflows a `u16`.
-    struct DearPush;
+    /// A table of an older spec than its config names, with a custom PUSH0 that the older spec does
+    /// not define.
+    struct OldTable;
 
-    impl EvmConfig<TestTypes> for DearPush {
+    impl EvmConfig<TestTypes> for OldTable {
         const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
         const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
             let mut config =
-                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
-            config.set_static_gas(op::PUSH1, u16::MAX);
+                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::MERGE as u32 }>>();
+            config.set_instruction::<pushing_jumpdest>(op::PUSH0, 2);
             config
         };
     }
@@ -797,7 +808,6 @@ mod tests {
     /// JUMPDEST it lands on with the gas and the instruction of its config.
     #[test]
     fn custom_opcodes_see_their_place() {
-        use op::*;
         // PUSH1 ADD, with a custom ADD that adds its own opcode.
         let code = [PUSH1, 7, PUSH1, 5, PUSH1, 1, ADD, STOP];
         let config = ExecutionConfig::<TestTypes>::for_config::<AddsOpcode>;
@@ -839,20 +849,24 @@ mod tests {
 
     #[test]
     fn expensive_opcodes_do_not_fuse() {
-        use op::*;
-        let ops = super::ops::<TestTypes, DearPush>();
+        let ops = super::ops::<TestTypes, DearJumpdest>();
         assert!(!ops.fusable.contains(PUSH1) && ops.fusable.contains(PUSH2));
         // PUSH1 ADD is a pattern, and its sum of static gas would not fit.
         let code = [PUSH1, 1, PUSH1, 2, ADD, STOP];
-        let config = ExecutionConfig::<TestTypes>::for_config::<DearPush>;
+        let config = ExecutionConfig::<TestTypes>::for_config::<DearJumpdest>;
         for gas in [0, 3, 65535, 65536, 131070, 131073, 200_000] {
             assert_eq!(run(&code, gas, config(), false), run(&code, gas, config(), true), "{gas}");
         }
     }
 
     #[test]
+    fn nothing_fuses_on_a_table_of_another_spec() {
+        // Overrides cannot be told from the base table of a spec that the table did not start from.
+        assert_eq!(super::ops::<TestTypes, OldTable>(), super::Ops::default());
+    }
+
+    #[test]
     fn fuses_custom_instructions() {
-        use op::*;
         assert!(super::ops::<TestTypes, PlusOne>().fusable.contains(ADD));
         // PUSH1 7 PUSH1 5 | DUP2 ADD: the second superinstruction runs the custom ADD.
         let code = [PUSH1, 7, PUSH1, 5, DUP2, ADD, STOP];
@@ -872,7 +886,6 @@ mod tests {
     /// Every exceptional halt of a sequence, at every gas limit around the point where it halts.
     #[test]
     fn halts_like_regular_dispatch() {
-        use op::*;
         let full = alloc::vec![PUSH0; 1024];
         let programs: &[(&str, Vec<u8>)] = &[
             // Underflow at the first opcode, and at a later one.

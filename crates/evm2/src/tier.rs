@@ -139,9 +139,9 @@ impl TierConfig {
     ///   byte, which is about eight frames of 20,000 to 50,000 gas for a 10 KB contract, the 8
     ///   misses that reth's JIT used.
     /// - `compile_max_bytecode_len`: no limit, like `--jit.max-bytecode-len`.
-    /// - `worker_count`: the runtime's earlier default.
+    /// - `worker_count`: half the CPUs, between 1 and 4.
     /// - `worker_queue_capacity`, `eviction_sweep_interval`, `compile_timeout` and
-    ///   `sync_compile_timeout`: the runtime's earlier defaults.
+    ///   `sync_compile_timeout`: the runtime's defaults.
     /// - `max_pending_jobs`, `code_cache_bytes` and `idle_evict`: reth's `--jit.max-pending-jobs`,
     ///   `--jit.code-cache-bytes` and `--jit.idle-evict-duration` defaults.
     pub const fn reth() -> Self {

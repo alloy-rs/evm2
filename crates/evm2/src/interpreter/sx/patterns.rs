@@ -261,6 +261,7 @@ pub(crate) const PATTERNS: [Sx; 105] = patterns![
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use op::*;
 
     /// The superinstruction that runs `ops`.
     pub(crate) fn sx(ops: &[u8]) -> Sx {
@@ -276,7 +277,6 @@ pub(super) mod tests {
 
     #[test]
     fn stack_bounds() {
-        use op::*;
         let sx = |ops: &[u8]| Sx { slot: 0, ops: pack(ops) };
         assert_eq!(sx(&[PUSH2, JUMPI]).stack_bounds(), (1, 1));
         assert_eq!(sx(&[DUP1, PUSH4, EQ, PUSH2, JUMPI]).stack_bounds(), (1, 2));

@@ -80,8 +80,11 @@ impl Instruction<TestTypes> for AddIszero {
         let ptr = instr_stack_setup(&mut stack, 2, 1)?;
         // SAFETY: The stack holds the two inputs.
         let slots = unsafe { core::slice::from_raw_parts_mut(ptr, 2) };
-        (ADD.run)(pc, state, slots)?;
-        (ISZERO.run)(pc, state, &mut slots[..1])
+        // SAFETY: The slots hold the words that the instructions use.
+        unsafe {
+            (ADD.run)(pc, state, slots)?;
+            (ISZERO.run)(pc, state, &mut slots[..1])
+        }
     }
 }
 

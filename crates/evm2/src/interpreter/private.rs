@@ -58,8 +58,12 @@ pub struct InstructionLogic<T: EvmTypesHost> {
 }
 
 /// Function signature of [`InstructionLogic::run`].
+///
+/// # Safety
+///
+/// The slots must hold the `max(inputs, outputs)` words of the instruction.
 pub type InstructionLogicFn<T> =
-    fn(pc: &mut Pc, state: &mut InterpreterState<'_, '_, T>, slots: &mut [Word]) -> Result;
+    unsafe fn(pc: &mut Pc, state: &mut InterpreterState<'_, '_, T>, slots: &mut [Word]) -> Result;
 
 impl<T: EvmTypesHost> Clone for InstructionLogic<T> {
     #[inline]
