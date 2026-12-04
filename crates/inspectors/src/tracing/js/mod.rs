@@ -2151,27 +2151,27 @@ mod tests {
     }
 
     #[test]
-    fn deep_result_cannot_overflow_the_stack() {
+    fn deep_result_json_is_bounded() {
         let deep = "var o = {}; for (var i = 0; i < 100000; i++) { o = {a: o}; }";
         for body in [
             "return o;",
-            "return JSON.stringify(o);",
             "var s = JSON.stringify; JSON.stringify = function(v) { return s(v); }; return o;",
+            "JSON.stringify = function() { throw 1; }; return o;",
             "JSON.isRawJSON = function() { return true; }; return o;",
         ] {
             let code =
                 format!("{{ fault: function() {{}}, result: function() {{ {deep} {body} }} }}");
             let err = try_run_trace(&code, None, true).unwrap_err().to_string();
             assert!(
-                err.starts_with("RangeError: JSON exceeds maximum depth of 127 "),
+                err.starts_with("RangeError: result exceeds maximum depth of 127 "),
                 "{body}: {err}"
             );
         }
-        // A replaced `JSON.stringify` must not make the conversion stringify a deep array.
+
+        // The conversion does not call a replaced `JSON.stringify`.
         let code = "{ fault: function() {}, result: function() { var a = []; \
                     for (var i = 0; i < 100000; i++) { a = [a]; } \
                     JSON.stringify = function() { return a; }; return 1; } }";
-        let err = try_run_trace(code, None, true).unwrap_err().to_string();
-        assert!(err.starts_with("Error: failed to parse JSON"), "{err}");
+        assert_eq!(run_trace(code, None, true), json!(1));
     }
 }

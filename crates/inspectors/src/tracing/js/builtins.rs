@@ -5,38 +5,49 @@ use crate::tracing::{
     types::CallKind,
 };
 use alloc::{borrow::Cow, format, rc::Rc, vec::Vec};
-use alloy_primitives::{Address, B256, FixedBytes, U256, hex, map::HashSet};
+use alloy_primitives::{Address, B256, FixedBytes, U256, hex};
 use boa_engine::{
-    Context, JsArgs, JsBigInt, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Source,
+    Context, JsArgs, JsBigInt, JsData, JsError, JsNativeError, JsObject, JsResult, JsString,
+    JsValue, NativeFunction, Source,
     builtins::{
         array_buffer::ArrayBuffer,
         typed_array::{TypedArray, TypedArrayKind},
     },
     js_string,
-    object::{
-        FunctionObjectBuilder,
-        builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
-    },
+    object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
     property::Attribute,
 };
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
 use core::{borrow::Borrow, cell::RefCell};
 use evm2::evm::PrewarmSet;
 
-/// Maximum nesting depth of `JSON.stringify` output: the deepest nesting `serde_json`
+/// Maximum nesting depth of a tracer result converted to JSON: the deepest nesting `serde_json`
 /// parses.
 const MAX_RESULT_DEPTH: usize = 127;
 
+/// The `JSON` builtins that the result conversion calls, captured by [`register_builtins`] before
+/// tracer code can replace them.
+#[derive(Clone, Trace, Finalize, JsData)]
+struct JsonBuiltins {
+    stringify: JsObject,
+    is_raw_json: JsObject,
+}
+
 /// Converts the given `JsValue` to a `serde_json::Value`.
 ///
-/// This uses the global `JSON.stringify`, which [`register_builtins`] bounds to
-/// [`MAX_RESULT_DEPTH`].
+/// This uses the built-in `JSON.stringify` function, with nesting bounded to [`MAX_RESULT_DEPTH`].
 ///
 /// We use `JSON.stringify` so that `toJSON` properties are used when converting the value to JSON,
 /// this ensures the `bigint` is serialized properly.
 pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_json::Value> {
-    let json = json_stringify(val, ctx)?;
+    // `JSON.stringify` recurses natively, so bound the depth with a replacer that tracks the
+    // current path of holders (serialization is depth-first).
+    let path = Gc::new(GcRefCell::new(Vec::<JsObject>::new()));
+    let is_raw_json = json_builtins(ctx)?.is_raw_json.clone();
+    let replacer =
+        NativeFunction::from_copy_closure_with_captures(depth_replacer, (path, is_raw_json))
+            .to_js_function(ctx.realm());
+    let json = json_stringify(val, replacer.into(), ctx)?;
     let json = json.to_std_string().map_err(|err| {
         JsError::from_native(
             JsNativeError::error().with_message(format!("failed to convert JSON to string: {err}")),
@@ -49,184 +60,82 @@ pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_
     })
 }
 
-/// Attempts to use the global `JSON` object to stringify the given value.
-pub(crate) fn json_stringify(val: JsValue, ctx: &mut Context) -> JsResult<JsString> {
-    let json = ctx.global_object().get(js_string!("JSON"), ctx)?;
-    let json_obj = json.as_object().ok_or_else(|| {
-        JsError::from_native(JsNativeError::typ().with_message("JSON is not an object"))
-    })?;
-
-    let stringify = json_obj.get(js_string!("stringify"), ctx)?;
-
-    let stringify = stringify.as_callable().ok_or_else(|| {
-        JsError::from_native(JsNativeError::typ().with_message("JSON.stringify is not callable"))
-    })?;
-    let res = stringify.call(&json, &[val], ctx)?;
-    // Converting a non-string result would recurse natively, e.g. `String(deepArray)`. Treat it
-    // like `JSON.stringify(undefined)`.
-    Ok(res.as_string().unwrap_or(js_string!("undefined")))
-}
-
-/// Replaces the global `JSON.stringify` with one whose nesting is bounded to
-/// [`MAX_RESULT_DEPTH`], since Boa's serializer recurses natively.
-///
-/// The original `JSON.stringify`, `JSON.isRawJSON` and `Array.isArray` are captured before tracer
-/// code runs, so the tracer cannot bypass the bound by replacing them.
-fn install_bounded_stringify(ctx: &mut Context) -> JsResult<()> {
-    let global_object = |name, ctx: &mut Context| -> JsResult<JsObject> {
-        ctx.global_object().get(name, ctx)?.as_object().ok_or_else(|| {
-            JsError::from_native(JsNativeError::typ().with_message("builtin is not an object"))
-        })
-    };
-    let native = |holder: &JsObject, name, ctx: &mut Context| -> JsResult<JsObject> {
-        holder.get(name, ctx)?.as_callable().ok_or_else(|| {
-            JsError::from_native(JsNativeError::typ().with_message("builtin is not callable"))
-        })
-    };
-    let json = global_object(js_string!("JSON"), ctx)?;
-    let stringify = native(&json, js_string!("stringify"), ctx)?;
-    let is_raw_json = native(&json, js_string!("isRawJSON"), ctx)?;
-    let array = global_object(js_string!("Array"), ctx)?;
-    let is_array = native(&array, js_string!("isArray"), ctx)?;
-    // The current path of holders, shared by nested calls (e.g. from `toJSON`) so they share one
-    // depth budget. Serialization is depth-first.
-    let path = Gc::new(GcRefCell::new(Vec::<JsObject>::new()));
-    let bounded = NativeFunction::from_copy_closure_with_captures(
-        bounded_stringify,
-        (stringify, is_raw_json, is_array, path),
-    );
-    let bounded = FunctionObjectBuilder::new(ctx.realm(), bounded)
-        .name(js_string!("stringify"))
-        .length(3)
-        .build();
-    json.set(js_string!("stringify"), bounded, true, ctx)?;
-    Ok(())
-}
-
-/// `JSON.stringify(value, replacer, space)` with a depth-checking replacer around `replacer`.
-fn bounded_stringify(
-    this: &JsValue,
-    args: &[JsValue],
-    (stringify, is_raw_json, is_array, path): &(
-        JsObject,
-        JsObject,
-        JsObject,
-        Gc<GcRefCell<Vec<JsObject>>>,
-    ),
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let user = args.get_or_undefined(1);
-    let mut replacer = JsValue::undefined();
-    let mut keys = None;
-    if user.is_callable() {
-        replacer = user.clone();
-    } else if let Some(list) = user.as_object()
-        && test(is_array, user, ctx)?
-    {
-        // An array replacer is a property list; the depth-checking replacer applies it.
-        let len = list.get(js_string!("length"), ctx)?.to_length(ctx)?;
-        let mut list_keys = Vec::new();
-        let mut seen = HashSet::<JsString>::default();
-        for i in 0..len {
-            let v = list.get(i, ctx)?;
-            if v.is_string()
-                || v.is_number()
-                || v.as_object().is_some_and(|o| o.is::<f64>() || o.is::<JsString>())
-            {
-                let key = v.to_string(ctx)?;
-                if seen.insert(key.clone()) {
-                    list_keys.push(key);
-                }
-            }
-        }
-        keys = Some(list_keys);
-    }
-    let base = path.borrow_mut().len();
-    let depth_replacer = NativeFunction::from_copy_closure_with_captures(
-        depth_replacer,
-        (path.clone(), is_raw_json.clone(), is_array.clone(), replacer, keys, base),
-    )
-    .to_js_function(ctx.realm());
-    let res = stringify.call(
-        this,
-        &[
-            args.get_or_undefined(0).clone(),
-            depth_replacer.into(),
-            args.get_or_undefined(2).clone(),
-        ],
-        ctx,
-    );
-    path.borrow_mut().truncate(base);
-    res
-}
-
-/// The replacer installed by [`bounded_stringify`].
-#[allow(clippy::type_complexity)]
+/// The replacer that bounds the nesting depth of the JSON that [`to_serde_value`] stringifies.
 fn depth_replacer(
     this: &JsValue,
     args: &[JsValue],
-    (path, is_raw_json, is_array, replacer, keys, base): &(
-        Gc<GcRefCell<Vec<JsObject>>>,
-        JsObject,
-        JsObject,
-        JsValue,
-        Option<Vec<JsString>>,
-        usize,
-    ),
+    (path, is_raw_json): &(Gc<GcRefCell<Vec<JsObject>>>, JsObject),
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    let key = args.get_or_undefined(0);
-    let mut value = args.get_or_undefined(1).clone();
-    if let Some(holder) = this.as_object() {
-        let mut path = path.borrow_mut();
-        while path.len() > *base && !path.last().is_some_and(|top| JsObject::equals(top, &holder)) {
-            path.pop();
-        }
-    }
-    if let Some(replacer) = replacer.as_callable() {
-        value = replacer.call(this, &[key.clone(), value], ctx)?;
-    }
+    let value = args.get_or_undefined(1).clone();
     // Only objects serialized as arrays or objects are a level; boxed primitives and functions are
     // leaves.
-    if let Some(mut obj) = value.as_object()
+    if let Some(obj) = value.as_object()
         && !obj.is_callable()
         && !obj.is::<f64>()
         && !obj.is::<JsString>()
         && !obj.is::<bool>()
         && !obj.is::<JsBigInt>()
     {
-        let at_limit = path.borrow_mut().len() >= MAX_RESULT_DEPTH;
-        // `JSON.rawJSON` values are leaves too; its marker slot is private to Boa, so only ask
-        // `JSON.isRawJSON` when it matters.
-        if (at_limit || keys.is_some()) && test(is_raw_json, &value, ctx)? {
-            return Ok(value);
-        }
-        if at_limit {
-            return Err(JsNativeError::range()
-                .with_message(format!("JSON exceeds maximum depth of {MAX_RESULT_DEPTH}"))
-                .into());
-        }
-        // A property list picks, and orders, the keys of every non-array object, so serialize a
-        // copy holding just those keys.
-        if let Some(keys) = keys
-            && !test(is_array, &value, ctx)?
-        {
-            let picked = JsObject::with_object_proto(ctx.intrinsics());
-            for key in keys {
-                let v = obj.get(key.clone(), ctx)?;
-                picked.create_data_property_or_throw(key.clone(), v, ctx)?;
+        if let Some(holder) = this.as_object() {
+            let mut path = path.borrow_mut();
+            while path.last().is_some_and(|top| !JsObject::equals(top, &holder)) {
+                path.pop();
             }
-            value = picked.clone().into();
-            obj = picked;
+        }
+        // `JSON.rawJSON` values are leaves too; its marker slot is private to Boa, so only ask
+        // `JSON.isRawJSON` at the limit.
+        if path.borrow_mut().len() >= MAX_RESULT_DEPTH && !call_predicate(is_raw_json, &value, ctx)?
+        {
+            return Err(JsNativeError::range()
+                .with_message(format!("result exceeds maximum depth of {MAX_RESULT_DEPTH}"))
+                .into());
         }
         path.borrow_mut().push(obj);
     }
     Ok(value)
 }
 
-/// Calls a captured predicate such as `Array.isArray` on the value.
-fn test(predicate: &JsObject, val: &JsValue, ctx: &mut Context) -> JsResult<bool> {
+/// Calls the captured predicate, such as `JSON.isRawJSON`, on the value.
+fn call_predicate(predicate: &JsObject, val: &JsValue, ctx: &mut Context) -> JsResult<bool> {
     Ok(predicate.call(&JsValue::undefined(), core::slice::from_ref(val), ctx)?.to_boolean())
+}
+
+/// Stringifies the given value with the `JSON.stringify` captured by [`register_builtins`] and the
+/// given replacer, which may be `undefined`.
+pub(crate) fn json_stringify(
+    val: JsValue,
+    replacer: JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsString> {
+    let stringify = json_builtins(ctx)?.stringify.clone();
+    stringify.call(&JsValue::undefined(), &[val, replacer], ctx)?.to_string(ctx)
+}
+
+/// Returns the `JSON` builtins captured by [`register_builtins`].
+fn json_builtins(ctx: &Context) -> JsResult<JsonBuiltins> {
+    ctx.realm().host_defined().get::<JsonBuiltins>().cloned().ok_or_else(|| {
+        JsError::from_native(JsNativeError::typ().with_message("JSON builtins are not registered"))
+    })
+}
+
+/// Captures `JSON.stringify` and `JSON.isRawJSON` for the result conversion.
+fn capture_json_builtins(ctx: &mut Context) -> JsResult<()> {
+    let json = ctx.global_object().get(js_string!("JSON"), ctx)?;
+    let json = json.as_object().ok_or_else(|| {
+        JsError::from_native(JsNativeError::typ().with_message("JSON is not an object"))
+    })?;
+    let mut capture = |name| {
+        json.get(name, ctx)?.as_callable().ok_or_else(|| {
+            JsError::from_native(JsNativeError::typ().with_message("JSON builtin is not callable"))
+        })
+    };
+    let builtins = JsonBuiltins {
+        stringify: capture(js_string!("stringify"))?,
+        is_raw_json: capture(js_string!("isRawJSON"))?,
+    };
+    ctx.realm().host_defined_mut().insert(builtins);
+    Ok(())
 }
 
 /// Registers all the builtin functions.
@@ -234,7 +143,7 @@ fn test(predicate: &JsObject, val: &JsValue, ctx: &mut Context) -> JsResult<bool
 /// Note: this does not register the `isPrecompiled` builtin, as this requires the precompile
 /// list, see [PrecompileList::register_callable].
 pub(crate) fn register_builtins(ctx: &mut Context) -> JsResult<()> {
-    install_bounded_stringify(ctx)?;
+    capture_json_builtins(ctx)?;
     let big_int = ctx.global_object().get(js_string!("BigInt"), ctx)?;
     // Add toJSON method and geth-compatible polyfill shims to BigInt prototype.
     //
@@ -1040,7 +949,7 @@ mod tests {
                 let err = to_serde_value(val, &mut ctx).unwrap_err();
                 assert_eq!(
                     err.to_string(),
-                    "RangeError: JSON exceeds maximum depth of 127 (native)"
+                    "RangeError: result exceeds maximum depth of 127 (native)"
                 );
 
                 // A failing `toJSON` must not fall back to an unbounded conversion.
@@ -1070,36 +979,9 @@ mod tests {
                     let err = to_serde_value(val, &mut ctx).unwrap_err();
                     assert_eq!(
                         err.to_string(),
-                        "RangeError: JSON exceeds maximum depth of 127 (native)"
+                        "RangeError: result exceeds maximum depth of 127 (native)"
                     );
                 }
-
-                // Replacers and spacing behave as in the original `JSON.stringify`.
-                let res = ctx
-                    .eval(Source::from_bytes(
-                        b"[JSON.stringify({a: 1, b: {a: 2, c: 3}, c: [4]}, ['a', 'b']), \
-                           JSON.stringify({a: 1, b: [2]}, (k, v) => typeof v === 'number' ? v * 2 : v, 1)].join('|')",
-                    ))
-                    .unwrap();
-                assert_eq!(
-                    res.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
-                    "{\"a\":1,\"b\":{\"a\":2}}|{\n \"a\": 2,\n \"b\": [\n  4\n ]\n}"
-                );
-
-                // A property list orders the keys of every object and reads inherited keys.
-                let res = ctx
-                    .eval(Source::from_bytes(
-                        b"[JSON.stringify({a: 1, b: 2, c: 3}, ['c', 'a', 'c']), \
-                           JSON.stringify({a: {a: 1, b: 2}}, ['b', 'a']), \
-                           JSON.stringify(Object.create({x: 1}), ['x']), \
-                           JSON.stringify(new Proxy([1, {a: 1, b: 2}], {}), ['a']), \
-                           JSON.stringify({a: 1, b: 2}, new Proxy(['a'], {}))].join('|')",
-                    ))
-                    .unwrap();
-                assert_eq!(
-                    res.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
-                    "{\"c\":3,\"a\":1}|{\"a\":{\"b\":2,\"a\":1}}|{\"x\":1}|[1,{\"a\":1}]|{\"a\":1}"
-                );
             })
             .unwrap()
             .join()

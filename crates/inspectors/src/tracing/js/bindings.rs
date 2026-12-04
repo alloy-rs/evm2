@@ -1481,7 +1481,10 @@ mod tests {
         });
 
         let res = result_fn.call(&eval, &[], &mut context).unwrap();
-        let val = json_stringify(res.clone(), &mut context).unwrap().to_std_string().unwrap();
+        let val = json_stringify(res.clone(), JsValue::undefined(), &mut context)
+            .unwrap()
+            .to_std_string()
+            .unwrap();
         assert_eq!(val, r#"[{"value":"35000"}]"#);
 
         let val = to_serde_value(res, &mut context).unwrap();
@@ -1554,7 +1557,10 @@ mod tests {
         });
 
         let res = result_fn.call(&eval, &[], &mut context).unwrap();
-        let val = json_stringify(res, &mut context).unwrap().to_std_string().unwrap();
+        let val = json_stringify(res, JsValue::undefined(), &mut context)
+            .unwrap()
+            .to_std_string()
+            .unwrap();
         assert_eq!(val, r#"["0000000000000000000000000000000000000000:88b8;88b8"]"#);
     }
 
