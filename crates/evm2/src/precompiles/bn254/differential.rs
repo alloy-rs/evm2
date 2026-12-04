@@ -67,9 +67,49 @@ fn sanity<O: Bn254Ops>() {
 
 fn matches_arkworks<O: Bn254Ops>() {
     let mut rng = StdRng::seed_from_u64(0xb254);
+    g1_add_edges_match::<O>();
     g1_ops_match::<O>(&mut rng);
     pairings_match::<O>(&mut rng);
     g2_subgroup_matches::<O>(&mut rng);
+}
+
+/// Every ordered pair of fixed G1 inputs: infinity, doubling, `P + (-P)`, a third point,
+/// off-curve points, and coordinates equal to or above the field modulus.
+fn g1_add_edges_match<O: Bn254Ops>() {
+    let g = G1Affine::generator();
+    let g1 = enc_g1(g);
+    let modulus = FQ_MODULUS.to_be_bytes::<FQ_LEN>();
+    let mut off_curve = g1;
+    off_curve[G1_LEN - 1] ^= 1;
+    let mut x_modulus = g1;
+    x_modulus[..FQ_LEN].copy_from_slice(&modulus);
+    let mut y_modulus = g1;
+    y_modulus[FQ_LEN..].copy_from_slice(&modulus);
+    let mut x_plus_modulus = g1;
+    x_plus_modulus[..FQ_LEN].copy_from_slice(&add_fq_modulus(&g1[..FQ_LEN]));
+    let inputs = [
+        [0; G1_LEN],
+        g1,
+        enc_g1(-g),
+        enc_g1((g + g).into_affine()),
+        enc_g1((g + g + g).into_affine()),
+        off_curve,
+        x_modulus,
+        y_modulus,
+        x_plus_modulus,
+    ];
+
+    for a in &inputs {
+        for b in &inputs {
+            assert_eq!(
+                g1_point_add_with::<O>(a, b),
+                g1_point_add_with::<ArkworksOps>(a, b),
+                "add({}, {})",
+                hex::encode(a),
+                hex::encode(b)
+            );
+        }
+    }
 }
 
 fn g1_ops_match<O: Bn254Ops>(rng: &mut StdRng) {

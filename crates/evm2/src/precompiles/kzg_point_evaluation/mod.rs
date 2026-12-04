@@ -10,6 +10,9 @@ pub(crate) mod arkworks;
 #[cfg(feature = "blst")]
 pub(crate) mod blst;
 
+#[cfg(feature = "c-kzg")]
+pub(crate) mod ckzg;
+
 use alloy_primitives::hex_literal::hex;
 
 /// cost of the KZG point evaluation precompile.
@@ -86,23 +89,8 @@ pub(crate) fn verify_kzg_proof(
     proof: &[u8; 48],
 ) -> bool {
     core::cfg_select! {
-        feature = "c-kzg" => {
-            use c_kzg::{Bytes32, Bytes48};
-
-            let as_bytes48 = |bytes: &[u8; 48]| -> &Bytes48 { unsafe { &*bytes.as_ptr().cast() } };
-            let as_bytes32 = |bytes: &[u8; 32]| -> &Bytes32 { unsafe { &*bytes.as_ptr().cast() } };
-
-            let kzg_settings = c_kzg::ethereum_kzg_settings(8);
-            kzg_settings
-                .verify_kzg_proof(
-                    as_bytes48(commitment),
-                    as_bytes32(z),
-                    as_bytes32(y),
-                    as_bytes48(proof),
-                )
-                .unwrap_or(false)
-        }
         feature = "blst" => blst::verify_kzg_proof(commitment, z, y, proof),
+        feature = "c-kzg" => ckzg::verify_kzg_proof(commitment, z, y, proof),
         _ => arkworks::verify_kzg_proof(commitment, z, y, proof),
     }
 }
@@ -213,13 +201,13 @@ mod tests {
     type Input = ([u8; 48], [u8; 32], [u8; 32], [u8; 48]);
     type Vector = (&'static str, [u8; 48], [u8; 32], [u8; 32], [u8; 48], bool);
 
-    /// Every compiled backend. With `c-kzg`, the dispatching function is the c-kzg backend.
+    /// Every compiled backend.
     const BACKENDS: &[(&str, Verify)] = &[
         ("arkworks", arkworks::verify_kzg_proof),
         #[cfg(feature = "blst")]
         ("blst", blst::verify_kzg_proof),
         #[cfg(feature = "c-kzg")]
-        ("c-kzg", verify_kzg_proof),
+        ("c-kzg", ckzg::verify_kzg_proof),
     ];
 
     fn vectors() -> [Vector; 7] {
