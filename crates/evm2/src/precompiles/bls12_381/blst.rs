@@ -258,7 +258,7 @@ fn p2_scalar_mul(p: &blst_p2_affine, scalar: &blst_scalar) -> blst_p2_affine {
 /// Computes `[-z]P` for the BLS12-381 parameter `z = -0xd201000000010000`, starting from `$start`,
 /// which is `P` in Jacobian form, and adding `$base`, which is also `P`.
 ///
-/// This is the chain of blst's `POINTonE{1,2}_times_minus_z`: a double, then an add and a run of
+/// This is the chain of blst's `times_minus_z`: a double, then an add and a run of
 /// doubles for each of the runs 2, 3, 9, 32 and 16. The additions use the incomplete `$add`, which
 /// returns `Z = 0` when the operands are equal or opposite. That result goes through the
 /// complete `$add_or_double` instead, so the output is the same as with the complete addition
