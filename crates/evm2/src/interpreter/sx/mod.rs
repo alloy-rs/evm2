@@ -113,6 +113,10 @@ pub(crate) const fn admits<T: EvmTypesHost, C: EvmConfig<T>>(
         && gas >= C::OPCODE_CONFIG.static_gas(op) as u64
 }
 
+/// The most static gas that an opcode has and still fuses, so that the static gas of the up to
+/// eight opcodes of a superinstruction adds up within the `u16` that an instruction charges.
+const MAX_STATIC_GAS: u16 = u16::MAX / 8;
+
 /// Returns whether superinstructions run `op` themselves rather than through its logic.
 const fn is_structural(op: u8) -> bool {
     matches!(
@@ -129,11 +133,13 @@ const fn is_structural(op: u8) -> bool {
 
 /// Returns the opcodes of `C` as translation sees them. An opcode is fusable when it is defined and
 /// unhooked, and either superinstructions run it themselves and `C` keeps its base instruction, or
-/// its instruction has logic with the opcode's stack inputs and outputs.
+/// its instruction has logic with the opcode's stack inputs and outputs and sets no program
+/// counter. It may also start a superinstruction when `C` keeps its base instruction.
 pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
     let config = C::OPCODE_CONFIG;
     let base = OpcodeConfig::<T>::base::<C>();
-    let mut ops = Ops { fusable: OpcodeSet::EMPTY, free: OpcodeSet::EMPTY };
+    let mut ops =
+        Ops { fusable: OpcodeSet::EMPTY, first: OpcodeSet::EMPTY, free: OpcodeSet::EMPTY };
     // A jump runs the JUMPDEST it lands on itself, so it fuses only if the JUMPDEST is the base
     // one.
     let jumpdest = !config.is_unknown_opcode(op::JUMPDEST)
@@ -147,19 +153,26 @@ pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
             ops.free.insert(op);
             continue;
         }
-        if config.instruction(op).flags.contains(InstructionFlags::HOOKED) {
+        if config.instruction(op).flags.contains(InstructionFlags::HOOKED)
+            || config.static_gas(op) > MAX_STATIC_GAS
+        {
             continue;
         }
         let fusable = if is_structural(op) {
             !config.is_overridden(&base, op) && (jumpdest || !matches!(op, op::JUMP | op::JUMPI))
         } else if let Some(logic) = config.instruction_logic(op) {
             let info = OpCode::new_or_unknown(op);
-            logic.inputs == info.inputs() && logic.outputs == info.outputs()
+            logic.inputs == info.inputs()
+                && logic.outputs == info.outputs()
+                && !config.instruction(op).flags.contains(InstructionFlags::SETS_PC)
         } else {
             false
         };
         if fusable {
             ops.fusable.insert(op);
+            if !config.is_overridden(&base, op) {
+                ops.first.insert(op);
+            }
         }
     }
     ops
@@ -750,6 +763,19 @@ mod tests {
         };
     }
 
+    /// A PUSH1 whose static gas, with that of the opcodes it fuses with, overflows a `u16`.
+    struct DearPush;
+
+    impl EvmConfig<TestTypes> for DearPush {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &{
+            let mut config =
+                OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_static_gas(op::PUSH1, u16::MAX);
+            config
+        };
+    }
+
     #[instruction(no_stack_preamble, EvmTypes = TestTypes)]
     fn pushing_jumpdest() -> Result {
         stack.push(Word::from(9))
@@ -781,6 +807,15 @@ mod tests {
         let Outcome::Halted { stack, .. } = regular else { panic!("halted") };
         assert_eq!(stack, [Word::from(7), Word::from(6 + ADD as u64)]);
 
+        // ADD MLOAD, with the custom ADD first: it may follow another opcode in a sequence but not
+        // start one, since it would see the slot as its opcode.
+        let code = [PUSH1, 0, PUSH1, 0, ADD, MLOAD, STOP];
+        let ops = super::ops::<TestTypes, AddsOpcode>();
+        assert!(ops.fusable.contains(ADD) && !ops.first.contains(ADD) && ops.first.contains(MLOAD));
+        for gas in 0..40 {
+            assert_eq!(run(&code, gas, config(), false), run(&code, gas, config(), true), "{gas}");
+        }
+
         // PUSH2 JUMP to a JUMPDEST, with another JUMPDEST: no jump fuses.
         let code = [PUSH2, 0, 4, JUMP, JUMPDEST, STOP];
         for gas in 0..40 {
@@ -800,6 +835,19 @@ mod tests {
             run(&code, 100, ExecutionConfig::<TestTypes>::for_config::<DearJumpdest>(), true);
         let Outcome::Halted { gas, .. } = outcome else { panic!("halted") };
         assert_eq!(100 - gas, 3 + 8 + 5);
+    }
+
+    #[test]
+    fn expensive_opcodes_do_not_fuse() {
+        use op::*;
+        let ops = super::ops::<TestTypes, DearPush>();
+        assert!(!ops.fusable.contains(PUSH1) && ops.fusable.contains(PUSH2));
+        // PUSH1 ADD is a pattern, and its sum of static gas would not fit.
+        let code = [PUSH1, 1, PUSH1, 2, ADD, STOP];
+        let config = ExecutionConfig::<TestTypes>::for_config::<DearPush>;
+        for gas in [0, 3, 65535, 65536, 131070, 131073, 200_000] {
+            assert_eq!(run(&code, gas, config(), false), run(&code, gas, config(), true), "{gas}");
+        }
     }
 
     #[test]

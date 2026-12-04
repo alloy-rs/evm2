@@ -9,13 +9,17 @@ use alloc::{boxed::Box, vec::Vec};
 pub(crate) struct Ops {
     /// Opcodes that are enabled and run without hooks, so they may be fused.
     pub(crate) fusable: OpcodeSet,
+    /// The fusable opcodes that a superinstruction may start with: those that are not custom,
+    /// since the instruction of a superinstruction's first opcode runs with the slot at its
+    /// program counter, and a custom one may read it.
+    pub(crate) first: OpcodeSet,
     /// Opcodes the configuration leaves undefined, so they may be slots.
     pub(crate) free: OpcodeSet,
 }
 
 impl Ops {
-    /// Returns whether `sx` applies: its slot is undefined, every opcode it runs is fusable, and
-    /// PUSH is the only defined instruction with an immediate.
+    /// Returns whether `sx` applies: its slot is undefined, every opcode it runs is fusable, the
+    /// first one may start it, and PUSH is the only defined instruction with an immediate.
     #[inline]
     pub(crate) const fn is_active(&self, sx: Sx) -> bool {
         if !self.free.contains(sx.slot)
@@ -32,7 +36,7 @@ impl Ops {
             }
             i += 1;
         }
-        true
+        self.first.contains(sx.op(0))
     }
 }
 
@@ -459,6 +463,7 @@ mod tests {
         let defined = |op: u8| matches!(op, 0x00..=0x0B | 0x10..=0x1D | 0x20 | 0x30..=0x4A | 0x50..=0x9F | 0xA0..=0xA4 | 0xF0..=0xF5 | 0xFA | 0xFD..=0xFF);
         Ops {
             fusable: (0..=255).filter(|&op| defined(op)).collect(),
+            first: (0..=255).filter(|&op| defined(op)).collect(),
             free: (0..=255).filter(|&op| !defined(op)).collect(),
         }
     }
@@ -631,7 +636,7 @@ mod tests {
             for op in removed {
                 free.insert(op);
             }
-            Ops { fusable: without(prague().fusable, &removed), free }
+            Ops { fusable: without(prague().fusable, &removed), free, ..prague() }
         };
         for (i, code) in codes.iter().enumerate() {
             let ops = if i % 2 == 0 { prague() } else { partial };
