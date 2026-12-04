@@ -12,11 +12,11 @@ use blst::{
     MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
     blst_fp_from_bendian, blst_fp_from_uint64, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr,
     blst_fp_sub, blst_fp2, blst_fp2_add, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
-    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_fp12_one, blst_map_to_g1, blst_map_to_g2,
-    blst_miller_loop_n, blst_p1, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve,
-    blst_p1_from_affine, blst_p1_mult, blst_p2, blst_p2_affine, blst_p2_affine_in_g2,
-    blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult, blst_scalar,
-    blst_scalar_from_be_bytes, blst_scalar_from_bendian, blst_uint64_from_fp,
+    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
+    blst_p1, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine,
+    blst_p1_mult, blst_p2, blst_p2_affine, blst_p2_affine_in_g2, blst_p2_affine_on_curve,
+    blst_p2_from_affine, blst_p2_mult, blst_scalar, blst_scalar_from_be_bytes,
+    blst_scalar_from_bendian, blst_uint64_from_fp,
 };
 
 // Big-endian non-Montgomery form.
@@ -34,13 +34,6 @@ const SCALAR_MODULUS_REPR: [u8; 32] = [
 
 /// The base field modulus.
 const MODULUS: U384 = U384::from_be_bytes(MODULUS_REPR);
-
-/// One in Fp2, as blst stores it. Its first component is one in Fp.
-#[inline]
-fn fp2_one() -> blst_fp2 {
-    // SAFETY: `blst_fp12_one` returns a pointer to a static valid value.
-    unsafe { (*blst_fp12_one()).fp6[0].fp2[0] }
-}
 
 /// Returns `1 / a`, or zero if `a` is zero, as blst's own inversion does.
 ///
@@ -84,14 +77,8 @@ fn fp2_inverse_vartime(a: &blst_fp2) -> blst_fp2 {
 
 /// Converts a Jacobian point `(X, Y, Z)` to affine `(X / Z^2, Y / Z^3)` like
 /// `blst_p1_to_affine`, which maps infinity to `(0, 0)`, but with a variable-time inversion.
-///
-/// A point with `Z = 1` is already affine and is copied, as blst does. This is the result of
-/// adding infinity, and inverting one would make that case about 20% slower than blst.
 #[inline]
-fn p1_to_affine(p: &blst_p1) -> blst_p1_affine {
-    if p.z == fp2_one().fp[0] {
-        return blst_p1_affine { x: p.x, y: p.y };
-    }
+pub(crate) fn p1_to_affine(p: &blst_p1) -> blst_p1_affine {
     let z_inverse = fp_inverse_vartime(&p.z);
     let mut p_affine = blst_p1_affine::default();
     // SAFETY: all inputs are valid blst values.
@@ -118,9 +105,6 @@ fn p1_from_affine(p_affine: &blst_p1_affine) -> blst_p1 {
 /// `(0, 0)`, but with a variable-time inversion.
 #[inline]
 fn p2_to_affine(p: &blst_p2) -> blst_p2_affine {
-    if p.z == fp2_one() {
-        return blst_p2_affine { x: p.x, y: p.y };
-    }
     let z_inverse = fp2_inverse_vartime(&p.z);
     let mut p_affine = blst_p2_affine::default();
     // SAFETY: all inputs are valid blst values.
