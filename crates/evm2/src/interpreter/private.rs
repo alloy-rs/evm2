@@ -190,7 +190,7 @@ pub fn logic_on_slots<
         // SAFETY: The slots hold the outputs.
         Ok(unsafe { I::Outputs::read(slots) })
     });
-    hooked_result(stop, outputs)
+    finish_hooked(cx.state, stop, outputs)
 }
 
 /// Executes `body`, the stack handling body of instruction `I`, with hooks `H`.
@@ -219,7 +219,28 @@ pub fn execute_on_stack<
         stop?;
         Ok([])
     });
-    hooked_result(stop, result).map(drop)
+    finish_hooked(cx.state, stop, result).map(drop)
+}
+
+/// The final result of an instruction whose body returned `stop` and whose hooks returned
+/// `result`, as [`hooked_result`] combines them.
+///
+/// A hook error that replaces a successful halt also drops the output that `RETURN` recorded, as
+/// the frame no longer returns it.
+#[inline(always)]
+fn finish_hooked<T: EvmTypesHost, O>(
+    state: &mut InterpreterState<'_, '_, T>,
+    stop: Result,
+    result: Result<O>,
+) -> Result<O> {
+    let result = hooked_result(stop, result);
+    if let (Err(halt), Err(err)) = (stop, &result)
+        && halt.is_success()
+        && *err != halt
+    {
+        state.set_output(0..0);
+    }
+    result
 }
 
 /// The result of an instruction whose body returned `stop` and whose hooks returned `result`.

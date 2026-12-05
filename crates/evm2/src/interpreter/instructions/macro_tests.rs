@@ -38,6 +38,7 @@ const TRAILING_COMMA_OPCODE: u8 = 0x2c;
 const SWALLOWED_THEN_AFTER_MLOAD_OPCODE: u8 = 0x2d;
 const REMAPPED_MLOAD_OPCODE: u8 = 0x2e;
 const CHARGED_STOP_OPCODE: u8 = 0x2f;
+const CHARGED_RETURN_OPCODE: u8 = 0x30;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -235,15 +236,15 @@ impl Hooks<TestTypes, instr::mload<TestTypes>> for ExpectOwnError {
 /// Charges more gas than any frame has when the instruction halts successfully.
 struct ChargeOnHalt;
 
-impl Hooks<TestTypes, instr::stop<TestTypes>> for ChargeOnHalt {
+impl<I: Hookable<TestTypes>> Hooks<TestTypes, I> for ChargeOnHalt {
     fn around<'state, 'host>(
         cx: &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
-        inputs: [Word; 0],
+        inputs: I::Inputs,
         run: impl FnOnce(
             &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
-            [Word; 0],
-        ) -> Result<[Word; 0]>,
-    ) -> Result<[Word; 0]> {
+            I::Inputs,
+        ) -> Result<I::Outputs>,
+    ) -> Result<I::Outputs> {
         let outputs = run(cx, inputs);
         if let Err(stop) = outputs
             && stop.is_success()
@@ -374,6 +375,10 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
             3,
         );
     config.set_instruction::<Hooked<instr::stop<TestTypes>, ChargeOnHalt>>(CHARGED_STOP_OPCODE, 0);
+    config.set_instruction::<Hooked<instr::r#return<TestTypes>, ChargeOnHalt>>(
+        CHARGED_RETURN_OPCODE,
+        0,
+    );
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, ChargeAll>>(
         CHARGED_TIMESTAMP_OPCODE,
         2,
@@ -564,6 +569,9 @@ fn around_hook_cannot_hide_a_failure() {
     // A hook's error replaces a successful halt.
     let interp = run_with(&[], &[CHARGED_STOP_OPCODE]);
     assert_eq!(interp.err, InstrStop::OutOfGas);
+    let interp = run_with(&[32, 0], &[CHARGED_RETURN_OPCODE]);
+    assert_eq!(interp.err, InstrStop::OutOfGas);
+    assert!(interp.output().is_empty(), "the failed frame returns no data");
 
     // The failed push leaves a zero in the slot that the popped word used.
     let interp = run_with(&[0x55], &[op::POP, CHARGED_TIMESTAMP_OPCODE, op::STOP]);
