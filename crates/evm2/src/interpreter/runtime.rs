@@ -139,6 +139,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.stack_len = 0;
         self.gas = Gas::new_with_execution_gas_and_reservoir(gas_limit, message.reservoir);
         self.memory.clear();
+        self.memory.set_suspended_bytes(0);
+        self.memory.set_return_data_len(0);
         self.result = Ok(());
         self.error = None;
         self.output = 0..0;
@@ -374,10 +376,11 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         &self.return_data
     }
 
-    /// Returns a mutable reference to return data from the last call-like operation.
+    /// Sets return data from the last call-like operation.
     #[inline]
-    pub const fn return_data_mut(&mut self) -> &mut Bytes {
-        &mut self.return_data
+    pub fn set_return_data(&mut self, return_data: Bytes) {
+        self.memory.set_return_data_len(return_data.len());
+        self.return_data = return_data;
     }
 
     /// Borrows the operand stack, linear memory, and host independently for inspection.
@@ -511,6 +514,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         let config = host.execution_config();
         let version = config.version();
         self.memory.set_memory_limit(version.memory_limit);
+        self.memory.set_tx_memory_limit(version.tx_memory_limit);
         self.spec = config.base_spec_id();
         self.features = version.features;
         self.host = Some(NonNull::from(host));
@@ -884,22 +888,24 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
         &self.0.return_data
     }
 
-    /// Returns a mutable reference to return data from the last call-like operation.
+    /// Sets return data from the last call-like operation.
     #[inline]
-    pub const fn return_data_mut(&mut self) -> &mut Bytes {
-        &mut self.0.return_data
+    pub fn set_return_data(&mut self, return_data: Bytes) {
+        self.0.set_return_data(return_data);
     }
 
     /// Clears return data from the last call-like operation.
     #[inline]
     pub fn clear_return_data(&mut self) {
         self.0.return_data.clear();
+        self.0.memory.set_return_data_len(0);
     }
 
     /// Swaps return data from the last call-like operation.
     #[inline]
-    pub(crate) const fn swap_return_data(&mut self, return_data: &mut Bytes) {
+    pub(crate) fn swap_return_data(&mut self, return_data: &mut Bytes) {
         core::mem::swap(&mut self.0.return_data, return_data);
+        self.0.memory.set_return_data_len(self.0.return_data.len());
     }
 
     /// Returns the current frame output memory range.
@@ -1021,6 +1027,39 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
             // Replaced rather than cleared, which would keep the buffer.
             frame.return_data = Bytes::new();
         }
+    }
+
+    /// Frees the memory and return data of the frame that just returned beyond
+    /// [`MAX_IDLE_MEMORY`], so idle frames never keep what a transaction-wide memory limit counts
+    /// only for live frames.
+    ///
+    /// Call it once the caller has copied the frame's output.
+    #[inline]
+    pub(crate) fn release_last(&mut self) {
+        if let Some(frame) = self.frames.last_mut()
+            && (frame.memory.capacity() > MAX_IDLE_MEMORY
+                || frame.return_data.len() > MAX_IDLE_MEMORY)
+        {
+            Self::release(frame);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release(frame: &mut Interpreter<'static, 'static, T>) {
+        frame.memory.clear();
+        frame.memory.shrink_to(MAX_IDLE_MEMORY);
+        // Replaced rather than cleared, which would keep the buffer.
+        frame.return_data = Bytes::new();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_nested_held(&self) -> usize {
+        let rest = self.frames.split_last().map_or(&[][..], |(_, rest)| rest);
+        rest.iter()
+            .map(|frame| frame.memory.capacity().max(frame.return_data.len()))
+            .max()
+            .unwrap_or(0)
     }
 
     pub(crate) fn last_mut<'frame, 'host>(&mut self) -> Option<&mut Interpreter<'frame, 'host, T>> {

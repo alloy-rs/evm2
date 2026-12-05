@@ -83,7 +83,7 @@ fn run(config: RunConfig<'_>) -> TestInterpreter {
     let RunConfig { code, host, spec_id, tx_env, message, gas_limit, return_data } = config;
     let message = Message::<TestTypes> { code: legacy_bytecode(code), gas_limit, ..message };
     let mut inner = Interpreter::<TestTypes>::new(&message);
-    *inner.return_data_mut() = return_data;
+    inner.set_return_data(return_data);
     let mut default_host = TestHost::default();
     let host = host.unwrap_or(&mut default_host);
     host.tx_env = tx_env;
