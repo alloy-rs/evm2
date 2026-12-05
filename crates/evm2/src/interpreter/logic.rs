@@ -207,7 +207,9 @@ pub trait Hooks<T: EvmTypesHost, I: Hookable<T>> {
     }
 
     /// Runs after the instruction succeeded, with the inputs it ran on. It may change the
-    /// outputs.
+    /// outputs. Instructions that end the frame, such as `STOP`, `RETURN` and `SELFDESTRUCT`,
+    /// return their [`InstrStop`](super::InstrStop) as an error, so this does not run for them;
+    /// [`Self::around`] sees their result.
     #[inline(always)]
     fn after(
         cx: &mut GasInstructionCx<'_, '_, '_, T>,
