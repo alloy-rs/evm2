@@ -328,6 +328,36 @@ mod tests {
 
     #[test]
     #[cfg(feature = "llvm")]
+    fn refundable_state_gas_above_i64_max_falls_back_before_lookup() {
+        let message = MessageExt {
+            gas_limit: i64::MAX as u64 + 10,
+            code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+            ..Default::default()
+        };
+        let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
+        let mut gas = interpreter.gas();
+        gas.spend_state(10).unwrap();
+        interpreter.set_gas(gas);
+        assert_eq!(gas.remaining(), i64::MAX as u64);
+        let mut host = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            EmptyDB::default(),
+            Precompiles::base(SpecId::CANCUN),
+        );
+
+        let backend = blocking_backend();
+        assert_eq!(run_interpreter(&backend, &mut interpreter, &mut host), None);
+        assert_eq!(interpreter.gas(), gas);
+        assert_eq!(backend.stats().interpreter_fallbacks, 1);
+        assert_eq!(backend.stats().compilations_dispatched, 0);
+        assert_eq!(interpreter.run(&mut host).unwrap(), InstrStop::Stop);
+        assert_eq!(interpreter.gas(), gas);
+    }
+
+    #[test]
+    #[cfg(feature = "llvm")]
     fn rejected_gas_schedule_counts_fallback() {
         let spec = SpecId::CANCUN;
         let mut version = Version::new(spec);
@@ -1123,6 +1153,12 @@ mod custom_host_tests {
         stack.push(Word::ZERO)
     }
 
+    #[instruction(EvmTypes = TableTypes, dynamic_gas)]
+    fn refilling_extcodehash(cx: _, [_key]: [Word]) -> out {
+        cx.gas.refill_reservoir(10);
+        *out = Word::ZERO;
+    }
+
     #[instruction(EvmTypes = TableTypes)]
     fn added(cx: _) -> out {
         *out = Word::from(0xdead_u64);
@@ -1151,6 +1187,7 @@ mod custom_host_tests {
             config.set_instruction::<pushing_blockhash>(op::BLOCKHASH, blockhash_gas);
             let selfbalance_gas = config.static_gas(op::SELFBALANCE);
             config.set_instruction::<memory_clearing_selfbalance>(op::SELFBALANCE, selfbalance_gas);
+            config.set_instruction::<refilling_extcodehash>(op::EXTCODEHASH, 0);
             config.set_instruction::<added>(ADDED_OPCODE, 2);
             config.set_instruction::<added>(op::DUPN, 2);
             config.set_instruction::<added>(op::MCOPY, 3);
@@ -1418,5 +1455,55 @@ mod custom_host_tests {
         let (compiled_stop, _, stop, _) = run_both(table_host(), &[op::MCOPY, op::STOP]);
         assert_eq!(compiled_stop, None);
         assert_eq!(stop, InstrStop::Stop);
+    }
+
+    #[test]
+    fn state_gas_refill_routes_by_total_credit_and_matches_interpreter() {
+        let code = &[op::PUSH0, op::EXTCODEHASH, op::POP, op::GAS, op::STOP];
+        for (remaining, spill, expected_compiled) in [
+            (i64::MAX as u64 - 20, 10, true),
+            (i64::MAX as u64 - 10, 10, true),
+            (i64::MAX as u64, 0, true),
+            (i64::MAX as u64, 10, false),
+        ] {
+            let backend = JitBackend::new(RuntimeConfig {
+                blocking: true,
+                single_error: false,
+                host: table_host(),
+                ..Default::default()
+            })
+            .unwrap();
+            let new_host = || {
+                Evm::<TableTypes>::new(
+                    SpecId::OSAKA,
+                    BlockEnvExt::default(),
+                    TxRegistry::new(),
+                    EmptyDB::default(),
+                    NoPrecompiles::default(),
+                )
+            };
+            let message = MessageExt {
+                gas_limit: remaining + spill,
+                code: Bytecode::new_legacy(Bytes::from_static(code)),
+                ..Default::default()
+            };
+            let mut gas = evm2::interpreter::Gas::new(message.gas_limit);
+            gas.spend_state(spill).unwrap();
+            let mut interpreted = Interpreter::<TableTypes>::new(&message);
+            interpreted.set_gas(gas);
+            let expected_stop = interpreted.run(&mut new_host()).unwrap();
+            let mut actual = Interpreter::<TableTypes>::new(&message);
+            actual.set_gas(gas);
+            let mut host = new_host();
+            let compiled_stop = run_interpreter(&backend, &mut actual, &mut host);
+            assert_eq!(compiled_stop.is_some(), expected_compiled);
+            let actual_stop = compiled_stop.unwrap_or_else(|| {
+                assert_eq!(actual.gas(), gas);
+                actual.run(&mut host).unwrap()
+            });
+            assert_eq!(actual_stop, expected_stop);
+            assert_eq!(actual.gas(), interpreted.gas());
+            assert_eq!(backend.stats().interpreter_fallbacks, u64::from(!expected_compiled));
+        }
     }
 }

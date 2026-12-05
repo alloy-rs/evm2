@@ -133,6 +133,7 @@ pub(crate) const EIP2780_TX_VALUE_COST: u32 = 6_000;
 
 /// Tracks execution, state, and refunded gas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)] // Compiled code addresses `remaining` through the enclosing Gas pointer.
 pub struct GasTracker {
     remaining: u64,
     gas_limit: u64,
@@ -534,6 +535,9 @@ pub struct Gas {
     tracker: GasTracker,
     memory: MemoryGas,
 }
+
+// The JIT loads/stores execution gas through a pointer to Gas itself.
+const _: () = assert!(core::mem::offset_of!(Gas, tracker.remaining) == 0);
 
 impl Gas {
     /// Creates gas with `limit` execution gas.
