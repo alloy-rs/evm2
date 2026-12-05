@@ -686,7 +686,8 @@ impl TracingInspector {
                 && let Some(step) =
                     self.traces.arena[pending.trace_idx].trace.steps.get_mut(pending.step_idx)
             {
-                step.extra.get_or_insert_default().forwarded_gas = forwarded;
+                step.extra.get_or_insert_default().gas_cost_with_forwarded =
+                    Some(pending.gas_before.saturating_sub(gas.remaining_excluding_state_spill()));
             }
         }
     }

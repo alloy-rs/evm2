@@ -13,7 +13,12 @@ use alloy_rpc_types_trace::{
         TransactionTrace, VmTrace,
     },
 };
-use evm2::{evm::InMemoryDB, utils::address_to_word};
+use evm2::{
+    BaseEvmTypes, Inspector,
+    evm::InMemoryDB,
+    interpreter::{Interpreter, Message, MessageResult},
+    utils::address_to_word,
+};
 use evm2_inspectors::tracing::{
     TracingInspector, TracingInspectorConfig, parity::populate_state_diff,
 };
@@ -1401,6 +1406,48 @@ fn unfunded_create_cost_includes_forwarded_gas_in_parity_only() {
         assert_eq!(step.cost, cost + forwarded.unwrap_or_default());
         assert_eq!(step.used, step.gas_remaining - cost);
     }
+}
+
+/// Credits gas to the frame before the tracer sees a creation, as a host that hooks creations can.
+struct CreateCredit(u64);
+
+impl Inspector<BaseEvmTypes> for CreateCredit {
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        _: &mut Message<BaseEvmTypes>,
+    ) -> Option<MessageResult<BaseEvmTypes>> {
+        interp.gas_mut().erase_cost(self.0);
+        None
+    }
+}
+
+#[test]
+fn create_cost_nets_gas_credited_before_the_create_hook() {
+    // A Prague CREATE charges 32,000 and forwards its gas. A credit of 40,000 before the hook
+    // leaves the creation 8,000 cheaper than the child's gas, which the geth cost clamps at 0.
+    let target = Address::with_last_byte(0x42);
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(
+        &target,
+        AccountInfo::default().with_code(Bytecode::new_raw(hex!("5f5f5ff000").to_vec().into())),
+    );
+    let mut inspector =
+        (CreateCredit(40_000), TracingInspector::new(TracingInspectorConfig::parity_vm_trace()));
+    Context::mainnet()
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::PRAGUE)
+        .with_db(db)
+        .build_mainnet_with_inspector(&mut inspector)
+        .inspect_tx(TxEnv {
+            gas_limit: 1_000_000,
+            kind: TransactTo::Call(target),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_, tracer) = inspector;
+    let forwarded = tracer.traces().nodes()[1].trace.gas_limit;
+    assert_eq!(tracer.traces().nodes()[0].trace.steps[3].gas_cost, 0);
+    assert_eq!(tracer.into_parity_builder().vm_trace().ops[3].cost, forwarded - 8_000);
 }
 
 #[test]
