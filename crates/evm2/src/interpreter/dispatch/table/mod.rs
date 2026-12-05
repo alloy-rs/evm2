@@ -2,7 +2,7 @@ use super::{DynInspector, InspectMode, NoInspector, inc_pc, run_state};
 use crate::{
     EvmConfig, EvmTypesHost, OpcodeSet,
     interpreter::{
-        InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result, StackMut,
+        InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result, StackMut, op,
         private::InstructionFlags,
     },
 };
@@ -30,6 +30,28 @@ pub(super) use match_loop::loops;
 
 /// Table instruction dispatch table.
 pub(super) type RawInstrTable<T> = [RawInstrFn<T>; 256];
+
+/// Returns a table that runs every opcode as `INVALID`.
+pub(super) const fn new_table<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>>()
+-> RawInstrTable<T> {
+    [dispatch::<T, C, M, { op::INVALID }> as RawInstrFn<T>; 256]
+}
+
+/// Sets the entry of `OP` to its instruction in `C`.
+pub(super) const fn set_entry<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>(
+    table: &mut RawInstrTable<T>,
+) {
+    table[OP as usize] = dispatch::<T, C, M, OP>;
+}
+
+/// Copies the entry of `op` from `src` to `dst`.
+pub(in crate::interpreter) const fn copy_entry<T: EvmTypesHost>(
+    dst: &mut RawInstrTable<T>,
+    src: &RawInstrTable<T>,
+    op: u8,
+) {
+    dst[op as usize] = src[op as usize];
+}
 
 /// Program counter and stack length carried between instructions by the dispatch loop.
 trait Cursor: Copy {

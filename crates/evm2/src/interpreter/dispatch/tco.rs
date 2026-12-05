@@ -1,12 +1,11 @@
 use super::{InspectMode, run_state};
 use crate::{
-    BaseEvmConfigSelector, EvmConfig, EvmTypesHost,
-    evm::config::SelectorOpcodeConfig,
+    EvmConfig, EvmTypesHost,
     interpreter::{
-        CachedTop, InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result, Word,
+        InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result, Word,
         gas::RemainingGas,
         op,
-        private::{InstructionFlags, InstructionImplFn},
+        private::{CachedTop, InstructionFlags, InstructionImplFn},
     },
 };
 use core::{hint::cold_path, mem::MaybeUninit, ptr};
@@ -101,24 +100,16 @@ extern_table! {
         let cached_instr = instruction.cached;
         let dynamic_gas = instruction.flags.contains(InstructionFlags::DYNAMIC_GAS);
         let hooked = instruction.flags.contains(InstructionFlags::HOOKED);
-        // A cheap instruction loads the top word on entry, so that it leaves its output there.
         if CACHED {
             // SAFETY: Handlers enter the `cached` section with the top word of a non-empty stack.
             unsafe { core::hint::assert_unchecked(stack.len() > 0) };
         }
-        let fill = const { caches_top::<T, C, M>(OP) && OP != op::JUMPDEST };
-        let cache = CACHED || (fill && stack.len() > 0);
+        // A cheap instruction runs on a view that leaves its output in the cache.
+        let cache = CACHED || const { caches_top::<T, C, M>(OP) };
         let mut top = CachedTop {
-            word: if CACHED {
-                // SAFETY: Handlers enter the `cached` section with the top word.
-                unsafe { join(top_lo, top_hi) }
-            } else if cache {
-                // SAFETY: The stack is not empty, and memory holds the whole stack.
-                unsafe { stack.top_ptr().read() }
-            } else {
-                Word::ZERO
-            },
-            in_memory: !cache,
+            // SAFETY: Handlers enter the `cached` section with the top word.
+            word: if CACHED { unsafe { join(top_lo, top_hi) } } else { Word::ZERO },
+            in_memory: !CACHED,
         };
         if M::INSPECT {
             // Handlers that skip the hooks keep the gas in a register.
@@ -310,13 +301,10 @@ const fn pre_step<T: EvmTypesHost, C: EvmConfig<T>>(
     remaining_gas.spend(C::OPCODE_CONFIG.static_gas(opcode) as _)
 }
 
-/// Whether `op` runs with the top word cached: a cheap instruction whose base implementation `C`
-/// keeps, on a table that nothing inspects.
+/// Whether `op` runs with the top word cached: a cheap instruction on a table that nothing
+/// inspects.
 const fn caches_top<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>>(op: u8) -> bool {
-    let config = C::OPCODE_CONFIG;
-    let base = SelectorOpcodeConfig::<T, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG
-        [config.origin_spec() as usize];
-    !M::INSPECT && !config.is_overridden(base, op) && caches_op(op)
+    !M::INSPECT && C::OPCODE_CONFIG.instruction(op).cached.is_some()
 }
 
 /// Whether the instruction at `op` can run with the top word cached: a cheap one, on a target that

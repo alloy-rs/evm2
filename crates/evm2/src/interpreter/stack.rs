@@ -62,8 +62,15 @@ pub struct StackMut<'a, S: TopSlot = InMemory> {
 
 /// Where a [`StackMut`] keeps its top word.
 pub trait TopSlot: Copy + sealed::Sealed {
+    /// Returns the local that can hold the top word, cached or not.
     #[doc(hidden)]
-    fn cached(&mut self) -> Option<&mut CachedTop>;
+    fn slot(&mut self) -> Option<&mut CachedTop>;
+
+    /// Returns the local while it holds the top word.
+    #[doc(hidden)]
+    fn cached(&mut self) -> Option<&mut CachedTop> {
+        self.slot().filter(|top| !top.in_memory)
+    }
 
     #[doc(hidden)]
     fn cached_ref(&self) -> Option<&CachedTop>;
@@ -75,7 +82,7 @@ pub struct InMemory;
 
 impl TopSlot for InMemory {
     #[inline(always)]
-    fn cached(&mut self) -> Option<&mut CachedTop> {
+    fn slot(&mut self) -> Option<&mut CachedTop> {
         None
     }
 
@@ -85,17 +92,17 @@ impl TopSlot for InMemory {
     }
 }
 
-/// A [`TopSlot`] that keeps the top word in a [`CachedTop`] until an operation needs it in memory.
+/// A [`TopSlot`] that keeps the top word in a [`CachedTop`] until an operation needs it in memory,
+/// and moves new top words there.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct Cached(core::ptr::NonNull<CachedTop>);
 
 impl TopSlot for Cached {
     #[inline(always)]
-    fn cached(&mut self) -> Option<&mut CachedTop> {
+    fn slot(&mut self) -> Option<&mut CachedTop> {
         // SAFETY: `Stack::as_mut_cached` borrows the `CachedTop` for the view's lifetime.
-        let top = unsafe { self.0.as_mut() };
-        (!top.in_memory).then_some(top)
+        Some(unsafe { self.0.as_mut() })
     }
 
     #[inline(always)]
@@ -118,6 +125,22 @@ pub struct CachedTop {
     pub(crate) in_memory: bool,
 }
 
+impl CachedTop {
+    /// Makes `value` the top word of a stack whose new top slot is `slot`.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must be the slot above the current top word, which must be in its slot or cached.
+    #[inline(always)]
+    unsafe fn push(&mut self, slot: *mut Word, value: Word) {
+        if !self.in_memory {
+            unsafe { write_word(slot.sub(1), self.word) };
+        }
+        self.word = value;
+        self.in_memory = false;
+    }
+}
+
 mod sealed {
     #[allow(unnameable_types)]
     pub trait Sealed {}
@@ -132,10 +155,10 @@ mod sealed {
 #[derive(Debug)]
 pub struct StackWindow {
     ptr: *mut Word,
-    /// Whether the inputs' top word and the output live outside the stack memory.
-    cached: bool,
     input: usize,
     output: usize,
+    /// Whether the output and the inputs' top word live outside the stack memory.
+    cached: bool,
     /// The output slot: the cached top word.
     out: *mut Word,
     /// The inputs' top word, when the output slot does not hold it.
@@ -251,10 +274,12 @@ impl fmt::Debug for Stack<'_> {
 
 impl<S: TopSlot> fmt::Debug for StackMut<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(top) = self.cached_top() else { return self.as_slice().fmt(f) };
-        // SAFETY: The words below a cached top word are initialized.
-        let below = unsafe { core::slice::from_raw_parts(self.as_word_ptr(), self.len() - 1) };
-        f.debug_list().entries(below).entry(top).finish()
+        let top = self.cached_top();
+        // SAFETY: The words below the length are initialized, except a cached top word's slot.
+        let memory = unsafe {
+            core::slice::from_raw_parts(self.as_word_ptr(), self.len() - top.is_some() as usize)
+        };
+        f.debug_list().entries(memory).entries(top).finish()
     }
 }
 
@@ -471,6 +496,12 @@ impl<'a> StackMut<'a> {
         debug_assert!(*len <= Self::CAPACITY);
         Self { stack, len, top: InMemory }
     }
+
+    /// Returns the stack contents as a slice.
+    #[inline]
+    pub const fn as_slice(&self) -> &[Word] {
+        unsafe { core::slice::from_raw_parts(self.as_word_ptr(), self.len()) }
+    }
 }
 
 impl<'a, S: TopSlot> StackMut<'a, S> {
@@ -541,15 +572,6 @@ impl<'a, S: TopSlot> StackMut<'a, S> {
         self.len() == 0
     }
 
-    /// Returns the stack contents as a slice.
-    ///
-    /// The tail-call dispatch never runs instructions that call this with the top word cached.
-    #[inline]
-    pub fn as_slice(&self) -> &[Word] {
-        debug_assert!(self.cached_top().is_none(), "stack slice of a cached top word");
-        unsafe { core::slice::from_raw_parts(self.as_word_ptr(), self.len()) }
-    }
-
     /// Returns the `n`th stack word from the top.
     #[inline]
     pub fn peek(&self, n: usize) -> Option<Word> {
@@ -616,15 +638,17 @@ impl<'a, S: TopSlot> StackMut<'a, S> {
         *self.len = len - input + output;
         debug_assert!(*self.len <= STACK_LIMIT);
         let ptr = unsafe { self.as_word_mut_ptr().add(len).sub(input) };
-        if let Some(top) = self.top.cached() {
-            let mut window = StackWindow {
-                ptr,
-                cached: true,
-                input,
-                output,
-                out: &raw mut top.word,
-                old_top: MaybeUninit::uninit(),
-            };
+        let mut window = StackWindow {
+            ptr,
+            input,
+            output,
+            cached: false,
+            out: ptr,
+            old_top: MaybeUninit::uninit(),
+        };
+        let Some(top) = self.top.slot() else { return Ok(window) };
+        if !top.in_memory {
+            window.cached = true;
             match (input, output) {
                 (0, 0) | (1, 1) => {}
                 // The old top word moves to its slot, and the output replaces it.
@@ -640,16 +664,20 @@ impl<'a, S: TopSlot> StackMut<'a, S> {
                     top.in_memory = true;
                 }
             }
-            return Ok(window);
+        } else if output == 1 {
+            // The output becomes the cached top word, and the inputs stay in memory.
+            window.cached = true;
+            if input > 1 {
+                window.old_top.write(unsafe { *ptr.add(input - 1) });
+            }
+            if input > 0 {
+                top.word = unsafe { *ptr };
+            }
+            top.in_memory = false;
         }
-        Ok(StackWindow {
-            ptr,
-            cached: false,
-            input,
-            output,
-            out: ptr,
-            old_top: MaybeUninit::uninit(),
-        })
+        // Taken after the writes above, so that the pointer stays valid.
+        window.out = &raw mut top.word;
+        Ok(window)
     }
 
     /// Pushes a word onto the stack.
@@ -662,8 +690,8 @@ impl<'a, S: TopSlot> StackMut<'a, S> {
         }
         let ptr = self.as_word_mut_ptr();
         unsafe {
-            match self.cached_top_mut() {
-                Some(top) => write_word(ptr.add(len - 1), core::mem::replace(top, value)),
+            match self.top.slot() {
+                Some(top) => top.push(ptr.add(len), value),
                 None => write_word(ptr.add(len), value),
             }
             *self.len = len + 1;
@@ -682,10 +710,8 @@ impl<'a, S: TopSlot> StackMut<'a, S> {
         }
         let ptr = self.as_word_mut_ptr();
         unsafe {
-            match self.cached_top_mut() {
-                Some(top) => {
-                    write_word(ptr.add(len - 1), core::mem::replace(top, Word::from(value)))
-                }
+            match self.top.slot() {
+                Some(top) => top.push(ptr.add(len), Word::from(value)),
                 None => write_u64(ptr.add(len), value),
             }
             *self.len = len + 1;
@@ -787,14 +813,9 @@ impl<'a, S: TopSlot> StackMut<'a, S> {
         }
         let ptr = unsafe { self.as_word_mut_ptr().add(len) };
         unsafe {
-            match self.cached_top_mut() {
-                // The top word moves to its slot, and the copy replaces it.
-                Some(top) => {
-                    write_word(ptr.sub(1), *top);
-                    if n > 1 {
-                        *top = *ptr.sub(n);
-                    }
-                }
+            match self.top.slot() {
+                Some(top) if n == 1 && !top.in_memory => top.push(ptr, top.word),
+                Some(top) => top.push(ptr, *ptr.sub(n)),
                 None => *ptr = *ptr.sub(n),
             }
             *self.len = len + 1;
@@ -855,7 +876,7 @@ impl<'a, S: TopSlot> StackMut<'a, S> {
             return self.push_u64(u64::from_be_bytes(buf));
         }
 
-        if slice.len() <= 32 && self.cached_top().is_some() {
+        if slice.len() <= 32 && self.top.slot().is_some() {
             let mut buf = [0; 32];
             buf[32 - slice.len()..].copy_from_slice(slice);
             return self.push(Word::from_be_bytes(buf));

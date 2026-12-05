@@ -60,7 +60,6 @@ core::cfg_select! {
     }
 }
 
-#[cfg(tco)]
 use imp::{new_table, set_entry};
 
 pub(in crate::interpreter) use imp::run;
@@ -69,7 +68,6 @@ pub(in crate::interpreter) use imp::run;
 pub(crate) use imp::MatchLoop;
 #[cfg(tco)]
 pub(crate) use imp::caches_op;
-#[cfg(tco)]
 pub(in crate::interpreter) use imp::copy_entry;
 
 #[inline(always)]
@@ -105,30 +103,6 @@ pub(crate) const fn instruction_len(op: u8) -> usize {
 
 /// Instruction dispatch table.
 pub(crate) type InstrTable<T> = imp::RawInstrTable<T>;
-
-/// Returns a table that runs every opcode as `INVALID`.
-#[cfg(not(tco))]
-const fn new_table<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>>() -> InstrTable<T> {
-    [imp::dispatch::<T, C, M, { op::INVALID }> as imp::RawInstrFn<T>; 256]
-}
-
-/// Sets the entry of `OP` to its instruction in `C`.
-#[cfg(not(tco))]
-const fn set_entry<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>(
-    table: &mut InstrTable<T>,
-) {
-    table[OP as usize] = imp::dispatch::<T, C, M, OP>;
-}
-
-/// Copies the entry of `op` from `src` to `dst`.
-#[cfg(not(tco))]
-pub(in crate::interpreter) const fn copy_entry<T: EvmTypesHost>(
-    dst: &mut InstrTable<T>,
-    src: &InstrTable<T>,
-    op: u8,
-) {
-    dst[op as usize] = src[op as usize];
-}
 
 const fn make_table<T, C, M>(
     previous: Option<&InstrTable<T>>,

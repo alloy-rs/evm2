@@ -1,5 +1,3 @@
-#[cfg(tco)]
-use crate::interpreter::private::{Cached, CachedInstructionImplFn};
 use crate::{
     BaseEvmConfig, EvmConfig, EvmTypesHost, SpecId,
     interpreter::{
@@ -8,6 +6,9 @@ use crate::{
     },
 };
 use core::fmt;
+
+#[cfg(tco)]
+use crate::interpreter::private::{Cached, CachedInstructionImplFn};
 
 /// Type-specific opcode configuration.
 ///
