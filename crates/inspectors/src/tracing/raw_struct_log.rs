@@ -1078,8 +1078,11 @@ const STATE_GAS_COST_KEY: &[u8] = b",\"stateGasCost\":";
 
 const ERROR_KEY: &[u8] = b",\"error\":";
 
+/// The JSON of the longest halt text, that of `ReentrancySentryOOG`.
+const LONGEST_ERROR_JSON: &[u8] = br#""out of gas: not enough gas for reentrancy sentry""#;
+
 /// A parent can gain a signed state gas cost and an error. Its gas cost can only shrink.
-/// `ReentrancySentryOOG` has the longest halt text and `i64::MIN` takes 20 bytes.
+/// `i64::MIN` takes 20 bytes.
 const MAX_PATCH_GROWTH: u64 = (STATE_GAS_COST_KEY.len()
     + 20
     + ERROR_KEY.len()
@@ -1173,7 +1176,6 @@ mod tests {
 
     #[test]
     fn error_text_fits_the_patch_size() {
-        let longest = br#""out of gas: not enough gas for reentrancy sentry""#.len();
         for stop in [
             InstrStop::OutOfGas,
             InstrStop::MemoryOOG,
@@ -1200,7 +1202,7 @@ mod tests {
             InstrStop::Reload,
         ] {
             let error = error_json(stop).unwrap().len();
-            assert!(error <= longest, "{stop:?}");
+            assert!(error <= LONGEST_ERROR_JSON.len(), "{stop:?}");
             assert!(ERROR_KEY.len() + error >= 19, "{stop:?}");
         }
     }
