@@ -825,7 +825,9 @@ impl CallTraceStep {
     /// Returns the error message if it is an erroneous result.
     #[inline]
     pub(crate) fn as_error(&self) -> Option<String> {
-        self.is_error().then(|| format!("{:?}", self.status))
+        self.status
+            .filter(|status| status.is_halt())
+            .and_then(|status| utils::fmt_error_msg(status, TraceStyle::Geth))
     }
 
     /// Returns the returndata before step execution, empty if it was not recorded.

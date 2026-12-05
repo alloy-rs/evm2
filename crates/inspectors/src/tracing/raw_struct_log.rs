@@ -3,10 +3,11 @@
 use crate::tracing::{
     TraceLimits,
     builder::geth::{struct_log_header_len, struct_log_stack_len},
-    config::geth_step_limit,
+    config::{TraceStyle, geth_step_limit},
     limits::TraceBudget,
     step_refund_counter, storage_change,
     types::{OpNaming, is_call_like},
+    utils::fmt_error_msg,
 };
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
@@ -1100,7 +1101,7 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
 /// Returns the JSON string of the error a struct log reports for a step that halted with `status`.
 #[cold]
 fn error_json(status: InstrStop) -> Option<String> {
-    serde_json::to_string(&format!("{:?}", Some(status))).ok()
+    serde_json::to_string(&fmt_error_msg(status, TraceStyle::Geth)?).ok()
 }
 
 /// Writes the quoted `0x` prefixed hex of `word` without leading zeros at the start of `dst`,
