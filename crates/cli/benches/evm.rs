@@ -8,6 +8,8 @@ use std::{env, time::Duration};
 
 #[path = "evm/fixture.rs"]
 mod fixture;
+#[path = "evm/guillotine.rs"]
+mod guillotine;
 #[cfg(feature = "jit")]
 #[path = "evm/jit.rs"]
 mod jit;
@@ -72,8 +74,11 @@ fn evm(c: &mut Criterion) {
             BenchCaseKind::Transaction { .. } => {
                 if bench_interpreter {
                     let prepared = support::PreparedBench::load(bench, &suites);
-                    prepared.sanity_check();
+                    let expected = prepared.sanity_check();
                     prepared.bench(&mut group);
+                    if let Some(sdk) = env::var_os("EVM2_BENCH_GUILLOTINE") {
+                        guillotine::bench(&mut group, bench, &sdk, &expected);
+                    }
                 }
 
                 #[cfg(feature = "jit")]
