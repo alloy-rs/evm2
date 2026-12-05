@@ -1294,6 +1294,21 @@ mod slot_tests {
     }
 
     #[test]
+    fn code_that_is_cold_or_cannot_compile_is_not_hashed() {
+        let backend = background_backend();
+        let limit = TierConfig { compile_max_bytecode_len: RET42.len() as u32 - 1, ..background() };
+        for tier in [TierConfig::reth(), limit] {
+            let mut host = host(SpecId::CANCUN, tier);
+            let message = MessageExt { gas_limit: 1_000_000, code: code(), ..Default::default() };
+            // Debug exposes the hash cache without initializing it.
+            let before = format!("{:?}", message.code);
+            let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
+            assert_eq!(run_interpreter(&backend, &mut interpreter, &mut host), None);
+            assert!(before == format!("{:?}", message.code), "the code was hashed");
+        }
+    }
+
+    #[test]
     fn a_hot_frame_asks_once_runs_the_interpreter_and_a_later_one_fills_the_slot() {
         let backend = background_backend();
         let mut host = host(SpecId::CANCUN, background());
