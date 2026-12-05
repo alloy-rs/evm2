@@ -155,6 +155,7 @@ pub fn logic_on_slots<
     inputs: I::Inputs,
     body: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, *mut Word) -> Result,
 ) -> Result<I::Outputs> {
+    const { assert!(SLOTS >= I::Inputs::LEN && SLOTS >= I::Outputs::LEN) };
     H::around(cx, inputs, |cx, inputs| {
         let mut slots = [Word::ZERO; SLOTS];
         let slots = slots.as_mut_ptr();
