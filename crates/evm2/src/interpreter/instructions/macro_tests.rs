@@ -36,6 +36,7 @@ const SWALLOWED_CHARGED_MLOAD_OPCODE: u8 = 0x2a;
 const CHARGED_TIMESTAMP_OPCODE: u8 = 0x2b;
 const TRAILING_COMMA_OPCODE: u8 = 0x2c;
 const SWALLOWED_THEN_AFTER_MLOAD_OPCODE: u8 = 0x2d;
+const REMAPPED_MLOAD_OPCODE: u8 = 0x2e;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -196,6 +197,40 @@ impl Hooks<TestTypes, instr::mload<TestTypes>> for SwallowErrors {
     }
 }
 
+/// Turns any error of `MLOAD` into a revert.
+struct RevertOnError;
+
+impl Hooks<TestTypes, instr::mload<TestTypes>> for RevertOnError {
+    fn around<'state, 'host>(
+        cx: &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+        inputs: [Word; 1],
+        run: impl FnOnce(
+            &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+            [Word; 1],
+        ) -> Result<[Word; 1]>,
+    ) -> Result<[Word; 1]> {
+        run(cx, inputs).map_err(|_| InstrStop::Revert)
+    }
+}
+
+/// Panics when `MLOAD` fails with anything but its own error.
+struct ExpectOwnError;
+
+impl Hooks<TestTypes, instr::mload<TestTypes>> for ExpectOwnError {
+    fn around<'state, 'host>(
+        cx: &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+        inputs: [Word; 1],
+        run: impl FnOnce(
+            &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+            [Word; 1],
+        ) -> Result<[Word; 1]>,
+    ) -> Result<[Word; 1]> {
+        let outputs = run(cx, inputs);
+        assert_ne!(outputs, Err(InstrStop::Revert), "an inner hook replaced the error");
+        outputs
+    }
+}
+
 /// Panics in `after`, for instructions whose `after` must not run.
 struct PanicAfter;
 
@@ -310,6 +345,11 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
         SWALLOWED_THEN_AFTER_MLOAD_OPCODE,
         3,
     );
+    config
+        .set_instruction::<Hooked<Hooked<instr::mload<TestTypes>, RevertOnError>, ExpectOwnError>>(
+            REMAPPED_MLOAD_OPCODE,
+            3,
+        );
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, ChargeAll>>(
         CHARGED_TIMESTAMP_OPCODE,
         2,
@@ -493,6 +533,9 @@ fn around_hook_cannot_hide_a_failure() {
 
     let interp = run_with(&[u64::MAX], &[SWALLOWED_THEN_AFTER_MLOAD_OPCODE, op::STOP]);
     assert_ne!(interp.err, InstrStop::Stop, "outer hooks see the failure an inner hook hid");
+
+    let interp = run_with(&[u64::MAX], &[REMAPPED_MLOAD_OPCODE, op::STOP]);
+    assert!(!matches!(interp.err, InstrStop::Stop | InstrStop::Revert), "{:?}", interp.err);
 
     // The failed push leaves a zero in the slot that the popped word used.
     let interp = run_with(&[0x55], &[op::POP, CHARGED_TIMESTAMP_OPCODE, op::STOP]);
