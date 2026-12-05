@@ -790,8 +790,8 @@ mod tests {
         /// The pc, opcode and stack that the call and create hooks of child messages see.
         views: Vec<(usize, u8, Vec<Word>)>,
         logs: Vec<Log>,
-        /// Stops the parent frame when a child message ends.
-        stop_after_child: bool,
+        /// Stops the parent frame with this stop when a child message ends.
+        stop_after_child: Option<InstrStop>,
         /// Stops the frame in `step_end` of this opcode.
         stop_in_step_end: Option<u8>,
         /// Stops every frame before it runs.
@@ -878,8 +878,10 @@ mod tests {
             message: &Message<BaseEvmTypes>,
             _result: &mut MessageResult<BaseEvmTypes>,
         ) {
-            if self.stop_after_child && message.depth > 0 {
-                interp.set_stop(InstrStop::Revert);
+            if let Some(stop) = self.stop_after_child
+                && message.depth > 0
+            {
+                interp.set_stop(stop);
             }
         }
 
@@ -989,8 +991,10 @@ mod tests {
     fn message_hook_can_stop_the_parent_without_steps() {
         let (db, code) = config_test_code();
         let run = |steps| {
-            let inspector =
-                ConfigInspector { stop_after_child: true, ..ConfigInspector::new(steps) };
+            let inspector = ConfigInspector {
+                stop_after_child: Some(InstrStop::Revert),
+                ..ConfigInspector::new(steps)
+            };
             run_evm_with_inspector_db(
                 db.clone(),
                 code.clone(),
@@ -1009,7 +1013,7 @@ mod tests {
         }
         // The stop wins over a reload for the changed steps.
         let inspector = ConfigInspector {
-            stop_after_child: true,
+            stop_after_child: Some(InstrStop::Revert),
             ..ConfigInspector::new(OpcodeSet::EMPTY).switching_to(OpcodeSet::ALL)
         };
         let (result, inspector, _) = run_evm_with_inspector_db(
@@ -1378,8 +1382,10 @@ mod tests {
 
     #[test]
     fn hook_that_runs_a_message_keeps_the_stop_an_inspector_set() {
-        let inspector =
-            || ConfigInspector { stop_after_child: true, ..ConfigInspector::new(OpcodeSet::EMPTY) };
+        let inspector = || ConfigInspector {
+            stop_after_child: Some(InstrStop::Revert),
+            ..ConfigInspector::new(OpcodeSet::EMPTY)
+        };
         let (result, _) =
             run_custom_call::<ChildCallFirstConfig<{ op::POP }>>(inspector(), CUSTOM_CALL, &[]);
         assert_eq!(result.stop, InstrStop::Revert);
@@ -1393,11 +1399,21 @@ mod tests {
             run_config_code::<ChildCallFirstConfig<{ op::RETURN }>>(inspector(), code);
         assert_eq!(result.stop, InstrStop::Revert);
         assert_eq!(result.output, Bytes::new());
-        // The stop wins over the failure the hooks return in its place.
-        let (result, _) = run_custom_call::<
-            ChildCallFirstConfig<{ op::POP }, ChildCallFirstOutOfGas>,
-        >(inspector(), CUSTOM_CALL, &[]);
-        assert_eq!(result.stop, InstrStop::Revert);
+        // The stop, successful or not, wins over the failure the hooks return in its place.
+        for stop in [InstrStop::Revert, InstrStop::Stop] {
+            let inspector = || ConfigInspector {
+                stop_after_child: Some(stop),
+                ..ConfigInspector::new(OpcodeSet::EMPTY)
+            };
+            let (result, _) = run_custom_call::<
+                ChildCallFirstConfig<{ op::POP }, ChildCallFirstOutOfGas>,
+            >(inspector(), CUSTOM_CALL, &[]);
+            assert_eq!(result.stop, stop);
+            let (result, _) = run_custom_call::<
+                ChildCallFirstConfig<{ op::STOP }, ChildCallFirstOutOfGas>,
+            >(inspector(), CUSTOM_CALL, &[]);
+            assert_eq!(result.stop, stop);
+        }
     }
 
     #[test]
