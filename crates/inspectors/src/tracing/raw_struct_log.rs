@@ -1083,11 +1083,8 @@ const LONGEST_ERROR_JSON: &[u8] = br#""out of gas: not enough gas for reentrancy
 
 /// A parent can gain a signed state gas cost and an error. Its gas cost can only shrink.
 /// `i64::MIN` takes 20 bytes.
-const MAX_PATCH_GROWTH: u64 = (STATE_GAS_COST_KEY.len()
-    + 20
-    + ERROR_KEY.len()
-    + br#""out of gas: not enough gas for reentrancy sentry""#.len())
-    as u64;
+const MAX_PATCH_GROWTH: u64 =
+    (STATE_GAS_COST_KEY.len() + 20 + ERROR_KEY.len() + LONGEST_ERROR_JSON.len()) as u64;
 
 const RETURN_DATA_KEY: &[u8] = b",\"returnData\":\"";
 
