@@ -591,7 +591,7 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
             if data.continues_stack_section() {
                 // Only the preceding `JUMPI` falls through here, and it kept the section state.
                 let top = self.section_len_offset;
-                self.vstack.extend(top - section.inputs as i32, top + section.max_growth as i32);
+                self.vstack.extend(top - section.inputs as i32, top + section.max_growth);
             } else {
                 self.section_start_bytes = self.stack_bytes.load(&mut self.bcx, "stack_bytes");
                 self.section_start_sp = self.sp_at(self.section_start_bytes);
