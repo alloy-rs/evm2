@@ -39,7 +39,7 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
 }
 
 /// An instruction's logic over the stack slots it reads and writes, for callers that pick
-/// instructions from a table, such as [`OpcodeConfig`](crate::OpcodeConfig).
+/// instructions from a table.
 ///
 /// [`Self::run`] gets the `max(inputs, outputs)` slots the instruction uses, deepest first, in the
 /// stack's own layout: the inputs fill the first `inputs` slots with the top of the stack last,
@@ -65,8 +65,9 @@ pub type RawLogicFn<T> =
     unsafe fn(pc: &mut Pc, state: &mut InterpreterState<'_, '_, T>, slots: &mut [Word]) -> Result;
 
 impl<T: EvmTypesHost> RawLogic<T> {
-    /// Returns the logic of `I` with hooks `H`.
+    /// Returns the logic of `I` with hooks `H`. `I` must have automatic stack handling.
     pub const fn new<I: Hookable<T>, H: Hooks<T, I::Base>>() -> Self {
+        assert!(I::Inputs::LEN <= u8::MAX as usize && I::Outputs::LEN <= u8::MAX as usize);
         Self {
             inputs: I::Inputs::LEN as u8,
             outputs: I::Outputs::LEN as u8,
@@ -133,9 +134,9 @@ pub fn execute_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
     let outputs = I::logic_hooked::<H>(&mut cx, inputs)?;
     // The outputs are usually in general-purpose registers, so write them with whole-word stores
     // as instructions do.
-    for (i, output) in outputs.as_ref().iter().enumerate() {
+    for i in 0..I::Outputs::LEN {
         // SAFETY: The stack has room for the outputs.
-        unsafe { (*slots.add(I::Outputs::LEN - 1 - i)).write(*output) };
+        unsafe { (*slots.add(I::Outputs::LEN - 1 - i)).write(outputs.as_ref()[i]) };
     }
     Ok(())
 }

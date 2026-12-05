@@ -57,17 +57,10 @@ use syn::{
 ///
 /// ## Logic and hooks
 ///
-/// Besides the stack handler, the generated type implements `evm2::interpreter::Hookable`, so
-/// `evm2::interpreter::Hooked` can wrap it with hooks. An instruction with automatic stack handling
-/// also implements `evm2::interpreter::InstructionLogic`: its logic runs on plain words, for other
-/// instructions to reuse, and `Instruction::LOGIC` holds the same logic over stack slots for
-/// tables. Inside the logic, `out.write(x)` and `out.write_u64(x)` are plain assignments. See
-/// `evm2::interpreter::logic`.
-///
-/// The hooks of `evm2::interpreter::Hooks` that see values off the stack run in helpers that take
-/// a `HookPoints` type parameter. `hook!()` in the body names that type: it runs the hooks on the
-/// hooked path and nothing in the stack handler, as in `sstore_inner::<_, hook!()>(cx.gas,
-/// cx.state, key, value)`.
+/// The generated type also implements `evm2::interpreter::Hookable` and, with automatic stack
+/// handling, `evm2::interpreter::InstructionLogic`; see `evm2::interpreter::logic`. `hook!()` in a
+/// body names the hook points type that helpers such as `sstore_inner::<_, hook!()>` take: the
+/// hooks on the hooked path, and nothing in the stack handler.
 ///
 /// ## Examples
 ///
@@ -403,9 +396,10 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             <Self as evm2::interpreter::Hookable<#evm_types>>::Base,
         >
     };
-    let hookable = if instruction_attrs.no_stack_preamble {
-        // A body without hook points runs the same with hooks, so call the stack handler.
-        let run_body = if has_hooks {
+    let (hookable, logic, logic_const) = if instruction_attrs.no_stack_preamble {
+        // A body without hook points runs the same with hooks, so call the stack handler, unless
+        // it would access the split-off gas through the state.
+        let run_body = if has_hooks || instruction_attrs.dynamic_gas {
             quote! {
                 (|| -> evm2::interpreter::Result {
                     #hooked_cx_setup
@@ -421,7 +415,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 )?;
             }
         };
-        quote! {
+        let hookable = quote! {
             type Inputs = [evm2::interpreter::Word; 0];
             type Outputs = [evm2::interpreter::Word; 0];
             type Base = Self;
@@ -459,12 +453,13 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             ) -> evm2::interpreter::Result<Self::Outputs> {
                 unreachable!("`no_stack_preamble` instructions have no logic")
             }
-        }
+        };
+        (hookable, None, None)
     } else {
         let (input_count, output_count) = (inputs.len(), outputs.len());
         let slot_count = input_count.max(output_count);
         let stack_bindings = stack_bindings(&inputs, &outputs);
-        quote! {
+        let hookable = quote! {
             type Inputs = [evm2::interpreter::Word; #input_count];
             type Outputs = [evm2::interpreter::Word; #output_count];
             type Base = Self;
@@ -498,23 +493,20 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                     },
                 )
             }
-        }
-    };
-    let logic = (!instruction_attrs.no_stack_preamble).then(|| {
-        quote! {
+        };
+        let logic = quote! {
             impl #struct_generics evm2::interpreter::InstructionLogic<#evm_types>
                 for #ident #type_generics
             #where_clause
             {
             }
-        }
-    });
-    let logic_const = (!instruction_attrs.no_stack_preamble).then(|| {
-        quote! {
+        };
+        let logic_const = quote! {
             const LOGIC: Option<evm2::interpreter::private::RawLogic<#evm_types>> =
                 Some(evm2::interpreter::private::RawLogic::new::<Self, ()>());
-        }
-    });
+        };
+        (hookable, Some(logic), Some(logic_const))
+    };
     quote! {
         #(#fn_attrs)*
         #[allow(non_camel_case_types)]

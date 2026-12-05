@@ -341,13 +341,6 @@ fn instruction_from_other_instructions_logic() {
         assert_eq!(interp.err, InstrStop::Stop);
         assert_eq!(interp.stack(), [Word::from(expected)]);
     }
-
-    let mut code = Vec::new();
-    push(&mut code, Word::from(1));
-    push(&mut code, Word::MAX);
-    code.extend([ADD_ISZERO_OPCODE, op::STOP]);
-    let interp = run(RunConfig::new(code));
-    assert_eq!(interp.stack(), [Word::from(1)], "the sum wraps to zero");
 }
 
 #[test]

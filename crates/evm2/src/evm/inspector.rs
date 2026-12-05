@@ -467,7 +467,7 @@ mod tests {
         interpreter::{
             Gas, GasTracker, Hookable, Hooked, Hooks, Host, InstrStop, Interpreter,
             InterpreterState, Message, MessageExt, MessageInput, MessageKind, MessageResult,
-            MessageResultExt, Word, instructions as instr, op,
+            MessageResultExt, Word, instructions as instr, op, private::Instruction,
         },
         registry::TxRegistry,
         test_utils::{
