@@ -1,0 +1,16 @@
+{
+  "description": "CREATE step cost with forwarded gas: success, init code out of gas, too little balance, nonce overflow and out of gas at the opcode, before and after EIP-150.",
+  "forks": [
+    "Homestead",
+    "EIP150",
+    "London",
+    "Cancun",
+    "Prague",
+    "Amsterdam"
+  ],
+  "tracers": [
+    "result",
+    "jsonl",
+    "structlog"
+  ]
+}
