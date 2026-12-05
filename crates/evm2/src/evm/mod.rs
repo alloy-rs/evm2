@@ -2583,9 +2583,12 @@ mod tests {
     const HOOK_CALLER: Address = Address::with_last_byte(0x61);
     const HOOK_FAILED: Address = Address::with_last_byte(0x62);
     const HOOK_REFUSED: Address = Address::with_last_byte(0x63);
+    const HOOK_HALTED: Address = Address::with_last_byte(0x64);
+    const HOOK_ABORTED: Address = Address::with_last_byte(0x65);
 
     /// Records message hook calls. `message_start` refuses every message to [`HOOK_REFUSED`] and
-    /// `message_end` fails every successful message to [`HOOK_FAILED`].
+    /// aborts every message to [`HOOK_ABORTED`]. `message_end` reverts every successful message to
+    /// [`HOOK_FAILED`] and halts every successful message to [`HOOK_HALTED`].
     struct MessageHookTestTypes;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -2617,7 +2620,11 @@ mod tests {
                 checkpoint: checkpoint.journal_len(),
                 setup_writes,
             });
-            Ok((message.destination == HOOK_REFUSED).then_some(InstrStop::Revert))
+            match message.destination {
+                HOOK_REFUSED => Ok(Some(InstrStop::Revert)),
+                HOOK_ABORTED => Err(ExecutionError::Fatal("aborted".into())),
+                _ => Ok(None),
+            }
         }
 
         fn message_end(
@@ -2628,8 +2635,14 @@ mod tests {
         ) -> Result<Option<InstrStop>, ExecutionError> {
             host.ext_mut()
                 .push(HookEvent::End { destination: message.destination, stop: result.stop });
-            Ok((message.destination == HOOK_FAILED && result.stop.is_success())
-                .then_some(InstrStop::Revert))
+            if !result.stop.is_success() {
+                return Ok(None);
+            }
+            Ok(match message.destination {
+                HOOK_FAILED => Some(InstrStop::Revert),
+                HOOK_HALTED => Some(InstrStop::OutOfGas),
+                _ => None,
+            })
         }
     }
 
@@ -2775,6 +2788,104 @@ mod tests {
 
         assert_eq!(result.stop, InstrStop::Revert);
         assert_eq!(result.gas.remaining(), 30_000, "a refused message returns all its gas");
+    }
+
+    /// Runs `code` at `destination`, whose slot 1 holds 7, as a top-level message.
+    fn run_hooked_message(
+        destination: Address,
+        code: &[u8],
+    ) -> (Evm<'static, MessageHookTestTypes>, MessageResult<MessageHookTestTypes>) {
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(&destination, AccountInfo::default().with_nonce(1));
+        database.insert_account_storage(&destination, &Word::ONE, &Word::from(7));
+        let mut evm = message_hook_evm(database, PrecompileMap::new());
+        let mut message = MessageExt {
+            destination,
+            code: Bytecode::new_legacy(Bytes::copy_from_slice(code)),
+            gas_limit: 100_000,
+            ..Default::default()
+        };
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        (evm, result)
+    }
+
+    #[test]
+    fn message_end_hook_settles_gas_for_the_stop_it_returns() {
+        // Clears slot 1, which earns a refund.
+        let code = [op::PUSH1, 0, op::PUSH1, 1, op::SSTORE, op::STOP];
+        let (_, succeeded) = run_hooked_message(HOOK_CALLER, &code);
+        assert_eq!(succeeded.stop, InstrStop::Stop);
+        assert!(succeeded.gas.refunded() > 0);
+
+        let (mut evm, reverted) = run_hooked_message(HOOK_FAILED, &code);
+        assert_eq!(reverted.stop, InstrStop::Revert);
+        assert_eq!(
+            reverted.gas.remaining(),
+            succeeded.gas.remaining(),
+            "a revert keeps unused gas"
+        );
+        assert_eq!(reverted.gas.refunded(), 0);
+        assert_eq!(
+            evm.state.storage_slot_untracked(&HOOK_FAILED, &Word::ONE).unwrap(),
+            Word::from(7)
+        );
+
+        let (_, halted) = run_hooked_message(HOOK_HALTED, &code);
+        assert_eq!(halted.stop, InstrStop::OutOfGas);
+        assert_eq!(halted.gas.remaining(), 0, "a halt consumes all gas");
+        assert_eq!(halted.gas.refunded(), 0);
+    }
+
+    #[test]
+    fn message_start_hook_error_aborts_without_message_end() {
+        let mut evm = message_hook_evm(InMemoryDB::default(), PrecompileMap::new());
+        let mut message = MessageExt {
+            destination: HOOK_ABORTED,
+            code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+            gas_limit: 30_000,
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message);
+
+        assert!(matches!(result, Err(ExecutionError::Fatal(_))), "{result:?}");
+        let events = core::mem::take(evm.ext_mut());
+        let [HookEvent::Start { destination: HOOK_ABORTED, .. }] = events.as_slice() else {
+            panic!("unexpected hook calls: {events:?}");
+        };
+    }
+
+    #[test]
+    fn inspector_call_end_sees_the_message_end_hook_result() {
+        #[derive(Default)]
+        struct StopInspector(Vec<InstrStop>);
+
+        impl Inspector<MessageHookTestTypes> for StopInspector {
+            fn call_end(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, MessageHookTestTypes>,
+                _message: &Message<MessageHookTestTypes>,
+                result: &mut MessageResult<MessageHookTestTypes>,
+            ) {
+                self.0.push(result.stop);
+            }
+        }
+
+        let mut evm = message_hook_evm(InMemoryDB::default(), PrecompileMap::new());
+        evm.set_inspector(StopInspector::default());
+        let mut message = MessageExt {
+            destination: HOOK_FAILED,
+            code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+            gas_limit: 30_000,
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Revert);
+        let inspector = evm.clear_inspector_as::<StopInspector>().unwrap();
+        assert_eq!(inspector.0, [InstrStop::Revert]);
+        assert_one_failed_message(&mut evm, InstrStop::Stop);
     }
 
     #[test]
