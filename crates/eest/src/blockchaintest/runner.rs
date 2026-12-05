@@ -2,7 +2,7 @@ use super::{
     env::blockchain_test_roots,
     execute::{ExecuteConfig, ExecutionMode, execute_test_suite},
 };
-use crate::harness::{TestSuite, contains_any, run_json_harnesses};
+use crate::harness::{TestSuite, contains_any, run_json_harnesses, suffixed_roots};
 #[cfg(feature = "jit")]
 use crate::{
     blockchaintest::execute::execute_test_suites, execution::CompiledMode, harness::compiled_roots,
@@ -21,7 +21,7 @@ pub fn run() -> ExitCode {
 pub(crate) fn suites() -> Vec<TestSuite> {
     #[cfg(feature = "jit")]
     {
-        let mut suites = vec![suite()];
+        let mut suites = vec![suite(), superinstructions_suite()];
         suites.push(TestSuite {
             name: "blockchain_tests::jit",
             roots: compiled_roots(blockchain_test_roots(), CompiledMode::Jit),
@@ -43,7 +43,19 @@ pub(crate) fn suites() -> Vec<TestSuite> {
 
     #[cfg(not(feature = "jit"))]
     {
-        vec![suite()]
+        vec![suite(), superinstructions_suite()]
+    }
+}
+
+/// Runs every fixture with each bytecode on its copy with superinstructions from the first entry.
+fn superinstructions_suite() -> TestSuite {
+    TestSuite {
+        name: "blockchain_tests::superinstructions",
+        roots: suffixed_roots(blockchain_test_roots(), "superinstructions"),
+        should_descend,
+        should_ignore,
+        run_file: run_file_superinstructions,
+        run_files: None,
     }
 }
 
@@ -60,6 +72,10 @@ pub(crate) fn suite() -> TestSuite {
 
 fn run_file(path: PathBuf) -> Result<(), Failed> {
     run_file_with_mode(path, ExecutionMode::Interpreter)
+}
+
+fn run_file_superinstructions(path: PathBuf) -> Result<(), Failed> {
+    run_file_with_mode(path, ExecutionMode::Superinstructions)
 }
 
 fn run_file_with_mode(path: PathBuf, mode: ExecutionMode) -> Result<(), Failed> {

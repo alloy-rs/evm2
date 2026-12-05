@@ -5,6 +5,7 @@ use crate::{
         InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result,
         gas::RemainingGas,
         private::{InstructionFlags, InstructionImplFn},
+        sx,
     },
 };
 use core::hint::cold_path;
@@ -60,6 +61,15 @@ extern_table! {
         let instr: InstructionImplFn<T> = instruction.instr;
         let dynamic_gas = instruction.flags.contains(InstructionFlags::DYNAMIC_GAS);
         let hooked = instruction.flags.contains(InstructionFlags::HOOKED);
+        if instruction.flags.contains(InstructionFlags::SUPERINSTRUCTION)
+            && !sx::admits::<T, C>(OP, stack.len(), remaining_gas.get())
+        {
+            cold_path();
+            // SAFETY: `instructions` is a pointer to a `TailInstrTable`.
+            let instructions_t = unsafe { &*instructions.cast::<TailInstrTable<T>>() };
+            let first = instructions_t[sx::first_op(OP) as usize];
+            tail_return!(first(pc, stack, remaining_gas, state, instructions));
+        }
         if M::INSPECT {
             // Handlers that skip the hooks keep the gas in a register.
             state.gas_mut().set_remaining(remaining_gas.get());
@@ -105,7 +115,9 @@ extern_table! {
             }
             tail_return!(tail_call_restore(pc, stack, remaining_gas, state, instructions));
         }
-        super::inc_pc(&mut pc, OP);
+        if !instruction.flags.contains(InstructionFlags::SETS_PC) {
+            super::inc_pc(&mut pc, OP);
+        }
         if hooked {
             state.note_inspector_config_change();
             if !M::INSPECT && state.reload_requested() {

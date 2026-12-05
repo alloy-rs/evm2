@@ -1,13 +1,28 @@
 //! evm2 JIT interpreter dispatch helpers.
 
-use crate::runtime::{JitBackend, LookupDecision, RuntimeCacheKey};
+use crate::runtime::{CompileStatus, CompiledProgram, JitBackend, RuntimeCacheKey};
 use evm2::{
-    EvmTypesHost, ExecutionConfig, InterpreterRunner,
+    EvmTypesHost, ExecutionConfig, InterpreterRunner, SpecId,
+    bytecode::Bytecode,
     interpreter::{Host, InstrStop, Interpreter},
+    tier::{BytecodeTier, CompileState, CompiledCode, TierConfig},
 };
 use evm2_jit_context::can_run_compiled;
+use std::{
+    any::Any,
+    sync::{Arc, atomic::Ordering},
+};
 
-/// External interpreter runner backed by [`JitBackend`].
+/// External interpreter runner backed by [`JitBackend`], which runs compiled code.
+///
+/// A frame of bytecode that holds compiled code of this backend calls it. Other frames return to
+/// the interpreter without hashing the code or reading the resident map, unless compiled code
+/// applies to them: the [`TierConfig`] of the host enables it, the code fits its
+/// length limit, and its hotness reached the compile threshold. Then the first frame of each
+/// bytecode instance reads the backend by code hash, and a bytecode that has no compiled code
+/// asks the backend to compile it.
+///
+/// Bytecode keeps the compiled code it received until it drops, even after the backend evicts it.
 #[derive(Clone, Debug)]
 pub struct JitInterpreterRunner {
     backend: JitBackend,
@@ -16,14 +31,8 @@ pub struct JitInterpreterRunner {
 impl JitInterpreterRunner {
     /// Creates a runner from a JIT backend.
     #[inline]
-    pub const fn new(backend: JitBackend) -> Self {
+    pub(crate) const fn new(backend: JitBackend) -> Self {
         Self { backend }
-    }
-
-    /// Returns the JIT backend.
-    #[inline]
-    pub const fn backend(&self) -> &JitBackend {
-        &self.backend
     }
 }
 
@@ -47,6 +56,11 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for JitInterpreterRunner {
     fn supports(&self, config: &ExecutionConfig<T>) -> bool {
         self.backend.supports_host::<T>(config)
     }
+
+    #[inline]
+    fn tier_config(&self) -> Option<TierConfig> {
+        Some(*self.backend.tier_config())
+    }
 }
 
 /// Attempts to execute `interpreter` through a compiled evm2-compatible program.
@@ -57,8 +71,9 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for JitInterpreterRunner {
 /// Checks on every call that the backend supports the host's gas schedule and opcode table, and
 /// counts a rejected host as a fallback each time without logging it.
 /// [`InterpreterRunner::supports`] does that check once per runner or config change instead.
+#[cfg(test)]
 #[inline]
-pub fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
+pub(crate) fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
     backend: &JitBackend,
     interpreter: &mut Interpreter<'frame, 'host, T>,
     host: &mut T::Host<'host>,
@@ -73,40 +88,183 @@ pub fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
     run_supported(backend, interpreter, host)
 }
 
-/// Like [`run_interpreter`], for a host whose execution config the backend already supports.
+/// Like `run_interpreter`, for a host whose execution config the backend already supports.
 #[inline]
 fn run_supported<'frame, 'host, T: EvmTypesHost>(
     backend: &JitBackend,
     interpreter: &mut Interpreter<'frame, 'host, T>,
     host: &mut T::Host<'host>,
 ) -> Option<InstrStop> {
-    // Disabled runners must not hash code merely to discover that lookup is unavailable.
+    // A disabled backend neither runs code nor hashes any.
     if !backend.enabled() {
         return None;
     }
+    let bytecode = interpreter.active_bytecode();
+    // Empty bytecode and delegation designators never tier up.
+    let tier = bytecode.tier()?;
+    let spec_id = host.execution_config().base_spec_id();
+    if let Some(code) = tier.compiled()
+        && code.owner() == backend.owner()
+        && code.spec() == spec_id
+        && let Some(program) = code.program().downcast_ref::<CompiledProgram>()
+    {
+        return run_program(backend, program, interpreter, host);
+    }
+    let program =
+        request_program(backend, host.execution_config(), bytecode, tier, spec_id, interpreter)?;
+    // A bytecode that holds the code of another backend or spec keeps it, and the frame runs
+    // `program` without storing it.
+    if tier.compiled().is_none() {
+        fill_slot(backend, tier, &program, spec_id);
+    }
+    run_program(backend, &program, interpreter, host)
+}
+
+/// Returns the compiled program for a frame that has none in its bytecode, asking for it if the
+/// bytecode is hot, or `None` to run the frame in the interpreter.
+#[cold]
+#[inline(never)]
+fn request_program<T: EvmTypesHost>(
+    backend: &JitBackend,
+    config: &ExecutionConfig<T>,
+    bytecode: &Bytecode,
+    tier: &BytecodeTier,
+    spec_id: SpecId,
+    interpreter: &Interpreter<'_, '_, T>,
+) -> Option<Arc<CompiledProgram>> {
+    let tier_config = config.tier_config();
+    let len = bytecode.len();
+    if !tier_config.compile_applies(len) || tier.hotness() < tier_config.compile_threshold_for(len)
+    {
+        return None;
+    }
+    if tier.compile_state() == CompileState::Failed {
+        backend.count_interpreter_fallback();
+        return None;
+    }
+    // Compiled code cannot run this frame, such as one with more gas than a compiled program holds,
+    // so the bytecode is not compiled for it.
     if !can_run_compiled(interpreter) {
         backend.count_interpreter_fallback();
         return None;
     }
-    let decision =
-        backend.lookup_with_key(interpreter.active_bytecode().into(), || RuntimeCacheKey {
-            code_hash: interpreter.original_bytecode_hash(),
-            spec_id: host.execution_config().base_spec_id(),
-        });
-
-    let program = match decision {
-        LookupDecision::Compiled(program) => program,
-        LookupDecision::Unavailable(_) => return None,
+    // The runtime may have a tighter limit than the host's.
+    if !backend.tier_config().compile_fits(len) {
+        tier.set_compile_state(CompileState::Failed);
+        backend.count_interpreter_fallback();
+        return None;
+    }
+    let key = RuntimeCacheKey { code_hash: interpreter.original_bytecode_hash(), spec_id };
+    let blocking = backend.tier_config().is_blocking();
+    let mut status = backend.status(&key);
+    // A frame that waits joins the compilation that is under way. If it ends without a program that
+    // failed, the bytecode does not ask again. One that timed out or was dropped for a full queue
+    // left nothing to run for this frame only, and the next one asks again.
+    if blocking && matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
+        if let Err(error) = backend.compile_jit_sync(key, bytecode.original_bytes()) {
+            warn!(code_hash = %key.code_hash, %error, "blocking compilation did not complete");
+        }
+        status = backend.status(&key);
+        if matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
+            tier.set_compile_state(CompileState::Idle);
+            backend.count_interpreter_fallback();
+            return None;
+        }
+    }
+    let program = match status {
+        CompileStatus::Ready(program) => {
+            tier.set_compile_state(CompileState::Idle);
+            Some(program)
+        }
+        CompileStatus::Failed => {
+            tier.set_compile_state(CompileState::Failed);
+            None
+        }
+        CompileStatus::Pending => {
+            tier.set_compile_state(CompileState::Requested);
+            None
+        }
+        // The backend forgot the request this bytecode awaits: ask again at the next frame.
+        CompileStatus::Absent if tier.compile_state() == CompileState::Requested => {
+            tier.set_compile_state(CompileState::Idle);
+            None
+        }
+        CompileStatus::Absent => {
+            if tier.request_compile() && !backend.compile_jit(key, bytecode.original_bytes()) {
+                // The request did not reach the backend: the next frame asks again.
+                tier.set_compile_state(CompileState::Idle);
+            }
+            None
+        }
     };
+    if program.is_none() {
+        backend.count_interpreter_fallback();
+    }
+    program
+}
 
+/// Stores `program` as the compiled code of the bytecode that `tier` belongs to.
+#[inline(never)]
+fn fill_slot(
+    backend: &JitBackend,
+    tier: &BytecodeTier,
+    program: &Arc<CompiledProgram>,
+    spec_id: SpecId,
+) {
+    tier.set_compiled(CompiledCode::new(
+        backend.owner(),
+        spec_id,
+        Arc::clone(program) as Arc<dyn Any + Send + Sync>,
+    ));
+}
+
+/// Runs `program` on the frame, or returns `None` if compiled code cannot run it.
+#[inline(always)]
+fn run_program<'frame, 'host, T: EvmTypesHost>(
+    backend: &JitBackend,
+    program: &CompiledProgram,
+    interpreter: &mut Interpreter<'frame, 'host, T>,
+    host: &mut T::Host<'host>,
+) -> Option<InstrStop> {
+    if !can_run_compiled(interpreter) {
+        backend.count_interpreter_fallback();
+        return None;
+    }
+    // A program that runs keeps its epoch current, at one write per program per sweep.
+    let epoch = backend.epoch();
+    if program.last_used.load(Ordering::Relaxed) != epoch {
+        program.last_used.store(epoch, Ordering::Relaxed);
+    }
+    backend.count_compiled_run();
     interpreter.prepare_run(host);
+    // SAFETY: The program is alive for the call, `can_run_compiled` holds, and the caller checked
+    // the host type.
     Some(unsafe { program.func.call_with_interpreter(interpreter) })
+}
+
+/// A runner that runs nothing and applies a tier config to the EVM it is set on.
+#[cfg(test)]
+#[derive(Debug)]
+struct Tier(TierConfig);
+
+#[cfg(test)]
+impl<T: EvmTypesHost> InterpreterRunner<T> for Tier {
+    fn run<'frame, 'host>(
+        &self,
+        _interpreter: &mut Interpreter<'frame, 'host, T>,
+        _host: &mut T::Host<'host>,
+    ) -> Option<InstrStop> {
+        None
+    }
+
+    fn tier_config(&self) -> Option<TierConfig> {
+        Some(self.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::RuntimeConfig;
     use alloy_primitives::Bytes;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles, SpecId,
@@ -114,11 +272,13 @@ mod tests {
         env::BlockEnvExt,
         ethereum::ethereum_tx_registry,
         evm::EmptyDB,
-        interpreter::{MessageExt, MessageKind, op},
+        interpreter::{MessageExt, op},
+        tier::TierConfig,
     };
 
+    use crate::runtime::BackendConfig;
     #[cfg(feature = "llvm")]
-    use crate::runtime::LookupRequest;
+    use crate::runtime::RuntimeConfig;
     #[cfg(feature = "llvm")]
     use alloy_primitives::{Address, hex};
     #[cfg(feature = "llvm")]
@@ -127,7 +287,7 @@ mod tests {
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnv,
         evm::{AccountInfo, InMemoryDB, JournalEntry},
-        interpreter::{Host, Word},
+        interpreter::{Host, MessageKind, Word},
         utils::address_to_word,
         version::GasId,
     };
@@ -138,8 +298,11 @@ mod tests {
 
     #[cfg(feature = "llvm")]
     pub(super) fn blocking_backend() -> JitBackend {
-        JitBackend::new(RuntimeConfig { enabled: true, blocking: true, ..RuntimeConfig::default() })
-            .unwrap()
+        JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
+            ..BackendConfig::default()
+        })
+        .unwrap()
     }
 
     /// Runs `code` under `version` over `spec`, returning the stop reason, output, and gas spent.
@@ -152,11 +315,10 @@ mod tests {
         gas_limit: u64,
         with_jit: bool,
     ) -> (InstrStop, Bytes, u64) {
-        let backend = JitBackend::new(RuntimeConfig {
-            enabled: true,
-            blocking: true,
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..RuntimeConfig::default()
+            ..BackendConfig::default()
         })
         .unwrap();
         let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
@@ -167,6 +329,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         let message = MessageExt {
             gas_limit,
             code: Bytecode::new_legacy(Bytes::copy_from_slice(code)),
@@ -286,38 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn ineligible_initcode_falls_back_without_hashing() {
-        let backend =
-            JitBackend::new(RuntimeConfig { enabled: true, ..Default::default() }).unwrap();
-        let runner = JitInterpreterRunner::new(backend);
-        let mut host = Evm::<BaseEvmTypes>::new(
-            SpecId::LONDON,
-            BlockEnvExt::default(),
-            ethereum_tx_registry(SpecId::LONDON),
-            EmptyDB::default(),
-            Precompiles::base(SpecId::LONDON),
-        );
-        for kind in [MessageKind::Create, MessageKind::Create2] {
-            let message = MessageExt {
-                kind,
-                gas_limit: 1_000_000,
-                code: Bytecode::new_legacy(Bytes::from(vec![op::STOP; 24 * 1024 + 1])),
-                ..Default::default()
-            };
-            // Debug exposes the hash cache without initializing it.
-            let before = format!("{:?}", message.code);
-            let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
-            assert_eq!(
-                InterpreterRunner::<BaseEvmTypes>::run(&runner, &mut interpreter, &mut host),
-                None
-            );
-            assert!(before == format!("{:?}", message.code), "ineligible initcode was hashed");
-            assert_eq!(interpreter.run(&mut host).unwrap(), InstrStop::Stop);
-            assert_eq!(interpreter.gas().spent(), 0);
-        }
-    }
-
-    #[test]
     fn disabled_backend_falls_back_to_interpreter() {
         let message = MessageExt {
             gas_limit: 1_000_000,
@@ -332,8 +463,16 @@ mod tests {
             EmptyDB::default(),
             Precompiles::base(SpecId::CANCUN),
         );
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
 
-        assert_eq!(run_interpreter(&JitBackend::disabled(), &mut interpreter, &mut host), None);
+        assert_eq!(
+            run_interpreter(
+                &JitBackend::from_config(BackendConfig::default()).unwrap(),
+                &mut interpreter,
+                &mut host
+            ),
+            None
+        );
     }
 
     #[test]
@@ -352,10 +491,13 @@ mod tests {
             EmptyDB::default(),
             Precompiles::base(SpecId::CANCUN),
         );
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
 
         let backend = blocking_backend();
         assert_eq!(run_interpreter(&backend, &mut interpreter, &mut host), None);
         assert_eq!(backend.stats().interpreter_fallbacks, 1);
+        // The frame is no reason to compile the bytecode.
+        assert_eq!(backend.stats().compilations_dispatched, 0);
     }
 
     #[test]
@@ -364,7 +506,7 @@ mod tests {
         let spec = SpecId::CANCUN;
         let mut version = Version::new(spec);
         version.gas_params.set(GasId::SstoreStatic, 800);
-        let host = Evm::<BaseEvmTypes>::new_with_execution_config(
+        let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
             ExecutionConfig::for_spec_and_version(spec, version),
             spec,
             BlockEnv::<BaseEvmTypes>::default(),
@@ -372,30 +514,68 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         let supports = |backend: &JitBackend| {
-            InterpreterRunner::<BaseEvmTypes>::supports(
-                &JitInterpreterRunner::new(backend.clone()),
-                host.execution_config(),
-            )
+            InterpreterRunner::<BaseEvmTypes>::supports(&backend.runner(), host.execution_config())
         };
 
         let base = blocking_backend();
         assert!(!supports(&base));
         assert_eq!(base.stats().interpreter_fallbacks, 1);
 
-        let matching = JitBackend::new(RuntimeConfig {
-            enabled: true,
-            blocking: true,
+        let matching = JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..RuntimeConfig::default()
+            ..BackendConfig::default()
         })
         .unwrap();
         assert!(supports(&matching));
         assert_eq!(matching.stats().interpreter_fallbacks, 0);
 
-        let disabled = JitBackend::disabled();
+        let disabled = JitBackend::from_config(BackendConfig::default()).unwrap();
         assert!(!supports(&disabled));
         assert_eq!(disabled.stats().interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "llvm")]
+    fn new_follows_the_gas_schedule_of_the_execution_config() {
+        let exec = |spec: SpecId, version: Version| {
+            ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(spec, version)
+        };
+        let base = exec(SpecId::CANCUN, Version::new(SpecId::CANCUN));
+        let mut version = Version::new(SpecId::CANCUN);
+        version.gas_params.set(GasId::SstoreStatic, 800);
+        let custom = exec(SpecId::CANCUN, version);
+        let backend = |exec: &ExecutionConfig<BaseEvmTypes>| {
+            let config = RuntimeConfig { tier: TierConfig::eager(), ..Default::default() };
+            JitBackend::new(config, exec).unwrap()
+        };
+        let supports = |backend: &JitBackend, exec: &ExecutionConfig<BaseEvmTypes>| {
+            InterpreterRunner::<BaseEvmTypes>::supports(&backend.runner(), exec)
+        };
+
+        let (from_base, from_custom) = (backend(&base), backend(&custom));
+        assert!(supports(&from_base, &base));
+        assert!(!supports(&from_base, &custom));
+        assert!(supports(&from_custom, &custom));
+        assert!(!supports(&from_custom, &base));
+        // The base schedule of every spec is the same host.
+        let prague = exec(SpecId::PRAGUE, Version::new(SpecId::PRAGUE));
+        assert!(supports(&from_base, &prague));
+        assert!(!supports(&from_custom, &prague));
+
+        // The runner brings the tier config of its backend to the EVM it is set on.
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            EmptyDB::default(),
+            Precompiles::base(SpecId::CANCUN),
+        );
+        assert_eq!(evm.execution_config().tier_config(), &TierConfig::default());
+        evm.set_interpreter_runner(from_base.runner());
+        assert_eq!(evm.execution_config().tier_config(), &TierConfig::eager());
     }
 
     #[test]
@@ -418,7 +598,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         // The call output overwrites the word stored before it.
         let mut code = vec![op::PUSH1, 0x69, op::PUSH0, op::MSTORE];
         code.extend([op::PUSH1, 0x20, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0]);
@@ -464,7 +644,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         let code = [
             op::PUSH10,
             0x60,
@@ -534,7 +714,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         let code = vec![
             op::PUSH1,
             0x20,
@@ -603,7 +783,7 @@ mod tests {
             database,
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+        host.set_interpreter_runner(backend.runner());
         let code = vec![
             op::PUSH1,
             0x69,
@@ -680,11 +860,12 @@ mod tests {
                 database,
                 Precompiles::base(SpecId::CANCUN),
             );
+            host.set_interpreter_runner(Tier(TierConfig::eager()));
             host.tx_env_mut().gas_price = Word::from(10);
             host.state_mut().prewarm(&caller);
             host.state_mut().prewarm(&outer);
             if with_jit {
-                host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+                host.set_interpreter_runner(backend.runner());
             }
             let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
             let stop = if with_jit {
@@ -763,11 +944,12 @@ mod tests {
                         database,
                         Precompiles::base(SpecId::PRAGUE),
                     );
+                    host.set_interpreter_runner(Tier(TierConfig::eager()));
                     host.warm_precompiles();
                     host.state_mut().prewarm(&caller);
                     host.state_mut().prewarm(&parent);
                     if with_jit {
-                        host.set_interpreter_runner(JitInterpreterRunner::new(blocking_backend()));
+                        host.set_interpreter_runner(blocking_backend().runner());
                     }
                     Host::execute_message(&mut host, &mut message.clone()).unwrap()
                 };
@@ -815,11 +997,10 @@ mod tests {
         let spec = SpecId::CANCUN;
         let mut version = Version::new(spec);
         version.gas_params.set(GasId::ExpByte, u32::MAX);
-        let backend = JitBackend::new(RuntimeConfig {
-            enabled: true,
-            blocking: true,
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..RuntimeConfig::default()
+            ..BackendConfig::default()
         })
         .unwrap();
         let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
@@ -830,6 +1011,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         // `0 ** (2^256 - 1)`: the exponent's 32 bytes cost more than `u32::MAX` gas in one section.
         let mut code = vec![op::PUSH32];
         code.extend([0xff; 32]);
@@ -903,13 +1085,9 @@ mod tests {
                 };
                 code.extend([op::PUSH0, op::MSTORE, op::PUSH1, 32, op::PUSH0, op::RETURN]);
                 let code = Bytecode::new_legacy(code.into());
-                assert!(matches!(
-                    backend.lookup(LookupRequest {
-                        key: RuntimeCacheKey { code_hash: code.hash_slow(), spec_id: spec },
-                        code: (&code).into(),
-                    }),
-                    LookupDecision::Compiled(_)
-                ));
+                let key = RuntimeCacheKey { code_hash: code.hash_slow(), spec_id: spec };
+                backend.compile_jit_sync(key, code.original_bytes()).unwrap();
+                assert!(matches!(backend.status(&key), CompileStatus::Ready(_)));
                 for (initial_call_depth, descendants) in [0, 7, u16::MAX - CALL_DEPTH_LIMIT - 1]
                     .into_iter()
                     .flat_map(|depth| [(depth, 1023), (depth, 1024)])
@@ -926,9 +1104,10 @@ mod tests {
                             database,
                             Precompiles::base(spec),
                         );
+                        host.set_interpreter_runner(Tier(TierConfig::eager()));
                         host.set_initial_call_depth(initial_call_depth);
                         if with_jit {
-                            host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+                            host.set_interpreter_runner(backend.runner());
                         }
                         let mut message = MessageExt {
                             depth: initial_call_depth + descendants,
@@ -981,9 +1160,318 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "llvm"))]
+mod slot_tests {
+    use super::{tests::blocking_backend, *};
+    use crate::runtime::BackendConfig;
+    use alloy_primitives::Bytes;
+    use evm2::{
+        BaseEvmTypes, Evm, Precompiles,
+        env::BlockEnvExt,
+        ethereum::ethereum_tx_registry,
+        evm::EmptyDB,
+        interpreter::{MessageExt, op},
+        tier::{CompileMode, TierConfig},
+    };
+    use std::time::{Duration, Instant};
+
+    const RET42: &[u8] =
+        &[op::PUSH1, 0x42, op::PUSH0, op::MSTORE, op::PUSH1, 0x20, op::PUSH0, op::RETURN];
+
+    fn bytecode_tier(code: &Bytecode) -> &BytecodeTier {
+        code.tier().unwrap()
+    }
+
+    fn host(spec: SpecId, tier: TierConfig) -> Evm<'static, BaseEvmTypes> {
+        let mut host = Evm::<BaseEvmTypes>::new(
+            spec,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(spec),
+            EmptyDB::default(),
+            Precompiles::base(spec),
+        );
+        host.set_interpreter_runner(Tier(tier));
+        host
+    }
+
+    fn code() -> Bytecode {
+        Bytecode::new_legacy(Bytes::from_static(RET42))
+    }
+
+    fn run_frame(
+        backend: &JitBackend,
+        host: &mut Evm<'static, BaseEvmTypes>,
+        code: &Bytecode,
+    ) -> Option<InstrStop> {
+        let message = MessageExt { gas_limit: 1_000_000, code: code.clone(), ..Default::default() };
+        let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
+        run_interpreter(backend, &mut interpreter, host)
+    }
+
+    /// A tier config that asks for the compilation at the first frame, without waiting.
+    const fn background() -> TierConfig {
+        TierConfig { compile_mode: CompileMode::Background, ..TierConfig::eager() }
+    }
+
+    fn background_backend() -> JitBackend {
+        JitBackend::from_config(BackendConfig {
+            tier: TierConfig { worker_count: 1, ..background() },
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn wait_ready(backend: &JitBackend, code: &Bytecode, spec: SpecId) {
+        let key = RuntimeCacheKey { code_hash: code.hash_slow(), spec_id: spec };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !matches!(backend.status(&key), CompileStatus::Ready(_)) {
+            assert!(Instant::now() < deadline, "timed out waiting for the compilation");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_first_hot_frame_fills_the_slot_and_later_frames_skip_the_backend() {
+        let backend = blocking_backend();
+        let mut host = host(SpecId::CANCUN, TierConfig::eager());
+        let code = code();
+        assert!(bytecode_tier(&code).compiled().is_none());
+
+        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+        let entry = bytecode_tier(&code).compiled().unwrap();
+        assert_eq!((entry.owner(), entry.spec()), (backend.owner(), SpecId::CANCUN));
+        let stats = backend.stats();
+        assert_eq!((stats.compilations_dispatched, stats.compiled_runs), (1, 1));
+
+        // The backend forgets the program, and the bytecode keeps running it.
+        backend.clear_resident();
+        let key = RuntimeCacheKey { code_hash: code.hash_slow(), spec_id: SpecId::CANCUN };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(backend.status(&key), CompileStatus::Absent) {
+            assert!(Instant::now() < deadline, "the backend kept the program");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for runs in 2..=4 {
+            assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+            assert_eq!(backend.stats().compiled_runs, runs);
+        }
+        let stats = backend.stats();
+        assert_eq!((stats.compilations_dispatched, stats.interpreter_fallbacks), (1, 0));
+        assert!(matches!(
+            backend
+                .status(&RuntimeCacheKey { code_hash: code.hash_slow(), spec_id: SpecId::CANCUN }),
+            CompileStatus::Absent
+        ));
+    }
+
+    #[test]
+    fn frames_below_the_threshold_do_no_backend_work() {
+        let backend = background_backend();
+        // The default thresholds: one frame is far below the compile threshold.
+        let mut host = host(SpecId::CANCUN, TierConfig::reth());
+        let code = code();
+        for _ in 0..3 {
+            assert_eq!(run_frame(&backend, &mut host, &code), None);
+        }
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Idle);
+        let stats = backend.stats();
+        assert_eq!((stats.compilations_dispatched, stats.interpreter_fallbacks), (0, 0));
+        assert_eq!(stats.command_queue_len, 0);
+
+        // Frames that compiled code does not apply to do none either.
+        let mut host = crate::evm2_evm::slot_tests::host(
+            SpecId::CANCUN,
+            TierConfig { compile: false, ..TierConfig::eager() },
+        );
+        assert_eq!(run_frame(&backend, &mut host, &code), None);
+        let mut host = crate::evm2_evm::slot_tests::host(
+            SpecId::CANCUN,
+            TierConfig { compile_max_bytecode_len: RET42.len() as u32 - 1, ..TierConfig::eager() },
+        );
+        assert_eq!(run_frame(&backend, &mut host, &code), None);
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Idle);
+        assert_eq!(backend.stats().interpreter_fallbacks, 0);
+        assert_eq!(backend.stats().compilations_dispatched, 0);
+    }
+
+    #[test]
+    fn code_that_is_cold_or_cannot_compile_is_not_hashed() {
+        let backend = background_backend();
+        let limit = TierConfig { compile_max_bytecode_len: RET42.len() as u32 - 1, ..background() };
+        for tier in [TierConfig::reth(), limit] {
+            let mut host = host(SpecId::CANCUN, tier);
+            let message = MessageExt { gas_limit: 1_000_000, code: code(), ..Default::default() };
+            // Debug exposes the hash cache without initializing it.
+            let before = format!("{:?}", message.code);
+            let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
+            assert_eq!(run_interpreter(&backend, &mut interpreter, &mut host), None);
+            assert!(before == format!("{:?}", message.code), "the code was hashed");
+        }
+    }
+
+    #[test]
+    fn a_hot_frame_asks_once_runs_the_interpreter_and_a_later_one_fills_the_slot() {
+        let backend = background_backend();
+        let mut host = host(SpecId::CANCUN, background());
+        let code = code();
+
+        assert_eq!(run_frame(&backend, &mut host, &code), None);
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Requested);
+        wait_ready(&backend, &code, SpecId::CANCUN);
+        assert_eq!(backend.stats().compilations_dispatched, 1);
+
+        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+        assert!(bytecode_tier(&code).compiled().is_some());
+        let stats = backend.stats();
+        assert_eq!((stats.compiled_runs, stats.interpreter_fallbacks), (1, 1));
+        assert_eq!(stats.compilations_dispatched, 1);
+    }
+
+    #[test]
+    fn a_new_instance_of_compiled_code_fills_its_slot_without_a_request() {
+        let backend = blocking_backend();
+        let mut host = host(SpecId::CANCUN, TierConfig::eager());
+        let first = code();
+        assert_eq!(run_frame(&backend, &mut host, &first), Some(InstrStop::Return));
+
+        let second = code();
+        assert!(bytecode_tier(&second).compiled().is_none());
+        assert_eq!(run_frame(&backend, &mut host, &second), Some(InstrStop::Return));
+        assert!(bytecode_tier(&second).compiled().is_some());
+        assert_eq!(backend.stats().compilations_dispatched, 1);
+    }
+
+    #[test]
+    fn a_blocking_request_that_the_backend_drops_is_asked_again() {
+        // The pending-job cap drops every request, and the wait ends with nothing to run.
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig { max_pending_jobs: 0, ..TierConfig::eager() },
+            ..Default::default()
+        })
+        .unwrap();
+        let mut host = host(SpecId::CANCUN, TierConfig::eager());
+        let code = code();
+        for _ in 0..3 {
+            assert_eq!(run_frame(&backend, &mut host, &code), None);
+            assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Idle);
+        }
+        assert_eq!(backend.stats().interpreter_fallbacks, 3);
+    }
+
+    #[test]
+    fn a_failed_compile_stops_the_requests_of_that_instance() {
+        let mut version = evm2::Version::new(SpecId::CANCUN);
+        // The compiler cannot fold this gas into one section.
+        version.gas_params.set(evm2::version::GasId::ExpByte, u32::MAX);
+        let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
+            evm2::ExecutionConfig::for_spec_and_version(SpecId::CANCUN, version)
+                .with_tier(TierConfig::eager()),
+            SpecId::CANCUN,
+            evm2::env::BlockEnv::<BaseEvmTypes>::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            evm2::evm::InMemoryDB::default(),
+            Precompiles::base(SpecId::CANCUN),
+        );
+        let mut code = vec![op::PUSH32];
+        code.extend([0xff; 32]);
+        code.extend([op::PUSH0, op::EXP, op::STOP]);
+        let code = Bytecode::new_legacy(code.into());
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
+            gas_params: Some(version.gas_params),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for _ in 0..3 {
+            assert_eq!(run_frame(&backend, &mut host, &code), None);
+        }
+        assert_eq!(bytecode_tier(&code).compile_state(), CompileState::Failed);
+        let stats = backend.stats();
+        assert_eq!((stats.compilations_dispatched, stats.compilations_failed), (1, 1));
+        assert_eq!(stats.interpreter_fallbacks, 3);
+        // A new instance of the same code asks the backend, which knows of the failure.
+        let again = Bytecode::new_legacy(code.original_bytes());
+        assert_eq!(run_frame(&backend, &mut host, &again), None);
+        assert_eq!(backend.stats().compilations_dispatched, 1);
+    }
+
+    #[test]
+    fn a_slot_of_another_backend_or_spec_is_not_run() {
+        let (first, second) = (blocking_backend(), blocking_backend());
+        assert_ne!(first.owner(), second.owner());
+        let code = code();
+        let mut cancun = host(SpecId::CANCUN, TierConfig::eager());
+        assert_eq!(run_frame(&first, &mut cancun, &code), Some(InstrStop::Return));
+
+        // The other backend compiles its own program and runs it, and the slot stays.
+        assert_eq!(run_frame(&second, &mut cancun, &code), Some(InstrStop::Return));
+        assert_eq!(second.stats().compilations_dispatched, 1);
+        assert_eq!(bytecode_tier(&code).compiled().unwrap().owner(), first.owner());
+
+        // Another spec of the same backend compiles for that spec.
+        let other = code_of_spec_test();
+        assert_eq!(run_frame(&first, &mut cancun, &other), Some(InstrStop::Stop));
+        let mut prague = host(SpecId::PRAGUE, TierConfig::eager());
+        assert_eq!(run_frame(&first, &mut prague, &other), Some(InstrStop::Stop));
+        assert_eq!(first.stats().compilations_dispatched, 3);
+        assert_eq!(bytecode_tier(&other).compiled().unwrap().spec(), SpecId::CANCUN);
+    }
+
+    fn code_of_spec_test() -> Bytecode {
+        Bytecode::new_legacy(Bytes::from_static(&[op::PUSH1, 0x43, op::STOP]))
+    }
+
+    #[test]
+    fn a_disabled_backend_runs_no_compiled_code() {
+        let backend = blocking_backend();
+        let mut host = host(SpecId::CANCUN, TierConfig::eager());
+        let code = code();
+        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+        backend.set_enabled(false).unwrap();
+        assert_eq!(run_frame(&backend, &mut host, &code), None);
+        backend.set_enabled(true).unwrap();
+        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+    }
+
+    #[test]
+    fn running_a_program_stores_the_epoch() {
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig {
+                eviction_sweep_interval: Duration::from_millis(5),
+                idle_evict: None,
+                ..TierConfig::eager()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let mut host = host(SpecId::CANCUN, TierConfig::eager());
+        let code = code();
+        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+        let program = || {
+            bytecode_tier(&code)
+                .compiled()
+                .unwrap()
+                .program()
+                .downcast_ref::<CompiledProgram>()
+                .unwrap()
+        };
+
+        let first = program().last_used.load(Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while backend.epoch() < first + 3 {
+            assert!(Instant::now() < deadline, "the epoch did not advance");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(program().last_used.load(Ordering::Relaxed) < backend.epoch());
+        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+        assert!(program().last_used.load(Ordering::Relaxed) >= first + 3);
+    }
+}
+
+#[cfg(all(test, feature = "llvm"))]
 mod custom_host_tests {
     use super::{tests::blocking_backend, *};
-    use crate::runtime::{HostConfig, RuntimeConfig};
+    use crate::runtime::{BackendConfig, HostConfig};
     use alloy_primitives::{Address, B256, Bytes, U256};
     use evm2::{
         BaseEvmConfig, Evm, EvmConfig, EvmConfigSelector, ExecutionConfig, ExecutionError,
@@ -994,6 +1482,7 @@ mod custom_host_tests {
         evm::{EmptyDB, precompile::NoPrecompiles},
         interpreter::{MessageExt, MessageResult, Word, instructions::sstore_with, op},
         registry::TxRegistry,
+        tier::TierConfig,
     };
     use evm2_macros::instruction;
 
@@ -1015,8 +1504,8 @@ mod custom_host_tests {
 
     #[test]
     fn custom_layout_matches_interpreter_and_rejects_wrong_backend() {
-        let backend = JitBackend::new(RuntimeConfig {
-            blocking: true,
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
             single_error: false,
             host: HostConfig::for_types::<CustomTypes>(),
             ..Default::default()
@@ -1029,6 +1518,7 @@ mod custom_host_tests {
             EmptyDB::default(),
             NoPrecompiles::default(),
         );
+        host.set_interpreter_runner(Tier(TierConfig::eager()));
         // Exercise all direct message-field loads plus host and memory builtins.
         let message = MessageExt {
             gas_limit: 100_000,
@@ -1077,19 +1567,12 @@ mod custom_host_tests {
         assert_eq!(run_interpreter(&wrong, &mut fresh, &mut host), None);
         let config = host.execution_config();
         let supports = |backend: &JitBackend| {
-            InterpreterRunner::<CustomTypes>::supports(
-                &JitInterpreterRunner::new(backend.clone()),
-                config,
-            )
+            InterpreterRunner::<CustomTypes>::supports(&backend.runner(), config)
         };
         assert!(supports(&backend));
         assert!(!supports(&wrong));
         assert_eq!(
-            InterpreterRunner::<CustomTypes>::run(
-                &JitInterpreterRunner::new(wrong.clone()),
-                &mut fresh,
-                &mut host,
-            ),
+            InterpreterRunner::<CustomTypes>::run(&wrong.runner(), &mut fresh, &mut host,),
             None
         );
         assert_eq!(fresh.run(&mut host).unwrap(), InstrStop::Return);
@@ -1224,21 +1707,23 @@ mod custom_host_tests {
         Interpreter<'static, 'static, TableTypes>,
     ) {
         let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).try_init();
-        let backend = JitBackend::new(RuntimeConfig {
-            blocking: true,
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
             single_error: false,
             host: host_config,
             ..Default::default()
         })
         .unwrap();
         let new_host = || {
-            Evm::<TableTypes>::new(
+            let mut host = Evm::<TableTypes>::new(
                 SpecId::OSAKA,
                 BlockEnvExt::default(),
                 TxRegistry::new(),
                 EmptyDB::default(),
                 NoPrecompiles::default(),
-            )
+            );
+            host.set_interpreter_runner(Tier(TierConfig::eager()));
+            host
         };
         let message = Box::leak(Box::new(MessageExt {
             gas_limit: 100_000,
@@ -1258,8 +1743,8 @@ mod custom_host_tests {
         host_config: HostConfig,
         code: &'static [u8],
     ) -> Result<MessageResult<TableTypes>, ExecutionError> {
-        let backend = JitBackend::new(RuntimeConfig {
-            blocking: true,
+        let backend = JitBackend::from_config(BackendConfig {
+            tier: TierConfig::eager(),
             single_error: false,
             host: host_config,
             ..Default::default()
@@ -1272,7 +1757,7 @@ mod custom_host_tests {
             EmptyDB::default(),
             NoPrecompiles::default(),
         );
-        host.set_interpreter_runner(JitInterpreterRunner::new(backend));
+        host.set_interpreter_runner(backend.runner());
         let mut message = MessageExt {
             gas_limit: 100_000,
             code: Bytecode::new_legacy(Bytes::from_static(code)),

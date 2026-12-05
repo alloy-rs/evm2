@@ -4,92 +4,46 @@ use crate::{
     EvmCompilerFn,
     runtime::{storage::RuntimeCacheKey, worker::JitCodeBacking},
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, AtomicU64, Ordering},
+};
+
+#[cfg(test)]
 use alloy_primitives::{B256, Bytes};
-use evm2::{SpecId, bytecode::Bytecode};
-use std::sync::Arc;
+#[cfg(test)]
+use evm2::SpecId;
 
-/// Request to look up a compiled function.
-#[derive(Clone, Copy, Debug)]
-pub struct LookupRequest<'a> {
-    /// The cache key (code hash + spec).
-    pub key: RuntimeCacheKey,
-    /// The contract bytecode.
-    pub code: LookupCode<'a>,
-}
-
-/// The contract bytecode of a [`LookupRequest`], borrowed from the caller.
-///
-/// A [`Bytecode`] avoids a copy of the code when the lookup hits.
-#[derive(Clone, Copy, Debug)]
-pub enum LookupCode<'a> {
-    /// A [`Bytecode`], such as the one an interpreter frame runs.
-    Bytecode(&'a Bytecode),
-    /// The raw contract bytes.
-    Bytes(&'a [u8]),
-}
-
-impl<'a> From<&'a Bytecode> for LookupCode<'a> {
-    fn from(code: &'a Bytecode) -> Self {
-        Self::Bytecode(code)
-    }
-}
-
-impl<'a> From<&'a [u8]> for LookupCode<'a> {
-    fn from(code: &'a [u8]) -> Self {
-        Self::Bytes(code)
-    }
-}
-
-impl LookupCode<'_> {
-    /// Returns the contract bytes.
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Bytecode(code) => code.original_byte_slice(),
-            Self::Bytes(code) => code,
-        }
-    }
-
-    /// Returns the contract bytes as owned [`Bytes`].
-    #[inline]
-    pub fn to_bytes(&self) -> Bytes {
-        match self {
-            Self::Bytecode(code) => code.original_bytes(),
-            Self::Bytes(code) => Bytes::copy_from_slice(code),
-        }
-    }
-}
-
-/// Result of a lookup.
+/// Where the compilation of one program is.
 #[derive(Clone, Debug)]
-pub enum LookupDecision {
-    /// A compiled function is available.
-    Compiled(Arc<CompiledProgram>),
-    /// A compiled function is not available for this lookup.
-    Unavailable(LookupMissReason),
-}
-
-/// Reason why a lookup did not return a compiled function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LookupMissReason {
-    /// The runtime is disabled.
-    Disabled,
-    /// The contract is not eligible for compilation.
-    Ineligible,
-    /// No compiled program is ready for this key.
-    NotReady,
-    /// JIT compilation failed for this contract.
-    JitFailed,
+pub(crate) enum CompileStatus {
+    /// A compiled program is resident.
+    Ready(Arc<CompiledProgram>),
+    /// A request awaits a worker, or a worker compiles the program.
+    Pending,
+    /// Compiling the program failed, and the backend does not retry it until it forgets the
+    /// failure.
+    Failed,
+    /// The backend knows nothing of the program: nobody asked for it, the backend dropped the
+    /// request because of the pending-job cap or the length limit, or it evicted the program or
+    /// forgot the request since.
+    Absent,
 }
 
 /// A compiled EVM program kept alive in the resident map.
-pub struct CompiledProgram {
+pub(crate) struct CompiledProgram {
     /// The callable compiled function.
     pub func: EvmCompilerFn,
     /// The cache key this program was compiled for.
     pub key: RuntimeCacheKey,
     /// Whether this is an AOT or JIT program.
     pub kind: ProgramKind,
+    /// The eviction epoch in which a frame last ran this program, which runners update. Coarse by
+    /// design: the backend advances the epoch once per eviction sweep.
+    pub last_used: AtomicU32,
+    /// The order in which programs were created, which breaks ties between programs that were
+    /// last used in the same epoch.
+    pub(crate) serial: u64,
     /// Keeps the linked machine code alive.
     _backing: Arc<JitCodeBacking>,
 }
@@ -106,28 +60,51 @@ impl std::fmt::Debug for CompiledProgram {
 
 impl CompiledProgram {
     /// Creates a new compiled program backed by a linked AOT object.
-    pub(crate) const fn new_aot(
+    pub(crate) fn new_aot(
         key: RuntimeCacheKey,
         func: EvmCompilerFn,
         backing: Arc<JitCodeBacking>,
+        epoch: u32,
     ) -> Self {
-        Self { key, kind: ProgramKind::Aot, func, _backing: backing }
+        Self {
+            key,
+            kind: ProgramKind::Aot,
+            func,
+            last_used: AtomicU32::new(epoch),
+            serial: next_serial(),
+            _backing: backing,
+        }
     }
 
     /// Creates a new compiled program backed by a JIT module's
     /// [`ResourceTracker`](crate::llvm::orc::ResourceTracker).
-    pub(crate) const fn new_jit(
+    pub(crate) fn new_jit(
         key: RuntimeCacheKey,
         func: EvmCompilerFn,
         backing: Arc<JitCodeBacking>,
+        epoch: u32,
     ) -> Self {
-        Self { key, kind: ProgramKind::Jit, func, _backing: backing }
+        Self {
+            key,
+            kind: ProgramKind::Jit,
+            func,
+            last_used: AtomicU32::new(epoch),
+            serial: next_serial(),
+            _backing: backing,
+        }
     }
 }
 
+/// Returns the serial of the next program.
+fn next_serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Request to prepare an AOT artifact.
+#[cfg(test)]
 #[derive(Clone, Debug)]
-pub struct AotRequest {
+pub(crate) struct AotRequest {
     /// The code hash of the contract bytecode.
     pub code_hash: B256,
     /// The raw contract bytecode.
@@ -138,7 +115,7 @@ pub struct AotRequest {
 
 /// Whether this program was compiled AOT or JIT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProgramKind {
+pub(crate) enum ProgramKind {
     /// Loaded from a pre-compiled artifact at startup.
     Aot,
     /// Compiled at runtime by the JIT.

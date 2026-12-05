@@ -7,13 +7,16 @@ use crate::{
         Host,
         dispatch::{ConfigInstrTables, InstrTable, SelectorInstrTables},
     },
+    tier::{Policy, TierConfig},
     version::Version,
 };
 use core::fmt::Debug;
 use derive_where::derive_where;
 
 #[cfg(dispatch_match)]
-use crate::interpreter::dispatch::{BaseMatchLoops, MatchLoop};
+use crate::interpreter::dispatch::{BaseMatchLoops, BaseSxMatchLoops, MatchLoop};
+
+use crate::interpreter::dispatch::SxTable;
 
 /// Runtime EVM type family.
 ///
@@ -62,6 +65,11 @@ pub trait EvmTypesHost: Sized + 'static {
     #[cfg(dispatch_match)]
     #[doc(hidden)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
+
+    /// The match loops with superinstructions of the base configs, as [`Self::BASE_MATCH_LOOPS`].
+    #[cfg(dispatch_match)]
+    #[doc(hidden)]
+    const BASE_SX_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
 }
 
 /// Runtime EVM type family whose host is [`Evm`] for every stored-object lifetime.
@@ -151,6 +159,14 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     #[cfg(dispatch_match)]
     #[derive_where(skip)]
     pub(crate) match_loop: MatchLoop<T>,
+    /// The match loop of frames that run superinstructions.
+    #[cfg(dispatch_match)]
+    #[derive_where(skip)]
+    pub(crate) sx_match_loop: MatchLoop<T>,
+    pub(crate) tier: Policy,
+    /// The dispatch table with superinstructions, if any apply to this config.
+    #[derive_where(skip)]
+    sx: Option<&'static SxTable<T>>,
 }
 
 impl<T: EvmTypesHost> ExecutionConfig<T> {
@@ -174,6 +190,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             base_spec_id,
             #[cfg(dispatch_match)]
             SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::MATCH_LOOPS[base_spec_id as usize],
+            #[cfg(dispatch_match)]
+            SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::SX_MATCH_LOOPS[base_spec_id as usize],
         )
     }
 
@@ -186,6 +204,8 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             base_spec_id,
             #[cfg(dispatch_match)]
             BaseMatchLoops::<T>::LOOPS[base_spec_id as usize],
+            #[cfg(dispatch_match)]
+            BaseSxMatchLoops::<T>::LOOPS[base_spec_id as usize],
         )
     }
 
@@ -193,17 +213,23 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     const fn for_selector<F: EvmConfigSelector<T>, const CUSTOM_SPEC_ID: u32>(
         base_spec_id: SpecId,
         #[cfg(dispatch_match)] match_loop: MatchLoop<T>,
+        #[cfg(dispatch_match)] sx_match_loop: MatchLoop<T>,
     ) -> Self {
         let i = base_spec_id as usize;
+        let opcode_config = SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i];
         Self {
             base_spec_id,
             version: Version::new(base_spec_id),
-            opcode_config: SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i],
+            opcode_config,
             instructions: &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
             inspect_instructions:
                 &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
             #[cfg(dispatch_match)]
             match_loop,
+            #[cfg(dispatch_match)]
+            sx_match_loop,
+            tier: Policy::new(TierConfig::reth(), opcode_config),
+            sx: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::SX[i],
         }
     }
 
@@ -219,6 +245,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
             #[cfg(dispatch_match)]
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
+            #[cfg(dispatch_match)]
+            sx_match_loop: ConfigInstrTables::<T, C>::SX_MATCH_LOOP,
+            tier: Policy::new(TierConfig::reth(), C::OPCODE_CONFIG),
+            sx: ConfigInstrTables::<T, C>::SX,
         }
     }
 
@@ -245,6 +275,28 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
         }
         self.version = version;
         self
+    }
+
+    /// Sets the [`TierConfig`] that decides when bytecode moves up the tiers.
+    ///
+    /// The default is [`TierConfig::default`]. A JIT runner set on the [`Evm`] replaces it with
+    /// the config the runner was built with.
+    #[inline]
+    pub const fn with_tier(mut self, tier: TierConfig) -> Self {
+        self.tier = Policy::new(tier, self.opcode_config);
+        self
+    }
+
+    /// Returns the thresholds at which bytecode moves up the tiers.
+    #[inline]
+    pub const fn tier_config(&self) -> &TierConfig {
+        &self.tier.config
+    }
+
+    /// Returns the table with superinstructions, if frames of this config run them.
+    #[inline]
+    pub(crate) const fn sx_table(&self) -> Option<&'static SxTable<T>> {
+        if self.tier.superinstructions() { self.sx } else { None }
     }
 
     /// Returns the active base specification ID.
@@ -302,6 +354,10 @@ impl EvmTypesHost for BaseEvmTypes {
     #[cfg(dispatch_match)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> =
         Some(crate::interpreter::dispatch::base_match_loops::all());
+
+    #[cfg(dispatch_match)]
+    const BASE_SX_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> =
+        Some(crate::interpreter::dispatch::base_sx_match_loops::all());
 }
 
 /// Base EVM configuration for an inherited base specification ID.

@@ -1,10 +1,12 @@
 //! Tests for the runtime module.
 
-use super::*;
+use super::{config::Tuning, *};
 #[cfg(feature = "llvm")]
 use alloy_primitives::B256;
 use alloy_primitives::Bytes;
-use evm2::SpecId;
+#[cfg(feature = "llvm")]
+use evm2::tier::CompileMode;
+use evm2::{SpecId, tier::TierConfig};
 use std::sync::Arc;
 #[cfg(feature = "llvm")]
 use std::sync::Mutex;
@@ -41,6 +43,18 @@ fn poll_until<T>(timeout: std::time::Duration, mut f: impl FnMut() -> Option<T>)
     }
 }
 
+/// The tier config of an enabled backend with one worker.
+fn on() -> TierConfig {
+    TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() }
+}
+
+/// A compile request: the key and the bytecode.
+#[derive(Clone)]
+struct Request {
+    key: RuntimeCacheKey,
+    code: Bytes,
+}
+
 /// Test harness wrapping a [`JitBackend`] with convenience methods.
 ///
 /// Automatically shuts down the backend on drop.
@@ -50,61 +64,67 @@ struct TestBackend {
 
 impl TestBackend {
     /// Creates a backend with the given config.
-    fn new(config: RuntimeConfig) -> Self {
-        Self { backend: JitBackend::new(config).unwrap() }
+    fn new(config: BackendConfig) -> Self {
+        Self { backend: JitBackend::from_config(config).unwrap() }
     }
 
-    /// Creates a backend with `enabled: true` and the given tuning overrides.
-    fn with_tuning(tuning: RuntimeTuning) -> Self {
-        Self::new(RuntimeConfig { enabled: true, tuning, ..Default::default() })
+    /// Creates a backend with the given tier config.
+    fn with_tier(tier: TierConfig) -> Self {
+        Self::new(BackendConfig { tier, ..Default::default() })
     }
 
-    /// Creates a backend with `enabled: false` and the given tuning overrides.
-    fn disabled_with_tuning(tuning: RuntimeTuning) -> Self {
-        Self::new(RuntimeConfig { enabled: false, tuning, ..Default::default() })
+    /// Creates a backend with the given tier config and tuning.
+    fn with_tier_tuning(tier: TierConfig, tuning: Tuning) -> Self {
+        Self::new(BackendConfig { tier, tuning, ..Default::default() })
     }
 
-    /// Creates a backend with `blocking: true` and the given tuning overrides.
-    fn blocking_with_tuning(tuning: RuntimeTuning) -> Self {
-        Self::new(RuntimeConfig { blocking: true, tuning, ..Default::default() })
-    }
-
-    /// Creates a backend with `enabled: true`, the given store, and the given tuning overrides.
+    /// Creates a backend with the given store and tier config.
     #[cfg(feature = "llvm")]
-    fn with_store(store: Arc<dyn ArtifactStore>, tuning: RuntimeTuning) -> Self {
-        Self::new(RuntimeConfig { enabled: true, store: Some(store), tuning, ..Default::default() })
+    fn with_store(store: Arc<dyn ArtifactStore>, tier: TierConfig) -> Self {
+        Self::new(BackendConfig { tier, store: Some(store), ..Default::default() })
     }
 
-    /// Creates a backend with `enabled: true`, 1 worker, and the given tuning overrides.
-    fn with_tuning_1w(tuning: RuntimeTuning) -> Self {
-        Self::with_tuning(RuntimeTuning { jit_worker_count: 1, ..tuning })
-    }
-
-    /// Creates a backend with `enabled: true`, 1 worker, and default tuning.
+    /// Creates a backend that is enabled and has one worker.
     fn default_1w() -> Self {
-        Self::with_tuning_1w(RuntimeTuning::default())
+        Self::with_tier(on())
     }
 
-    /// Builds a [`LookupRequest`] for the given bytecode and spec.
-    fn req(bytecode: &[u8], spec_id: SpecId) -> LookupRequest<'_> {
-        LookupRequest {
+    /// Builds the request for the given bytecode and spec.
+    fn req(bytecode: &[u8], spec_id: SpecId) -> Request {
+        Request {
             key: RuntimeCacheKey { code_hash: alloy_primitives::keccak256(bytecode), spec_id },
-            code: bytecode.into(),
+            code: Bytes::copy_from_slice(bytecode),
         }
     }
 
-    /// Builds a [`LookupRequest`] with [`SpecId::CANCUN`].
-    fn req_cancun(bytecode: &[u8]) -> LookupRequest<'_> {
+    /// Builds the request for the given bytecode with [`SpecId::CANCUN`].
+    fn req_cancun(bytecode: &[u8]) -> Request {
         Self::req(bytecode, SpecId::CANCUN)
     }
 
-    /// Sends lookups until JIT promotion triggers and the program appears in the resident map.
-    /// Returns the compiled program.
+    /// Asks for the compilation of the bytecode with [`SpecId::CANCUN`].
+    fn request(&self, bytecode: &[u8]) -> bool {
+        let Request { key, code } = Self::req_cancun(bytecode);
+        self.backend.compile_jit(key, code)
+    }
+
+    /// Compiles the bytecode with [`SpecId::CANCUN`] and waits.
+    fn compile_sync(&self, bytecode: &[u8]) -> eyre::Result<()> {
+        let Request { key, code } = Self::req_cancun(bytecode);
+        self.backend.compile_jit_sync(key, code)
+    }
+
+    /// Returns the status of the bytecode with the given spec.
+    fn status(&self, bytecode: &[u8], spec_id: SpecId) -> CompileStatus {
+        self.backend.status(&Self::req(bytecode, spec_id).key)
+    }
+
+    /// Asks for the compilation of the bytecode and waits for the program to appear in the
+    /// resident map. Returns the compiled program.
     #[cfg(feature = "llvm")]
     fn trigger_jit(&self, bytecode: &[u8], spec_id: SpecId) -> Arc<CompiledProgram> {
-        for _ in 0..10 {
-            let _ = self.backend.lookup(Self::req(bytecode, spec_id));
-        }
+        let Request { key, code } = Self::req(bytecode, spec_id);
+        self.backend.compile_jit(key, code);
         self.wait_compiled(bytecode, spec_id)
     }
 
@@ -117,11 +137,9 @@ impl TestBackend {
     /// Polls until the given bytecode is compiled and available in the resident map.
     #[cfg(feature = "llvm")]
     fn wait_compiled(&self, bytecode: &[u8], spec_id: SpecId) -> Arc<CompiledProgram> {
-        poll_until(std::time::Duration::from_secs(30), || {
-            match self.backend.lookup(Self::req(bytecode, spec_id)) {
-                LookupDecision::Compiled(p) => Some(p),
-                _ => None,
-            }
+        poll_until(std::time::Duration::from_secs(30), || match self.status(bytecode, spec_id) {
+            CompileStatus::Ready(program) => Some(program),
+            _ => None,
         })
     }
 
@@ -330,234 +348,190 @@ fn gated_builtin_address(builtin: evm2_jit_builtins::Builtin) -> usize {
 
 #[test]
 fn start_no_store() {
-    let tb = TestBackend::new(RuntimeConfig::default());
+    let tb = TestBackend::new(BackendConfig::default());
     assert_eq!(tb.stats().resident_entries, 0);
 }
 
 #[test]
 fn start_empty_store() {
-    let config =
-        RuntimeConfig { enabled: true, store: Some(Arc::new(EmptyStore)), ..Default::default() };
+    let config = BackendConfig {
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        store: Some(Arc::new(EmptyStore)),
+        ..Default::default()
+    };
     let tb = TestBackend::new(config);
     assert_eq!(tb.stats().resident_entries, 0);
 }
 
 #[test]
 fn startup_store_failure() {
-    let config =
-        RuntimeConfig { enabled: true, store: Some(Arc::new(FailingStore)), ..Default::default() };
-    let result = JitBackend::new(config);
+    let config = BackendConfig {
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        store: Some(Arc::new(FailingStore)),
+        ..Default::default()
+    };
+    let result = JitBackend::from_config(config);
     assert!(result.is_err());
 }
 
 #[test]
 fn aot_without_store_is_rejected() {
-    let config = RuntimeConfig { enabled: true, aot: true, store: None, ..Default::default() };
-    let error = JitBackend::new(config).unwrap_err();
+    let config = BackendConfig {
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        aot: true,
+        store: None,
+        ..Default::default()
+    };
+    let error = JitBackend::from_config(config).unwrap_err();
     assert_eq!(error.to_string(), "AOT mode requires an artifact store");
 }
 
 #[test]
 #[cfg(unix)]
 fn aot_out_of_process_is_rejected() {
-    let config = RuntimeConfig {
-        enabled: true,
+    let config = BackendConfig {
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
         aot: true,
         store: Some(Arc::new(EmptyStore)),
         jit_mode: JitMode::OutOfProcess,
         ..Default::default()
     };
-    let error = JitBackend::new(config).unwrap_err();
+    let error = JitBackend::from_config(config).unwrap_err();
     assert_eq!(error.to_string(), "AOT mode does not support out-of-process compilation");
 }
 
-#[test]
-fn zero_channel_capacity_is_rejected() {
-    let config = RuntimeConfig {
-        tuning: RuntimeTuning { channel_capacity: 0, ..Default::default() },
-        ..Default::default()
-    };
-    let error = JitBackend::new(config).unwrap_err();
-    assert_eq!(error.to_string(), "channel_capacity must be non-zero");
-}
-
-#[test]
-fn zero_max_events_per_drain_is_rejected() {
-    let config = RuntimeConfig {
-        tuning: RuntimeTuning { max_events_per_drain: 0, ..Default::default() },
-        ..Default::default()
-    };
-    let error = JitBackend::new(config).unwrap_err();
-    assert_eq!(error.to_string(), "max_events_per_drain must be non-zero");
-}
-
 // ===========================================================================
-// Tests: lookup behavior.
+// Tests: requests and status.
 // ===========================================================================
 
 #[test]
-fn zero_workers_fails_sync_compile_without_blocking() {
-    let tb = TestBackend::blocking_with_tuning(RuntimeTuning {
-        jit_worker_count: 0,
-        ..Default::default()
-    });
+fn sync_compile_over_the_pending_cap_completes_without_a_program() {
+    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
 
-    let decision = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::JitFailed)));
+    tb.compile_sync(BYTECODE_RET42).unwrap();
 
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Absent));
     let stats = tb.stats();
     assert_eq!(stats.resident_entries, 0);
     assert_eq!(stats.compilations_dispatched, 0);
-    assert_eq!(stats.interpreter_fallbacks, 1);
-}
-
-#[test]
-fn blocking_pending_job_cap_counts_fallback() {
-    let tb = TestBackend::blocking_with_tuning(RuntimeTuning {
-        jit_max_pending_jobs: 0,
-        ..Default::default()
-    });
-
-    let decision = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::JitFailed)));
-    assert_eq!(tb.stats().interpreter_fallbacks, 1);
 }
 
 #[test]
 #[cfg(feature = "llvm")]
-fn blocking_sync_compile_timeout_counts_fallback() {
-    // The callback runs before the waiting caller is notified, so the caller times out first.
-    let tb = TestBackend::new(RuntimeConfig {
-        blocking: true,
-        tuning: RuntimeTuning {
-            jit_worker_count: 1,
-            sync_compile_timeout: std::time::Duration::from_millis(20),
-            ..Default::default()
-        },
-        on_compilation: Some(Arc::new(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(500))
-        })),
-        ..Default::default()
+fn bytecode_over_the_length_limit_is_not_compiled() {
+    let tb = TestBackend::with_tier(TierConfig {
+        compile_max_bytecode_len: BYTECODE_RET42.len() as u32 - 1,
+        ..on()
     });
 
-    let decision = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::JitFailed)));
-    assert_eq!(tb.stats().interpreter_fallbacks, 1);
-}
+    tb.compile_sync(BYTECODE_RET42).unwrap();
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Absent));
+    assert_eq!(tb.stats().compilations_dispatched, 0);
 
-#[test]
-#[cfg(feature = "llvm")]
-fn blocking_mode_compiles_bytecode_over_max_len() {
-    let tb = TestBackend::blocking_with_tuning(RuntimeTuning {
-        jit_worker_count: 1,
-        jit_max_bytecode_len: 4,
-        ..Default::default()
+    // The limit is inclusive, and no limit compiles everything, as does bytecode of its length.
+    let tb = TestBackend::with_tier(TierConfig {
+        compile_max_bytecode_len: BYTECODE_RET42.len() as u32,
+        ..on()
     });
-
-    let decision = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-    assert!(matches!(decision, LookupDecision::Compiled(_)));
-    assert_eq!(tb.stats().interpreter_fallbacks, 0);
+    tb.compile_sync(BYTECODE_RET42).unwrap();
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Ready(_)));
+    let tb = TestBackend::with_tier(TierConfig { compile_max_bytecode_len: 0, ..on() });
+    tb.compile_sync(BYTECODE_RET42).unwrap();
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Ready(_)));
 }
 
 #[test]
-fn lookup_disabled() {
-    let tb = TestBackend::disabled_with_tuning(Default::default());
-
-    let req = TestBackend::req_cancun(&[0x00]);
-    let decision = tb.lookup(req);
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Disabled)));
-
-    let stats = tb.stats();
-    assert_eq!(stats.lookup_hits, 0);
-    assert_eq!(stats.lookup_misses, 0);
+fn empty_bytecode_is_never_compiled() {
+    let tb = TestBackend::with_tier(on());
+    tb.compile_sync(&[]).unwrap();
+    assert!(matches!(tb.status(&[], SpecId::CANCUN), CompileStatus::Absent));
+    assert_eq!(tb.stats().compilations_dispatched, 0);
 }
 
 #[test]
-fn lookup_miss_when_enabled() {
-    let tb = TestBackend::with_tuning(Default::default());
-
-    let decision = tb.lookup(TestBackend::req_cancun(&[0x00]));
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::NotReady)));
-
-    let stats = tb.wait_stats(|s| s.lookup_misses == 1);
-    assert_eq!(stats.lookup_misses, 1);
-    assert_eq!(stats.lookup_hits, 0);
+fn status_is_absent_without_a_request() {
+    for tier in [TierConfig { compile: false, ..on() }, on()] {
+        let tb = TestBackend::with_tier(tier);
+        assert!(matches!(tb.status(&[0x00], SpecId::CANCUN), CompileStatus::Absent));
+        assert_eq!(tb.stats().resident_entries, 0);
+    }
 }
 
 #[test]
 fn set_enabled_toggle() {
-    let tb = TestBackend::disabled_with_tuning(Default::default());
-    let req = TestBackend::req_cancun(&[0x00]);
-
-    assert!(matches!(tb.lookup(req), LookupDecision::Unavailable(LookupMissReason::Disabled)));
+    let tb = TestBackend::with_tier(TierConfig { compile: false, ..on() });
+    assert!(!tb.enabled());
 
     tb.set_enabled(true).unwrap();
-    assert!(matches!(tb.lookup(req), LookupDecision::Unavailable(LookupMissReason::NotReady)));
+    assert!(tb.enabled());
 
     tb.set_enabled(false).unwrap();
-    assert!(matches!(tb.lookup(req), LookupDecision::Unavailable(LookupMissReason::Disabled)));
+    assert!(!tb.enabled());
 }
 
 #[test]
-fn pause_processes_lookup_events() {
-    let tb = TestBackend::with_tuning(RuntimeTuning { jit_worker_count: 0, ..Default::default() });
-    let req = TestBackend::req_cancun(&[0x00]);
+fn requests_are_handled_while_paused() {
+    // The backend drops each request at its cap of zero jobs, which a pause does not delay.
+    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
+    let Request { key, code } = TestBackend::req_cancun(&[0x00]);
 
-    assert!(!tb.is_paused());
-    tb.pause();
-    tb.pause();
-    assert!(tb.is_paused());
-    assert!(matches!(tb.lookup(req), LookupDecision::Unavailable(LookupMissReason::NotReady)));
+    assert!(!tb.stats().paused);
+    let (first, second) = (tb.pause(), tb.pause());
+    assert!(tb.stats().paused);
+    assert!(tb.compile_jit(key, code.clone()));
+    poll_until(std::time::Duration::from_secs(5), || {
+        matches!(tb.status(&[0x00], SpecId::CANCUN), CompileStatus::Absent).then_some(())
+    });
 
-    let stats = tb.wait_stats(|s| s.lookup_misses == 1);
-    assert_eq!(stats.lookup_misses, 1);
-    assert_eq!(stats.lookup_hits, 0);
-
-    tb.resume();
-    assert!(tb.is_paused());
-    tb.resume();
-    assert!(!tb.is_paused());
-    assert!(matches!(tb.lookup(req), LookupDecision::Unavailable(LookupMissReason::NotReady)));
-
-    let stats = tb.wait_stats(|s| s.lookup_misses == 2);
-    assert_eq!(stats.lookup_misses, 2);
-    assert_eq!(stats.lookup_hits, 0);
+    drop(first);
+    assert!(tb.stats().paused);
+    drop(second);
+    assert!(!tb.stats().paused);
+    assert!(tb.compile_jit(key, code));
+    poll_until(std::time::Duration::from_secs(5), || {
+        matches!(tb.status(&[0x00], SpecId::CANCUN), CompileStatus::Absent).then_some(())
+    });
+    assert_eq!(tb.stats().commands_dropped, 0);
 }
 
 #[test]
-fn lookup_increments_miss_counter() {
-    let tb = TestBackend::with_tuning(Default::default());
+fn a_pending_request_is_asked_once() {
+    // No worker takes the job: the first request stays pending, and the repeats send nothing.
+    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
+    let Request { key, code } = TestBackend::req_cancun(&[0x00]);
+    tb.inner.shared.jobs.insert(key, backend::JobPhase::Working);
 
-    for _ in 0..10 {
-        let _ = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
+    for _ in 0..100 {
+        assert!(tb.compile_jit(key, code.clone()));
     }
+    assert_eq!(tb.stats().command_queue_len, 0);
+    assert!(matches!(tb.status(&[0x00], SpecId::CANCUN), CompileStatus::Pending));
 
-    // All 10 lookups missed (no compiled program), so misses == 10.
-    let stats = tb.wait_stats(|s| s.lookup_misses == 10);
-    assert_eq!(stats.lookup_misses, 10);
-    assert_eq!(stats.lookup_hits, 0);
+    // A failed request is not asked again.
+    tb.inner.shared.jobs.insert(key, backend::JobPhase::Failed);
+    assert!(!tb.compile_jit(key, code));
+    assert!(matches!(tb.status(&[0x00], SpecId::CANCUN), CompileStatus::Failed));
+    assert_eq!(tb.stats().command_queue_len, 0);
 }
 
 #[test]
 fn drop_shuts_down_backend() {
-    let backend = JitBackend::new(RuntimeConfig::default()).unwrap();
+    let backend = JitBackend::from_config(BackendConfig::default()).unwrap();
     let backend2 = backend.clone();
     drop(backend);
 
-    // Lookups still work (no panic) — backend is still running because backend2 holds a ref.
-    let _ = backend2.lookup(TestBackend::req_cancun(&[]));
+    // The backend still answers: backend2 holds a ref.
+    assert!(matches!(backend2.status(&TestBackend::req_cancun(&[]).key), CompileStatus::Absent));
 }
 
 #[test]
-fn backend_clone() {
-    let tb = TestBackend::with_tuning(Default::default());
+fn backend_clone_shares_state() {
+    let tb = TestBackend::with_tier(on());
     let b2 = tb.backend.clone();
+    assert_eq!(tb.owner(), b2.owner());
 
-    let _ = tb.lookup(TestBackend::req_cancun(&[0x00]));
-    let _ = b2.lookup(TestBackend::req_cancun(&[0x00]));
-
-    let stats = tb.wait_stats(|s| s.lookup_misses == 2);
-    assert_eq!(stats.lookup_misses, 2);
+    tb.inner.shared.epoch.store(7, Ordering::Relaxed);
+    assert_eq!(b2.epoch(), 7);
 }
 
 // ===========================================================================
@@ -566,8 +540,8 @@ fn backend_clone() {
 
 #[test]
 fn compile_jit_enqueue() {
-    let tb = TestBackend::with_tuning(RuntimeTuning { jit_worker_count: 0, ..Default::default() });
-    tb.compile_jit(TestBackend::req_cancun(BYTECODE_RET42));
+    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
+    assert!(tb.request(BYTECODE_RET42));
 }
 
 #[test]
@@ -576,10 +550,10 @@ fn compile_jit_never_blocks_when_startup_fails() {
     // receiver stays alive while nothing drains the bounded command channel. Enqueueing would
     // fill the channel after `channel_capacity` requests and park the caller forever, the same
     // way `pause_resume_never_block_without_backend_thread` describes for pause/resume.
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: false,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: false, ..TierConfig::reth() },
+        tuning: Tuning { channel_capacity: 1, ..Default::default() },
         store: Some(Arc::new(FailingStore)),
-        tuning: RuntimeTuning { channel_capacity: 1, ..Default::default() },
         ..Default::default()
     });
 
@@ -588,7 +562,8 @@ fn compile_jit_never_blocks_when_startup_fails() {
     let worker = std::thread::spawn(move || {
         // More requests than the channel can hold: deadlocks without the started check.
         for _ in 0..8 {
-            backend.compile_jit(TestBackend::req_cancun(BYTECODE_RET42));
+            let Request { key, code } = TestBackend::req_cancun(BYTECODE_RET42);
+            assert!(!backend.compile_jit(key, code));
         }
         let _ = done_tx.send(());
     });
@@ -606,7 +581,8 @@ fn compile_jit_never_blocks_when_startup_fails() {
 
 #[test]
 fn prepare_aot_enqueue() {
-    let tb = TestBackend::with_tuning(RuntimeTuning { jit_worker_count: 0, ..Default::default() });
+    let tb =
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 0, ..TierConfig::reth() });
     tb.prepare_aot(AotRequest {
         code_hash: alloy_primitives::keccak256(BYTECODE_RET42),
         code: Bytes::from_static(BYTECODE_RET42),
@@ -616,7 +592,8 @@ fn prepare_aot_enqueue() {
 
 #[test]
 fn prepare_aot_batch_enqueue() {
-    let tb = TestBackend::with_tuning(RuntimeTuning { jit_worker_count: 0, ..Default::default() });
+    let tb =
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 0, ..TierConfig::reth() });
     let reqs = vec![
         AotRequest {
             code_hash: alloy_primitives::keccak256(BYTECODE_RET42),
@@ -635,10 +612,10 @@ fn prepare_aot_batch_enqueue() {
 #[test]
 fn prepare_aot_batch_never_blocks_when_startup_fails() {
     // Same hazard as `compile_jit_never_blocks_when_startup_fails`, on the AOT path.
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: false,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: false, ..TierConfig::reth() },
+        tuning: Tuning { channel_capacity: 1, ..Default::default() },
         store: Some(Arc::new(FailingStore)),
-        tuning: RuntimeTuning { channel_capacity: 1, ..Default::default() },
         ..Default::default()
     });
 
@@ -671,33 +648,14 @@ fn prepare_aot_batch_never_blocks_when_startup_fails() {
 
 #[test]
 fn clear_resident() {
-    let tb = TestBackend::with_tuning(Default::default());
+    let tb = TestBackend::with_tier(on());
+    tb.inner.shared.jobs.insert(TestBackend::req_cancun(&[0x00]).key, backend::JobPhase::Failed);
     tb.clear_resident();
 
-    let decision = tb.lookup(TestBackend::req_cancun(&[0x00]));
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::NotReady)));
-}
-
-#[test]
-fn sub_threshold_misses_do_not_dispatch() {
-    // Inline counters live on the resident entry; threshold-crossing dispatches
-    // exactly one CompileJit. With a tiny command channel and threshold above
-    // the call count, no dispatch occurs and lookups never block.
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        channel_capacity: 2,
-        jit_hot_threshold: 1000,
-        ..Default::default()
+    // The backend forgets what it knew, including failures.
+    poll_until(std::time::Duration::from_secs(5), || {
+        matches!(tb.status(&[0x00], SpecId::CANCUN), CompileStatus::Absent).then_some(())
     });
-
-    for _ in 0..200 {
-        let _ = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-    }
-
-    // Misses are tracked asynchronously by the backend, with overflow dropped.
-    // The two together must add up to the total lookup count.
-    let stats = tb.wait_stats(|s| s.lookup_misses + s.events_dropped == 200);
-    assert_eq!(stats.lookup_misses + stats.events_dropped, 200);
-    assert_eq!(stats.compilations_dispatched, 0);
 }
 
 #[test]
@@ -708,17 +666,17 @@ fn pause_resume_never_block_without_backend_thread() {
     // after `channel_capacity` sends and block the caller forever (observed in production as a
     // consensus-engine deadlock after exactly capacity/2 blocks). They must be skipped, not
     // queued, while the backend is not started.
-    let tb = TestBackend::disabled_with_tuning(RuntimeTuning {
-        channel_capacity: 2,
-        ..Default::default()
-    });
+    let tb = TestBackend::with_tier_tuning(
+        TierConfig { compile: false, ..TierConfig::reth() },
+        Tuning { channel_capacity: 2, ..Default::default() },
+    );
 
     // More pause/resume cycles than the channel can hold: deadlocks without the started check.
     for _ in 0..16 {
-        tb.pause();
-        assert!(tb.is_paused());
-        tb.resume();
-        assert!(!tb.is_paused());
+        let pause = tb.pause();
+        assert!(tb.stats().paused);
+        drop(pause);
+        assert!(!tb.stats().paused);
     }
 
     // Nothing was queued or dropped: the sends were skipped entirely.
@@ -735,10 +693,10 @@ fn clear_commands_never_block_without_backend_thread() {
     // pause/resume the clears still have work to do, so they are applied in place rather than
     // skipped.
     let cleared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: false,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: false, ..TierConfig::reth() },
+        tuning: Tuning { channel_capacity: 2, ..Default::default() },
         store: Some(Arc::new(CountingStore { cleared: Arc::clone(&cleared) })),
-        tuning: RuntimeTuning { channel_capacity: 2, ..Default::default() },
         ..Default::default()
     });
 
@@ -773,10 +731,10 @@ fn clear_commands_are_queued_after_startup_takes_config() {
         (JitBackend::clear_persisted, Command::ClearPersisted),
         (JitBackend::clear_all, Command::ClearAll),
     ] {
-        let tb = TestBackend::disabled_with_tuning(RuntimeTuning {
-            channel_capacity: 1,
-            ..Default::default()
-        });
+        let tb = TestBackend::with_tier_tuning(
+            TierConfig { compile: false, ..TierConfig::reth() },
+            Tuning { channel_capacity: 1, ..Default::default() },
+        );
         let mut guard = tb.inner.lazy_spawn.lock().unwrap();
         let lazy = guard.take().unwrap();
         let backend = tb.backend.clone();
@@ -792,10 +750,10 @@ fn clear_commands_are_queued_after_startup_takes_config() {
 #[test]
 fn clear_commands_racing_with_startup_reach_store() {
     let cleared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: false,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: false, ..TierConfig::reth() },
+        tuning: Tuning { channel_capacity: 1, ..Default::default() },
         store: Some(Arc::new(CountingStore { cleared: Arc::clone(&cleared) })),
-        tuning: RuntimeTuning { channel_capacity: 1, ..Default::default() },
         ..Default::default()
     });
     let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -829,10 +787,10 @@ fn clear_commands_racing_with_startup_reach_store() {
 
 #[test]
 fn clear_commands_never_block_after_startup_receiver_disconnects() {
-    let tb = TestBackend::disabled_with_tuning(RuntimeTuning {
-        channel_capacity: 1,
-        ..Default::default()
-    });
+    let tb = TestBackend::with_tier_tuning(
+        TierConfig { compile: false, ..TierConfig::reth() },
+        Tuning { channel_capacity: 1, ..Default::default() },
+    );
     drop(tb.inner.lazy_spawn.lock().unwrap().take().unwrap());
     let backend = tb.backend.clone();
     let (done_tx, done_rx) = chan::bounded(1);
@@ -852,10 +810,10 @@ fn clear_commands_never_block_after_startup_receiver_disconnects() {
 #[test]
 fn clear_commands_after_failed_spawn_reach_store_and_allow_retry() {
     let cleared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: false,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: false, ..TierConfig::reth() },
+        tuning: Tuning { channel_capacity: 1, ..Default::default() },
         store: Some(Arc::new(CountingStore { cleared: Arc::clone(&cleared) })),
-        tuning: RuntimeTuning { channel_capacity: 1, ..Default::default() },
         ..Default::default()
     });
     assert!(
@@ -889,13 +847,12 @@ fn pause_resume_depth_tracking_with_backend_thread() {
     // With the backend running, pause/resume still track depth and deliver commands.
     let tb = TestBackend::default_1w();
 
-    tb.pause();
-    tb.pause();
-    assert!(tb.is_paused());
-    tb.resume();
-    assert!(tb.is_paused());
-    tb.resume();
-    assert!(!tb.is_paused());
+    let (first, second) = (tb.pause(), tb.pause());
+    assert!(tb.stats().paused);
+    drop(first);
+    assert!(tb.stats().paused);
+    drop(second);
+    assert!(!tb.stats().paused);
 
     // Commands are drained by the backend thread rather than accumulating.
     let stats = tb.wait_stats(|s| s.command_queue_len == 0);
@@ -907,18 +864,22 @@ fn pause_resume_depth_tracking_with_backend_thread() {
 #[cfg(all(unix, feature = "llvm"))]
 fn blocking_out_of_process_pause_resume_does_not_stop_helper() {
     // The caller waits on compilation in blocking mode, so stopping the helper would hang it.
-    let tb = TestBackend::new(RuntimeConfig {
-        blocking: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig {
+            compile: true,
+            compile_mode: CompileMode::Blocking,
+            worker_count: 1,
+            ..TierConfig::reth()
+        },
         jit_mode: JitMode::OutOfProcess,
         jit_helper_path: Some("/nonexistent/evm2-jit-helper".into()),
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     });
 
-    tb.pause();
-    assert!(tb.is_paused());
-    tb.resume();
-    assert!(!tb.is_paused());
+    let pause = tb.pause();
+    assert!(tb.stats().paused);
+    drop(pause);
+    assert!(!tb.stats().paused);
 
     // Shutdown is queued behind pause/resume and joins the backend thread, so every earlier
     // command has been handled once the backend is dropped.
@@ -934,119 +895,29 @@ fn blocking_out_of_process_pause_resume_does_not_stop_helper() {
 // ===========================================================================
 
 #[test]
-#[cfg(feature = "llvm")]
-fn blocking_mode() {
-    let tb = TestBackend::blocking_with_tuning(RuntimeTuning {
-        jit_worker_count: 1,
-        ..Default::default()
-    });
-
-    let req = || TestBackend::req_cancun(BYTECODE_RET42);
-
-    // First lookup should block until JIT finishes, then return Compiled.
-    let decision = tb.lookup(req());
-    assert!(
-        matches!(&decision, LookupDecision::Compiled(p) if p.kind == ProgramKind::Jit),
-        "blocking mode should return Compiled on first lookup, got: {decision:?}",
-    );
-
-    // Second lookup should hit the resident map immediately.
-    assert!(matches!(tb.lookup(req()), LookupDecision::Compiled(_)));
-
-    // Empty bytecodes return Ineligible (nothing to compile).
-    let decision = tb.lookup(TestBackend::req_cancun(&[]));
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Ineligible)));
-    assert_eq!(tb.stats().interpreter_fallbacks, 1);
-}
-
-#[test]
-fn default_jit_max_bytecode_len_matches_eth_limit() {
-    let tuning = RuntimeTuning::default();
-    let max_len_bytecode = vec![0; 24 * 1024];
-    let too_large_bytecode = vec![0; 24 * 1024 + 1];
-
-    assert_eq!(tuning.jit_max_bytecode_len, 24 * 1024);
-    assert!(tuning.should_compile(&max_len_bytecode));
-    assert!(!tuning.should_compile(&too_large_bytecode));
-}
-
-#[test]
-#[cfg(feature = "llvm")]
-fn jit_hotness_promotion() {
-    let tb =
-        TestBackend::with_tuning_1w(RuntimeTuning { jit_hot_threshold: 3, ..Default::default() });
-
-    let req = || TestBackend::req_cancun(BYTECODE_RET42);
-
-    // Below threshold: should remain NotReady.
-    for _ in 0..2 {
-        assert!(matches!(
-            tb.lookup(req()),
-            LookupDecision::Unavailable(LookupMissReason::NotReady)
-        ));
-    }
-
-    // Hit threshold and beyond: JIT should eventually compile.
-    let p = tb.trigger_jit_cancun(BYTECODE_RET42);
-    assert_eq!(p.kind, ProgramKind::Jit);
-
-    let stats = tb.wait_stats(|s| s.resident_entries >= 1 && s.lookup_hits >= 1);
-    assert!(stats.resident_entries >= 1);
-    assert!(stats.lookup_hits >= 1);
-}
-
-#[test]
-#[cfg(feature = "llvm")]
-fn jit_max_bytecode_len_prevents_promotion() {
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        jit_hot_threshold: 1,
-        jit_max_bytecode_len: 4,
-        ..Default::default()
-    });
-
-    let req = || TestBackend::req_cancun(BYTECODE_RET42);
-
-    // Send many lookups to exceed any threshold.
-    for _ in 0..20 {
-        let _ = tb.lookup(req());
-    }
-
-    // Give the backend time to process events.
-    std::thread::sleep(std::time::Duration::from_millis(200));
-
-    // Should be Ineligible — bytecode length exceeds jit_max_bytecode_len.
-    assert!(matches!(tb.lookup(req()), LookupDecision::Unavailable(LookupMissReason::Ineligible)));
-}
-
-#[test]
 #[cfg(all(unix, feature = "llvm"))]
 fn failed_compile_is_not_retried_until_cleared() {
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: true, worker_count: 1, idle_evict: None, ..TierConfig::reth() },
         jit_mode: JitMode::OutOfProcess,
         jit_helper_path: Some("/nonexistent/evm2-jit-helper".into()),
-        tuning: RuntimeTuning {
-            jit_worker_count: 1,
-            jit_hot_threshold: 1,
-            idle_evict_duration: None,
-            ..Default::default()
-        },
         ..Default::default()
     });
 
-    let lookup_rounds = || {
+    let rounds = || {
         for _ in 0..10 {
-            let _ = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
+            tb.request(BYTECODE_RET42);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };
 
     // Every compile fails at helper spawn, but the key is only dispatched once.
-    lookup_rounds();
+    rounds();
     tb.wait_stats(|s| s.compilations_failed == 1);
-    lookup_rounds();
-    tb.compile_jit(TestBackend::req_cancun(BYTECODE_RET42));
-    tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Failed));
+    rounds();
+    assert!(!tb.request(BYTECODE_RET42));
+    tb.compile_sync(BYTECODE_RET42).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
     let stats = tb.stats();
     assert_eq!(stats.compilations_dispatched, 1);
@@ -1054,7 +925,7 @@ fn failed_compile_is_not_retried_until_cleared() {
 
     // Clearing the resident map forgets the failure.
     tb.clear_resident();
-    lookup_rounds();
+    rounds();
     let stats = tb.wait_stats(|s| s.compilations_failed == 2);
     assert_eq!(stats.compilations_dispatched, 2);
 }
@@ -1066,25 +937,23 @@ fn clear_resident_discards_inflight_jit() {
         let (entered_tx, entered_rx) = chan::bounded(1);
         let (release_tx, release_rx) = chan::bounded(1);
         *STALE_RESULT_GATE.lock().unwrap() = Some((entered_tx, release_rx));
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
-            // SAFETY: the resolver returns the base host's unchanged builtin addresses.
+        let tb = TestBackend::new(BackendConfig {
+            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() }, /* SAFETY: the resolver returns the base host's unchanged builtin addresses. */
             host: unsafe {
                 HostConfig::for_types::<evm2::BaseEvmTypes>().with_resolver(gated_builtin_address)
             },
-            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
             ..Default::default()
         });
 
         std::thread::scope(|scope| {
             let compiling = scope.spawn(|| {
-                tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+                tb.compile_sync(BYTECODE_RET42).unwrap();
             });
             entered_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
             clear(&tb);
             // An ineligible request completes without a worker. Its notification proves the
             // earlier clear command was processed, while the real compilation is still held.
-            tb.compile_jit_sync(TestBackend::req_cancun(&[])).unwrap();
+            tb.compile_sync(&[]).unwrap();
             assert_eq!(tb.stats().pending_jobs, 1);
             release_tx.send(()).unwrap();
             compiling.join().unwrap();
@@ -1101,7 +970,7 @@ fn clear_resident_discards_inflight_jit() {
         );
 
         // The new generation still compiles and notifies normally.
-        tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+        tb.compile_sync(BYTECODE_RET42).unwrap();
         assert!(
             tb.get_compiled(alloy_primitives::keccak256(BYTECODE_RET42), SpecId::CANCUN).is_some()
         );
@@ -1115,7 +984,7 @@ fn clear_resident_discards_inflight_jit() {
 #[cfg(feature = "llvm")]
 fn jit_memory_tracks_compilation() {
     let tb =
-        TestBackend::with_tuning_1w(RuntimeTuning { jit_hot_threshold: 1, ..Default::default() });
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
 
     let baseline = tb.stats().jit_code_bytes;
 
@@ -1132,7 +1001,7 @@ fn compile_jit_sync_blocks() {
     let tb = TestBackend::default_1w();
 
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
-    tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+    tb.compile_sync(BYTECODE_RET42).unwrap();
 
     let program = tb.get_compiled(code_hash, SpecId::CANCUN);
     assert!(program.is_some(), "program should be resident after compile_jit_sync");
@@ -1141,9 +1010,10 @@ fn compile_jit_sync_blocks() {
 
 #[test]
 fn sync_compile_wait_times_out() {
-    let tb = TestBackend::disabled_with_tuning(RuntimeTuning {
+    let tb = TestBackend::with_tier(TierConfig {
+        compile: false,
         sync_compile_timeout: std::time::Duration::from_millis(1),
-        ..Default::default()
+        ..TierConfig::reth()
     });
     let (_tx, rx) = chan::bounded(1);
 
@@ -1154,19 +1024,8 @@ fn sync_compile_wait_times_out() {
 #[test]
 #[cfg(feature = "llvm")]
 fn compile_jit_sync_deduplicates() {
-    let compiled_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let compiled_count2 = compiled_count.clone();
-
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
-        on_compilation: Some(Arc::new(move |event| {
-            if event.success {
-                compiled_count2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        })),
-        ..Default::default()
-    });
+    let tb =
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
 
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
@@ -1174,9 +1033,9 @@ fn compile_jit_sync_deduplicates() {
     let threads: Vec<_> = (0..4)
         .map(|_| {
             let b = tb.backend.clone();
-            let r = TestBackend::req_cancun(BYTECODE_RET42);
+            let Request { key, code } = TestBackend::req_cancun(BYTECODE_RET42);
             std::thread::spawn(move || {
-                let _ = b.compile_jit_sync(r);
+                let _ = b.compile_jit_sync(key, code);
             })
         })
         .collect();
@@ -1187,7 +1046,7 @@ fn compile_jit_sync_deduplicates() {
 
     assert!(tb.get_compiled(code_hash, SpecId::CANCUN).is_some());
     assert_eq!(
-        compiled_count.load(std::sync::atomic::Ordering::Relaxed),
+        tb.stats().compilations_succeeded,
         1,
         "should compile exactly once even with concurrent sync requests",
     );
@@ -1200,11 +1059,8 @@ fn compile_jit_sync_deduplicates() {
 #[test]
 #[cfg(feature = "llvm")]
 fn multiple_spec_ids() {
-    let tb = TestBackend::with_tuning(RuntimeTuning {
-        jit_hot_threshold: 1,
-        jit_worker_count: 2,
-        ..Default::default()
-    });
+    let tb =
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 2, ..TierConfig::reth() });
 
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
@@ -1227,11 +1083,12 @@ fn multiple_spec_ids() {
 #[test]
 #[cfg(feature = "llvm")]
 fn idle_eviction() {
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        jit_hot_threshold: 1,
-        idle_evict_duration: Some(std::time::Duration::from_millis(100)),
+    let tb = TestBackend::with_tier(TierConfig {
+        compile: true,
+        worker_count: 1,
+        idle_evict: Some(std::time::Duration::from_millis(100)),
         eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..Default::default()
+        ..TierConfig::reth()
     });
 
     tb.trigger_jit_cancun(BYTECODE_RET42);
@@ -1245,11 +1102,12 @@ fn idle_eviction() {
 #[test]
 #[cfg(feature = "llvm")]
 fn eviction_frees_jit_memory() {
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        jit_hot_threshold: 1,
-        idle_evict_duration: Some(std::time::Duration::from_millis(100)),
+    let tb = TestBackend::with_tier(TierConfig {
+        compile: true,
+        worker_count: 1,
+        idle_evict: Some(std::time::Duration::from_millis(100)),
         eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..Default::default()
+        ..TierConfig::reth()
     });
 
     let baseline = tb.stats().jit_code_bytes;
@@ -1276,36 +1134,59 @@ fn eviction_frees_jit_memory() {
 #[test]
 #[cfg(feature = "llvm")]
 fn memory_budget_eviction() {
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        jit_hot_threshold: 1,
+    let tb = TestBackend::with_tier(TierConfig {
         // Tiny budget: 1 byte — any entry should be evicted.
-        resident_code_cache_bytes: 1,
+        code_cache_bytes: 1,
         eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..Default::default()
+        ..on()
     });
 
-    // Hammer lookups so the entry promotes; we can't observe it as Compiled
-    // (eviction races with insertion under budget pressure), so wait on the
-    // evictions counter instead.
-    let req = TestBackend::req_cancun(BYTECODE_RET42);
+    // Ask until the program compiles; we can't observe it as ready (eviction races with
+    // insertion under budget pressure), so wait on the evictions counter instead.
     poll_until(std::time::Duration::from_secs(10), || {
-        let _ = tb.lookup(req);
+        tb.request(BYTECODE_RET42);
         if tb.stats().evictions >= 1 { Some(()) } else { None }
     });
 }
 
 #[test]
 #[cfg(feature = "llvm")]
+fn memory_budget_eviction_leaves_programs_that_something_holds() {
+    // Another backend's program, which stays alive, fixes the size of one program in memory.
+    let first = TestBackend::default_1w();
+    let _alive = first.trigger_jit_cancun(BYTECODE_RET42);
+    let one = backend::jit_total_bytes();
+
+    // The budget fits two programs of that size.
+    let tb = TestBackend::with_tier(TierConfig {
+        code_cache_bytes: one * 2 + one / 4,
+        eviction_sweep_interval: std::time::Duration::from_millis(50),
+        ..on()
+    });
+    let _held = tb.trigger_jit_cancun(BYTECODE_RET42);
+    assert_eq!(tb.stats().evictions, 0);
+
+    // A third program goes over the budget. The held one frees nothing when evicted, so the
+    // sweep evicts the new one.
+    poll_until(std::time::Duration::from_secs(10), || {
+        tb.request(BYTECODE_ADD);
+        (tb.stats().evictions >= 1).then_some(())
+    });
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Ready(_)));
+}
+
+#[test]
+#[cfg(feature = "llvm")]
 fn memory_budget_evicts_aot_entries() {
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
-        store: Some(Arc::new(RuntimeArtifactStore::new().unwrap())),
-        tuning: RuntimeTuning {
-            jit_worker_count: 1,
-            resident_code_cache_bytes: 1,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig {
+            compile: true,
+            worker_count: 1,
+            code_cache_bytes: 1,
             eviction_sweep_interval: std::time::Duration::from_millis(50),
-            ..Default::default()
+            ..TierConfig::reth()
         },
+        store: Some(Arc::new(RuntimeArtifactStore::new().unwrap())),
         ..Default::default()
     });
 
@@ -1325,12 +1206,8 @@ fn memory_budget_evicts_aot_entries() {
 
 #[test]
 #[cfg(feature = "llvm")]
-fn concurrent_lookup_same_key() {
-    let tb = TestBackend::with_tuning(RuntimeTuning {
-        jit_hot_threshold: 1,
-        jit_worker_count: 2,
-        ..Default::default()
-    });
+fn concurrent_status_reads_of_one_key() {
+    let tb = TestBackend::with_tier(TierConfig { worker_count: 2, ..on() });
 
     tb.trigger_jit_cancun(BYTECODE_RET42);
 
@@ -1340,11 +1217,8 @@ fn concurrent_lookup_same_key() {
             let b = tb.backend.clone();
             std::thread::spawn(move || {
                 for _ in 0..100 {
-                    let d = b.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-                    assert!(
-                        matches!(d, LookupDecision::Compiled(_)),
-                        "expected Compiled, got: {d:?}"
-                    );
+                    let status = b.status(&TestBackend::req_cancun(BYTECODE_RET42).key);
+                    assert!(matches!(status, CompileStatus::Ready(_)), "got: {status:?}");
                 }
             })
         })
@@ -1353,36 +1227,17 @@ fn concurrent_lookup_same_key() {
     for t in threads {
         t.join().unwrap();
     }
-
-    let stats = tb.wait_stats(|s| s.lookup_hits + s.events_dropped >= 800);
-    assert!(
-        stats.lookup_hits + stats.events_dropped >= 800,
-        "expected ≥800 hits+dropped, got hits={} dropped={}",
-        stats.lookup_hits,
-        stats.events_dropped,
-    );
 }
 
 #[test]
 #[cfg(feature = "llvm")]
 fn single_jit_admission_per_key() {
-    let compiled_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let compiled_count2 = compiled_count.clone();
+    let tb =
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 2, ..TierConfig::reth() });
 
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
-        tuning: RuntimeTuning { jit_hot_threshold: 1, jit_worker_count: 2, ..Default::default() },
-        on_compilation: Some(Arc::new(move |event| {
-            if event.success {
-                compiled_count2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        })),
-        ..Default::default()
-    });
-
-    // Many lookups to trigger admission multiple times.
+    // Many requests to trigger admission multiple times.
     for _ in 0..50 {
-        let _ = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
+        tb.request(BYTECODE_RET42);
     }
 
     tb.wait_compiled(BYTECODE_RET42, SpecId::CANCUN);
@@ -1390,58 +1245,7 @@ fn single_jit_admission_per_key() {
     // Give extra time for any spurious duplicate compilations.
     std::thread::sleep(std::time::Duration::from_millis(200));
 
-    assert_eq!(
-        compiled_count.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "key should be compiled exactly once",
-    );
-}
-
-#[test]
-#[cfg(feature = "llvm")]
-fn stats_accuracy_concurrent() {
-    let tb =
-        TestBackend::with_tuning_1w(RuntimeTuning { jit_hot_threshold: 1, ..Default::default() });
-
-    tb.trigger_jit_cancun(BYTECODE_RET42);
-
-    let before = tb.stats();
-
-    let n_threads = 4u64;
-    let n_lookups = 50u64;
-    let threads: Vec<_> = (0..n_threads)
-        .map(|_| {
-            let b = tb.backend.clone();
-            std::thread::spawn(move || {
-                for _ in 0..n_lookups {
-                    let _ = b.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-                }
-            })
-        })
-        .collect();
-
-    for t in threads {
-        t.join().unwrap();
-    }
-
-    let total_lookups = n_threads * n_lookups;
-    // Stats are updated asynchronously by the backend; on overflow events drop.
-    // Pre-existing in-flight events from trigger_jit_cancun may also slip in,
-    // so use `>=` rather than equality.
-    let after = tb.wait_stats(|s| {
-        let new_hits = s.lookup_hits - before.lookup_hits;
-        let new_dropped = s.events_dropped - before.events_dropped;
-        new_hits + new_dropped >= total_lookups
-    });
-    let new_hits = after.lookup_hits - before.lookup_hits;
-    let new_dropped = after.events_dropped - before.events_dropped;
-    let new_misses = after.lookup_misses - before.lookup_misses;
-
-    assert!(
-        new_hits + new_dropped >= total_lookups,
-        "all lookups should be accounted for: hits={new_hits} dropped={new_dropped} total={total_lookups}",
-    );
-    assert_eq!(new_misses, 0, "all lookups should be hits");
+    assert_eq!(tb.stats().compilations_succeeded, 1, "key should be compiled exactly once");
 }
 
 // ===========================================================================
@@ -1452,12 +1256,12 @@ fn stats_accuracy_concurrent() {
 #[cfg(feature = "llvm")]
 fn clear_during_active_work() {
     let tb =
-        TestBackend::with_tuning_1w(RuntimeTuning { jit_hot_threshold: 1, ..Default::default() });
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
 
     // Fire many JIT requests to keep workers busy.
     for i in 0u8..20 {
         let bytecode = indexed_bytecode(i);
-        let _ = tb.lookup(TestBackend::req_cancun(&bytecode));
+        tb.request(&bytecode);
     }
 
     // Clear while work is in-flight.
@@ -1473,19 +1277,14 @@ fn clear_during_active_work() {
 #[cfg(feature = "llvm")]
 fn set_enabled_during_compilation() {
     let tb =
-        TestBackend::with_tuning_1w(RuntimeTuning { jit_hot_threshold: 1, ..Default::default() });
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
 
     // Trigger JIT.
-    for _ in 0..5 {
-        let _ = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-    }
+    tb.request(BYTECODE_RET42);
 
     // Disable while compilation may be in progress.
     tb.set_enabled(false).unwrap();
-    assert!(matches!(
-        tb.lookup(TestBackend::req_cancun(BYTECODE_RET42)),
-        LookupDecision::Unavailable(LookupMissReason::Disabled)
-    ));
+    assert!(!tb.enabled());
 
     // Re-enable and check compilation eventually completes.
     tb.set_enabled(true).unwrap();
@@ -1493,35 +1292,22 @@ fn set_enabled_during_compilation() {
 }
 
 // ===========================================================================
-// Tests: on_compilation callback.
+// Tests: compile statistics.
 // ===========================================================================
 
 #[test]
 #[cfg(feature = "llvm")]
-fn on_compilation_callback() {
-    let events: Arc<Mutex<Vec<CompilationEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let events2 = events.clone();
+fn compilation_is_counted_and_timed() {
+    let tb =
+        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
+    assert_eq!(tb.stats().compile_time, std::time::Duration::ZERO);
 
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
-        tuning: RuntimeTuning { jit_hot_threshold: 1, jit_worker_count: 1, ..Default::default() },
-        on_compilation: Some(Arc::new(move |event| {
-            events2.lock().unwrap().push(event);
-        })),
-        ..Default::default()
-    });
-
-    let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
     tb.trigger_jit_cancun(BYTECODE_RET42);
 
-    let captured = events.lock().unwrap();
-    assert_eq!(captured.len(), 1, "expected exactly one compilation event");
-    let event = &captured[0];
-    assert_eq!(event.code_hash, code_hash);
-    assert_eq!(event.spec_id, SpecId::CANCUN);
-    assert!(event.success);
-    assert_eq!(event.kind, CompilationKind::Jit);
-    assert!(!event.duration.is_zero());
+    let stats = tb.stats();
+    assert_eq!(stats.compilations_succeeded, 1);
+    assert_eq!(stats.compilations_failed, 0);
+    assert!(!stats.compile_time.is_zero());
 }
 
 // ===========================================================================
@@ -1532,10 +1318,9 @@ fn on_compilation_callback() {
 #[cfg(feature = "llvm")]
 fn prepare_aot_persist_and_load() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
         store: Some(store.clone()),
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     });
 
@@ -1567,16 +1352,15 @@ fn failed_aot_persist_is_not_retried_until_cleared() {
             Arc::new(AotFailureStore { inner: RuntimeArtifactStore::new().unwrap(), failure })
                 as Arc<dyn ArtifactStore>
         });
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
+        let tb = TestBackend::new(BackendConfig {
+            tier: TierConfig {
+                compile: true,
+                worker_count: 1,
+                idle_evict: None,
+                ..TierConfig::reth()
+            },
             aot: store.is_some(),
             store,
-            tuning: RuntimeTuning {
-                jit_worker_count: 1,
-                jit_hot_threshold: 1,
-                idle_evict_duration: None,
-                ..Default::default()
-            },
             ..Default::default()
         });
         let req = || AotRequest {
@@ -1590,9 +1374,7 @@ fn failed_aot_persist_is_not_retried_until_cleared() {
         assert_eq!(tb.stats().compilations_failed, 1, "failure case {failure:?}");
         for _ in 0..10 {
             if !matches!(failure, AotFailure::NoStore) {
-                let misses = tb.stats().lookup_misses;
-                let _ = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-                tb.wait_stats(|s| s.lookup_misses > misses);
+                tb.request(BYTECODE_RET42);
             }
             // Also acts as a completion barrier and checks suppressed requests notify callers.
             tb.prepare_aot_sync(req()).unwrap();
@@ -1609,7 +1391,7 @@ fn failed_aot_persist_is_not_retried_until_cleared() {
         // In JIT mode an explicit AOT failure must not suppress the other compilation kind.
         // In AOT mode even compile_jit_sync deliberately requests AOT output.
         if matches!(failure, AotFailure::NoStore) {
-            tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+            tb.compile_sync(BYTECODE_RET42).unwrap();
             let program = tb.get_compiled(req().code_hash, SpecId::CANCUN).unwrap();
             assert_eq!(program.kind, ProgramKind::Jit);
             assert_eq!(tb.stats().compilations_succeeded, 1);
@@ -1625,24 +1407,23 @@ fn failed_aot_persist_allows_jit_retry() {
     for failure in
         [AotFailure::Persist, AotFailure::ReloadMissing, AotFailure::ReloadError, AotFailure::Link]
     {
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
+        let tb = TestBackend::new(BackendConfig {
+            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
             store: Some(Arc::new(AotFailureStore {
                 inner: RuntimeArtifactStore::new().unwrap(),
                 failure,
             })),
-            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
             ..Default::default()
         });
         let req = TestBackend::req_cancun(BYTECODE_RET42);
         tb.prepare_aot_sync(AotRequest {
             code_hash: req.key.code_hash,
-            code: req.code.to_bytes(),
+            code: req.code.clone(),
             spec_id: req.key.spec_id,
         })
         .unwrap();
         assert_eq!(tb.stats().compilations_failed, 1);
-        tb.compile_jit_sync(req).unwrap();
+        tb.compile_jit_sync(req.key, req.code.clone()).unwrap();
         assert_eq!(
             tb.get_compiled(req.key.code_hash, req.key.spec_id).unwrap().kind,
             ProgramKind::Jit
@@ -1655,19 +1436,23 @@ fn failed_aot_persist_allows_jit_retry() {
 
 #[test]
 #[cfg(feature = "llvm")]
-fn blocking_aot_mode_compiles_miss_to_aot() {
+fn aot_mode_compiles_requests_to_aot() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig {
+            compile: true,
+            compile_mode: CompileMode::Blocking,
+            worker_count: 1,
+            ..TierConfig::reth()
+        },
         aot: true,
-        blocking: true,
         store: Some(store.clone()),
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     });
 
-    let decision = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
-    assert!(matches!(&decision, LookupDecision::Compiled(p) if p.kind == ProgramKind::Aot));
+    tb.compile_sync(BYTECODE_RET42).unwrap();
+    let status = tb.status(BYTECODE_RET42, SpecId::CANCUN);
+    assert!(matches!(&status, CompileStatus::Ready(p) if p.kind == ProgramKind::Aot));
     assert_eq!(store.len(), 1);
 }
 
@@ -1675,10 +1460,9 @@ fn blocking_aot_mode_compiles_miss_to_aot() {
 #[cfg(feature = "llvm")]
 fn prepare_aot_batch_persist_and_load() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
         store: Some(store.clone()),
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     });
 
@@ -1713,10 +1497,9 @@ fn aot_artifacts_survive_restart() {
 
     // First backend: compile and persist an AOT artifact.
     {
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
+        let tb = TestBackend::new(BackendConfig {
+            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
             store: Some(store.clone()),
-            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
             ..Default::default()
         });
 
@@ -1734,10 +1517,10 @@ fn aot_artifacts_survive_restart() {
     {
         let tb = TestBackend::with_store(store, Default::default());
 
-        let decision = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
+        let status = tb.status(BYTECODE_RET42, SpecId::CANCUN);
         assert!(
-            matches!(&decision, LookupDecision::Compiled(p) if p.kind == ProgramKind::Aot),
-            "expected AOT hit after restart, got: {decision:?}",
+            matches!(&status, CompileStatus::Ready(p) if p.kind == ProgramKind::Aot),
+            "expected AOT hit after restart, got: {status:?}",
         );
         assert_eq!(tb.stats().resident_entries, 1);
     }
@@ -1751,10 +1534,9 @@ fn preload_aot_seeds_resident() {
 
     // First backend: compile and persist.
     {
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
+        let tb = TestBackend::new(BackendConfig {
+            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
             store: Some(store.clone()),
-            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
             ..Default::default()
         });
 
@@ -1780,10 +1562,9 @@ fn preload_aot_skips_stale_abi_version() {
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
     {
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
+        let tb = TestBackend::new(BackendConfig {
+            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
             store: Some(store.clone()),
-            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
             ..Default::default()
         });
         tb.prepare_aot_sync(AotRequest {
@@ -1802,8 +1583,8 @@ fn preload_aot_skips_stale_abi_version() {
         .store(&stale_key, &stale_manifest, &std::fs::read(&stored.object_path).unwrap())
         .unwrap();
 
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
         store: Some(stale_store.clone()),
         ..Default::default()
     });
@@ -1819,10 +1600,9 @@ fn preload_aot_skips_manifest_key_mismatch() {
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
     {
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
+        let tb = TestBackend::new(BackendConfig {
+            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
             store: Some(store.clone()),
-            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
             ..Default::default()
         });
         tb.prepare_aot_sync(AotRequest {
@@ -1839,10 +1619,7 @@ fn preload_aot_skips_manifest_key_mismatch() {
     let mismatched_store = Arc::new(RuntimeArtifactStore::new().unwrap());
     mismatched_store.store(&key, &manifest, &std::fs::read(&stored.object_path).unwrap()).unwrap();
 
-    let tb = TestBackend::with_store(
-        mismatched_store,
-        RuntimeTuning { jit_worker_count: 1, ..Default::default() },
-    );
+    let tb = TestBackend::with_store(mismatched_store, on());
     assert_eq!(tb.stats().resident_entries, 0);
 
     // The probe rejects it too, so the artifact is recompiled.
@@ -1857,20 +1634,20 @@ fn preload_aot_skips_manifest_key_mismatch() {
 
 #[test]
 fn compile_config_hash_covers_every_compile_input() {
-    let hash = |config: RuntimeConfig| storage::compile_config_hash(&config);
-    let base = RuntimeConfig::default();
+    let hash = |config: BackendConfig| storage::compile_config_hash(&config);
+    let base = BackendConfig::default();
     let mut gas_params = evm2::Version::base(SpecId::CANCUN).gas_params;
-    let with_gas_params = RuntimeConfig { gas_params: Some(gas_params), ..Default::default() };
+    let with_gas_params = BackendConfig { gas_params: Some(gas_params), ..Default::default() };
     *gas_params.get_mut(evm2::version::GasId::ExpByte) += 1;
 
     let hashes = [
         hash(base.clone()),
-        hash(RuntimeConfig { debug_assertions: !base.debug_assertions, ..base.clone() }),
-        hash(RuntimeConfig { single_error: !base.single_error, ..base.clone() }),
-        hash(RuntimeConfig { no_dedup: !base.no_dedup, ..base.clone() }),
-        hash(RuntimeConfig { no_dse: !base.no_dse, ..base.clone() }),
+        hash(BackendConfig { debug_assertions: !base.debug_assertions, ..Default::default() }),
+        hash(BackendConfig { single_error: !base.single_error, ..Default::default() }),
+        hash(BackendConfig { no_dedup: !base.no_dedup, ..Default::default() }),
+        hash(BackendConfig { no_dse: !base.no_dse, ..Default::default() }),
         hash(with_gas_params),
-        hash(RuntimeConfig { gas_params: Some(gas_params), ..base }),
+        hash(BackendConfig { gas_params: Some(gas_params), ..Default::default() }),
     ];
     for (i, a) in hashes.iter().enumerate() {
         assert!(hashes[i + 1..].iter().all(|b| a != b), "hash {i} collides");
@@ -1889,11 +1666,10 @@ fn artifacts_are_scoped_to_compile_config() {
         code: Bytes::from_static(BYTECODE_RET42),
         spec_id: SpecId::CANCUN,
     };
-    let config = |gas_params| RuntimeConfig {
-        enabled: true,
+    let config = |gas_params| BackendConfig {
+        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
         store: Some(store.clone()),
         gas_params,
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     };
 
@@ -1924,10 +1700,9 @@ fn prepare_aot_already_persisted_not_resident() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
         store: Some(store.clone()),
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     });
 
@@ -1972,15 +1747,14 @@ fn prepare_aot_persists_jit_resident() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
         store: Some(store.clone()),
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     });
 
     // JIT-compile first.
-    tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+    tb.compile_sync(BYTECODE_RET42).unwrap();
     let p = tb.get_compiled(code_hash, SpecId::CANCUN).unwrap();
     assert_eq!(p.kind, ProgramKind::Jit);
     assert_eq!(tb.stats().resident_entries, 1);
@@ -1988,7 +1762,7 @@ fn prepare_aot_persists_jit_resident() {
     let dispatched_before = tb.stats().compilations_dispatched;
 
     // JIT requests still reuse the resident program.
-    tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+    tb.compile_sync(BYTECODE_RET42).unwrap();
     assert_eq!(tb.stats().compilations_dispatched, dispatched_before);
 
     let req =
@@ -2002,7 +1776,7 @@ fn prepare_aot_persists_jit_resident() {
 
     // Both request kinds reuse the resident AOT program.
     tb.prepare_aot_sync(req.clone()).unwrap();
-    tb.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+    tb.compile_sync(BYTECODE_RET42).unwrap();
     assert_eq!(tb.stats().compilations_dispatched, dispatched_after);
     assert_eq!(tb.get_compiled(code_hash, SpecId::CANCUN).unwrap().kind, ProgramKind::Aot);
 
@@ -2018,14 +1792,13 @@ fn prepare_aot_persists_jit_resident() {
 #[test]
 #[cfg(feature = "llvm")]
 fn prepare_aot_preserves_jit_resident_on_failure() {
-    let tb = TestBackend::new(RuntimeConfig {
-        enabled: true,
+    let tb = TestBackend::new(BackendConfig {
+        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
         store: Some(Arc::new(EmptyStore)),
-        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
         ..Default::default()
     });
     let req = TestBackend::req_cancun(BYTECODE_RET42);
-    tb.compile_jit_sync(req).unwrap();
+    tb.compile_jit_sync(req.key, req.code.clone()).unwrap();
     let jit = tb.get_compiled(req.key.code_hash, req.key.spec_id).unwrap();
     assert_eq!(jit.kind, ProgramKind::Jit);
     let before = tb.stats();
@@ -2033,7 +1806,7 @@ fn prepare_aot_preserves_jit_resident_on_failure() {
     // EmptyStore accepts writes but cannot return the artifact for loading.
     tb.prepare_aot_sync(AotRequest {
         code_hash: req.key.code_hash,
-        code: req.code.to_bytes(),
+        code: req.code.clone(),
         spec_id: req.key.spec_id,
     })
     .unwrap();
@@ -2044,34 +1817,31 @@ fn prepare_aot_preserves_jit_resident_on_failure() {
 }
 
 // ===========================================================================
-// Tests: cold-entry eviction.
+// Tests: epochs.
 // ===========================================================================
 
 #[test]
 #[cfg(feature = "llvm")]
-fn cold_entries_are_evicted() {
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        jit_hot_threshold: 2,
-        jit_max_pending_jobs: 1,
-        idle_evict_duration: Some(std::time::Duration::from_millis(20)),
-        eviction_sweep_interval: std::time::Duration::from_millis(10),
-        event_drain_interval: std::time::Duration::from_millis(10),
-        ..Default::default()
+fn a_program_that_runs_survives_idle_eviction_and_an_idle_one_does_not() {
+    // Idle for two sweep intervals, which the sweeps count in epochs.
+    let tb = TestBackend::with_tier(TierConfig {
+        idle_evict: Some(std::time::Duration::from_millis(100)),
+        eviction_sweep_interval: std::time::Duration::from_millis(50),
+        ..on()
     });
+    let kept = tb.trigger_jit_cancun(BYTECODE_RET42);
+    tb.trigger_jit_cancun(BYTECODE_ADD);
 
-    for i in 0..10 {
-        let _ = tb.lookup(TestBackend::req_cancun(&indexed_bytecode(i)));
-    }
+    // A runner stores the epoch at every frame, which is what the frames of `kept` do here.
+    poll_until(std::time::Duration::from_secs(10), || {
+        kept.last_used.store(tb.epoch(), Ordering::Relaxed);
+        matches!(tb.status(BYTECODE_ADD, SpecId::CANCUN), CompileStatus::Absent).then_some(())
+    });
+    assert!(matches!(tb.status(BYTECODE_RET42, SpecId::CANCUN), CompileStatus::Ready(_)));
+    assert_eq!(tb.stats().evictions, 1);
 
-    let compile_me = indexed_bytecode(42);
-    for _ in 0..2 {
-        let _ = tb.lookup(TestBackend::req_cancun(&compile_me));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(tb.stats().resident_entries, 0);
-
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    tb.wait_compiled(&compile_me, SpecId::CANCUN);
+    // Asking again compiles the evicted code again.
+    tb.trigger_jit_cancun(BYTECODE_ADD);
 }
 
 // ===========================================================================
@@ -2085,11 +1855,10 @@ fn cold_entries_are_evicted() {
 #[cfg(feature = "llvm")]
 fn compiler_recycle_every_compilation() {
     let n = 5u8;
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        jit_hot_threshold: 1,
-        compiler_recycle_threshold: 1,
-        ..Default::default()
-    });
+    let tb = TestBackend::with_tier_tuning(
+        TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        Tuning { compiler_recycle_threshold: 1, ..Default::default() },
+    );
 
     for i in 0..n {
         let bc = indexed_bytecode(i);
@@ -2101,7 +1870,7 @@ fn compiler_recycle_every_compilation() {
 
 #[test]
 fn shutdown_propagates_worker_error() {
-    let backend = JitBackend::disabled();
+    let backend = JitBackend::from_config(BackendConfig::default()).unwrap();
     let (done_tx, done_rx) = chan::bounded(1);
     *backend.inner.thread.lock().unwrap() = Some(BackendThread {
         handle: std::thread::spawn(move || {
@@ -2113,52 +1882,4 @@ fn shutdown_propagates_worker_error() {
     let error = backend.inner.shutdown().unwrap_err();
     assert!(error.to_string().contains("controlled compile worker failure"));
     assert!(backend.inner.thread.lock().unwrap().is_none());
-}
-
-#[test]
-fn disabled_lookup_does_not_build_key() {
-    let backend = JitBackend::disabled();
-    let decision = backend.lookup_with_key(BYTECODE_RET42.into(), || {
-        panic!("disabled lookup must not build a cache key")
-    });
-    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Disabled)));
-}
-
-#[test]
-fn ineligible_lookup_does_not_build_key() {
-    for (blocking, code) in [(false, &[][..]), (false, &[0; 5][..]), (true, &[][..])] {
-        let tb = TestBackend::new(RuntimeConfig {
-            enabled: true,
-            blocking,
-            tuning: RuntimeTuning { jit_max_bytecode_len: 4, ..Default::default() },
-            ..Default::default()
-        });
-        let decision = tb.lookup_with_key(code.into(), || {
-            panic!("ineligible lookup must not build a cache key")
-        });
-        assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Ineligible)));
-        assert_eq!(tb.stats().interpreter_fallbacks, u64::from(blocking));
-        assert_eq!(tb.stats().lookup_hits, 0);
-        assert_eq!(tb.stats().lookup_misses, 0);
-        assert_eq!(tb.stats().events_queued, 0);
-    }
-}
-
-#[test]
-fn eligible_lookup_builds_key_once() {
-    for (limit, code) in [(4, &[0; 4][..]), (0, &[0; 5][..])] {
-        let tb = TestBackend::with_tuning(RuntimeTuning {
-            jit_max_bytecode_len: limit,
-            ..Default::default()
-        });
-        let req = TestBackend::req_cancun(code);
-        let mut key_calls = 0;
-        let decision = tb.lookup_with_key(req.code, || {
-            key_calls += 1;
-            req.key
-        });
-        assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::NotReady)));
-        assert_eq!(key_calls, 1);
-        assert_eq!(tb.stats().interpreter_fallbacks, 0);
-    }
 }

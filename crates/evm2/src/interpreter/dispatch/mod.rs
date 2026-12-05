@@ -49,6 +49,8 @@ macro_rules! for_each_opcode_value {
     };
 }
 
+use crate::interpreter::sx::{self, SxConfig};
+
 core::cfg_select! {
     tco => {
         mod tco;
@@ -124,6 +126,7 @@ where
     }
 
     for_each_opcode_value!(assign_instruction_table_entries);
+
     table
 }
 
@@ -186,6 +189,28 @@ where
     crate::for_each_spec!([] make_selector_match_loops)
 }
 
+/// Returns the match loop with superinstructions of each spec of selector `F`.
+#[cfg(dispatch_match)]
+const fn make_selector_sx_match_loops<T, F, const CUSTOM_SPEC_ID: u32>()
+-> [MatchLoop<T>; crate::SpecId::COUNT]
+where
+    T: EvmTypesHost,
+    F: EvmConfigSelector<T>,
+{
+    macro_rules! make_selector_sx_match_loops {
+        ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
+            [$(
+                imp::loops::$name::run::<
+                    T,
+                    SxConfig<F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>>,
+                > as MatchLoop<T>,
+            )*]
+        };
+    }
+
+    crate::for_each_spec!([] make_selector_sx_match_loops)
+}
+
 /// The match loops of the base configs for [`BaseEvmTypes`].
 ///
 /// The loops are instantiated here, inside non-generic functions, so that the crates that use the
@@ -235,6 +260,52 @@ pub(crate) mod base_match_loops {
     crate::for_each_spec!([] base_match_loops);
 }
 
+/// The match loops with superinstructions of the base configs for [`BaseEvmTypes`], instantiated
+/// here for the reason of [`base_match_loops`].
+#[cfg(dispatch_match)]
+pub(crate) mod base_sx_match_loops {
+    use super::*;
+
+    macro_rules! base_sx_match_loops {
+        ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
+            $(
+                /// Runs a frame without an inspector to its stop.
+                ///
+                /// # Safety
+                ///
+                /// The interpreter must be prepared for a run, with its host and bytecode set, and
+                /// its message must use this spec.
+                #[inline(never)]
+                pub(crate) unsafe fn $name(
+                    interpreter: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                ) -> InstrStop {
+                    // A spec that shares its predecessor's loop never uses its own.
+                    if const { shares_loop(crate::SpecId::$spec as usize) } {
+                        unreachable!()
+                    }
+                    // SAFETY: The caller upholds the contract of this function.
+                    unsafe {
+                        imp::loops::$name::run::<
+                            BaseEvmTypes,
+                            SxConfig<BaseEvmConfig<{ crate::SpecId::$spec as u32 }>>,
+                        >(interpreter)
+                    }
+                }
+            )*
+
+            /// Returns the loop with superinstructions of each base spec.
+            pub(crate) const fn all() -> [MatchLoop<BaseEvmTypes>; crate::SpecId::COUNT] {
+                share_equal_loops(
+                    SelectorOpcodeConfig::<BaseEvmTypes, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG,
+                    [$($name as MatchLoop<BaseEvmTypes>,)*],
+                )
+            }
+        };
+    }
+
+    crate::for_each_spec!([] base_sx_match_loops);
+}
+
 /// Returns whether the base spec `i` shares the loop of spec `i - 1`.
 #[cfg(dispatch_match)]
 const fn shares_loop(i: usize) -> bool {
@@ -278,6 +349,22 @@ impl<T: EvmTypesHost> BaseMatchLoops<T> {
     };
 }
 
+/// The match loops with superinstructions of [`BaseEvmConfigSelector`], shared like
+/// [`BaseMatchLoops`].
+#[cfg(dispatch_match)]
+pub(crate) struct BaseSxMatchLoops<T>(core::marker::PhantomData<fn() -> T>);
+
+#[cfg(dispatch_match)]
+impl<T: EvmTypesHost> BaseSxMatchLoops<T> {
+    pub(crate) const LOOPS: [MatchLoop<T>; crate::SpecId::COUNT] = match T::BASE_SX_MATCH_LOOPS {
+        Some(loops) => loops,
+        None => share_equal_loops(
+            SelectorOpcodeConfig::<T, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG,
+            SelectorInstrTables::<T, BaseEvmConfigSelector, { u32::MAX }>::SX_MATCH_LOOPS,
+        ),
+    };
+}
+
 pub(crate) struct ConfigInstrTables<T, C>(core::marker::PhantomData<fn() -> (T, C)>);
 
 impl<T, C> ConfigInstrTables<T, C>
@@ -293,6 +380,8 @@ where
     );
     #[cfg(dispatch_match)]
     pub(crate) const MATCH_LOOP: MatchLoop<T> = imp::loops::custom::run::<T, C>;
+    #[cfg(dispatch_match)]
+    pub(crate) const SX_MATCH_LOOP: MatchLoop<T> = imp::loops::custom::run::<T, SxConfig<C>>;
     pub(crate) const INSPECT_INSTRUCTIONS: &'static InstrTable<T> = &make_table::<T, C, DynInspector>(
         Self::base_table(
             SelectorInstrTables::<T, BaseEvmConfigSelector, { u32::MAX }>::INSPECT_INSTRUCTIONS,
@@ -326,6 +415,70 @@ where
     }
 }
 
+/// Dispatch table with superinstructions, and the matcher that translates code for it.
+pub(crate) struct SxTable<T: EvmTypesHost> {
+    /// The table that the table loops run; the match loops are those of the execution config.
+    #[cfg(not(dispatch_match))]
+    pub(crate) instructions: InstrTable<T>,
+    pub(crate) matcher: sx::Matcher,
+    marker: core::marker::PhantomData<fn() -> T>,
+}
+
+/// Returns `C`'s table `base` with the superinstructions that apply to `C`, if any do.
+const fn sx_table<T: EvmTypesHost, C: EvmConfig<T>>(
+    #[cfg_attr(dispatch_match, allow(unused_variables))] base: &'static InstrTable<T>,
+) -> SxTable<T> {
+    SxTable {
+        #[cfg(not(dispatch_match))]
+        instructions: make_table::<T, SxConfig<C>, NoInspector>(Some(base), Some(C::OPCODE_CONFIG)),
+        matcher: sx::Matcher::new(sx::ops::<T, C>()),
+        marker: core::marker::PhantomData,
+    }
+}
+
+impl<T, C> ConfigInstrTables<T, C>
+where
+    T: EvmTypesHost,
+    C: EvmConfig<T>,
+{
+    const SX_TABLE: &'static SxTable<T> = &sx_table::<T, C>(Self::INSTRUCTIONS);
+
+    /// The superinstruction table of `C`, if any superinstruction applies to it.
+    pub(crate) const SX: Option<&'static SxTable<T>> =
+        if Self::SX_TABLE.matcher.is_active() { Some(Self::SX_TABLE) } else { None };
+}
+
+struct SelectorSxTable<T, F, const CUSTOM_SPEC_ID: u32, const SPEC_ID: u32>(
+    core::marker::PhantomData<fn() -> (T, F)>,
+);
+
+impl<T, F, const CUSTOM_SPEC_ID: u32, const SPEC_ID: u32>
+    SelectorSxTable<T, F, CUSTOM_SPEC_ID, SPEC_ID>
+where
+    T: EvmTypesHost,
+    F: EvmConfigSelector<T>,
+{
+    const TABLE: &'static SxTable<T> = &sx_table::<T, F::Config<SPEC_ID, CUSTOM_SPEC_ID>>(
+        &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[SPEC_ID as usize],
+    );
+    const SX: Option<&'static SxTable<T>> =
+        if Self::TABLE.matcher.is_active() { Some(Self::TABLE) } else { None };
+}
+
+const fn selector_sx_tables<T, F, const CUSTOM_SPEC_ID: u32>()
+-> [Option<&'static SxTable<T>>; crate::SpecId::COUNT]
+where
+    T: EvmTypesHost,
+    F: EvmConfigSelector<T>,
+{
+    macro_rules! tables {
+        ([$t:ty, $f:ty] $($spec:ident $name:ident,)*) => {
+            [$(SelectorSxTable::<$t, $f, CUSTOM_SPEC_ID, { crate::SpecId::$spec as u32 }>::SX,)*]
+        };
+    }
+    crate::for_each_spec!([T, F] tables)
+}
+
 pub(crate) struct SelectorInstrTables<T, F, const CUSTOM_SPEC_ID: u32>(
     core::marker::PhantomData<fn() -> (T, F)>,
 );
@@ -342,6 +495,11 @@ where
     #[cfg(dispatch_match)]
     pub(crate) const MATCH_LOOPS: [MatchLoop<T>; crate::SpecId::COUNT] =
         make_selector_match_loops::<T, F, CUSTOM_SPEC_ID>();
+    #[cfg(dispatch_match)]
+    pub(crate) const SX_MATCH_LOOPS: [MatchLoop<T>; crate::SpecId::COUNT] =
+        make_selector_sx_match_loops::<T, F, CUSTOM_SPEC_ID>();
+    pub(crate) const SX: &'static [Option<&'static SxTable<T>>; crate::SpecId::COUNT] =
+        &selector_sx_tables::<T, F, CUSTOM_SPEC_ID>();
 }
 
 const fn instruction_changed<T: EvmTypesHost>(
