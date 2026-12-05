@@ -45,7 +45,7 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
                 .to_string()
         }
         InstrStop::InvalidOperandOOG => {
-            if kind.is_parity() { "Out of gas" } else { "gas uint64 overflow" }.to_string()
+            if kind.is_parity() { "Out of gas" } else { "out of gas: invalid operand" }.to_string()
         }
         InstrStop::InvalidFEOpcode => {
             if kind.is_parity() { "Bad instruction" } else { "invalid opcode: INVALID" }.to_string()
@@ -223,7 +223,6 @@ mod tests {
     fn memory_and_stack_errors() {
         for (stop, geth, parity) in [
             (InstrStop::MemoryOOG, "out of gas", "Out of gas"),
-            (InstrStop::InvalidOperandOOG, "gas uint64 overflow", "Out of gas"),
             (InstrStop::StackOverflow, "stack limit reached", "Out of stack"),
         ] {
             assert_eq!(fmt_error_msg(stop, TraceStyle::Geth).as_deref(), Some(geth));

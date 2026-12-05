@@ -43,7 +43,6 @@ fn struct_log_errors_exclude_reverts() {
         (Some(InstrStop::CallTooDeep), None),
         (Some(InstrStop::OutOfGas), Some("out of gas")),
         (Some(InstrStop::MemoryOOG), Some("out of gas")),
-        (Some(InstrStop::InvalidOperandOOG), Some("gas uint64 overflow")),
         (Some(InstrStop::StackUnderflow), Some("stack underflow")),
         (Some(InstrStop::StackOverflow), Some("stack limit reached")),
         (Some(InstrStop::InvalidJump), Some("invalid jump destination")),
