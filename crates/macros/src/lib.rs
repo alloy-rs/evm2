@@ -365,11 +365,11 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 #vis unsafe fn logic(
                     __evm2_pc: &mut evm2::interpreter::Pc,
                     __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
-                    slots: &mut [evm2::interpreter::Word],
+                    __evm2_slots: &mut [evm2::interpreter::Word],
                 ) -> evm2::interpreter::Result {
-                    debug_assert_eq!(slots.len(), #slot_count);
+                    debug_assert_eq!(__evm2_slots.len(), #slot_count);
                     #cx_setup
-                    let ptr = slots.as_mut_ptr();
+                    let ptr = __evm2_slots.as_mut_ptr();
                     #stack_bindings
                     #body
                 }
