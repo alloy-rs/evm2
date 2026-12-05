@@ -38,8 +38,10 @@
 //! sees and may change the inputs, [`Hooks::after`] the outputs, and [`Hooks::around`] runs the
 //! instruction itself, so it can skip it or run code after a failure. All of them
 //! get the program counter, the gas and the interpreter state, and through the state the host. A
-//! hook that returns an error halts the instruction with it. Hooks that run a child message
-//! through the host set [`Hooks::HOOKED`], as instructions that do so are `hooked`.
+//! hook that returns an error halts the instruction with it. An instruction that fails halts with
+//! its error even when `around` returns success, as it may have left the state half updated. Hooks
+//! that run a child message through the host set [`Hooks::HOOKED`], as instructions that do so are
+//! `hooked`.
 //!
 //! Some instructions also call hooks in the middle of their work, where they hold values that
 //! are not on the stack: [`Hooks::before_message`] and [`Hooks::after_message`] around the child
@@ -79,7 +81,8 @@
 //! Hooks see the stack words of instructions with automatic stack handling only. To run an
 //! instruction such as `CALL` and then work on the stack, a `hooked` custom instruction calls its
 //! stack handler, `call::<T>::execute(cx.pc, stack.reborrow(), cx.state)`, with
-//! [`Instruction`] in scope.
+//! [`Instruction`] in scope. The handler charges gas through `cx.state`, so the custom instruction
+//! must not use `cx.gas` after that call.
 //!
 //! The interpreter runs inspector step hooks around a wrapped opcode. Compiled code runs a
 //! wrapped opcode by calling its instruction, or leaves the frame to the interpreter.
@@ -173,11 +176,10 @@ pub trait InstructionLogic<T: EvmTypesHost>: Hookable<T> {
     /// the words it pushes.
     ///
     /// This does everything the opcode does, dynamic gas included, except checking the stack
-    /// bounds and charging the static gas. `cx.pc` is the opcode's program counter, which an
-    /// instruction that reads immediates uses and moves. The dispatch then moves it past the
-    /// installed opcode and its immediates, unless the opcode is `JUMP` or `JUMPI`, so the logic
-    /// of `JUMP` and `JUMPI` is correct only at those opcodes. When the logic runs a child message,
-    /// as a [`Hooked`] with [`Hooks::HOOKED`] may, the caller must be `hooked` too.
+    /// bounds and charging the static gas. `cx.pc` is the program counter of the running opcode,
+    /// whose immediates an instruction such as `PUSH1` reads. `JUMP` and `JUMPI` move it
+    /// themselves, so they have no logic. When the logic runs a child message, as a [`Hooked`]
+    /// with [`Hooks::HOOKED`] may, the caller must be `hooked` too.
     #[inline(always)]
     fn logic(
         cx: &mut GasInstructionCx<'_, '_, '_, T>,
@@ -217,7 +219,9 @@ pub trait Hooks<T: EvmTypesHost, I: Hookable<T>> {
     }
 
     /// Runs the instruction through `run`. The default runs [`Self::before`], the instruction and
-    /// [`Self::after`].
+    /// [`Self::after`]. When `run` fails, the instruction halts with its error whatever this
+    /// returns. `JUMP` and `JUMPI` move the program counter themselves: a hook that skips them
+    /// must fail, or the opcode runs again.
     #[inline(always)]
     fn around<'state, 'host>(
         cx: &mut GasInstructionCx<'_, 'state, 'host, T>,

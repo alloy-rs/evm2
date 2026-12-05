@@ -37,6 +37,9 @@ use syn::{
 /// - `#[instruction(no_stack_preamble)]`: Disables automatic stack input and output handling. The
 ///   body receives a `stack` local and is responsible for all stack reads, writes, and bounds
 ///   checks.
+/// - `#[instruction(no_logic)]`: Generates no `InstructionLogic` and no `Instruction::LOGIC`, for
+///   an instruction whose logic is only correct at its own opcode, such as one that moves the
+///   program counter itself.
 /// - `#[instruction(dynamic_gas)]`: Exposes `cx.gas` and marks the instruction as needing access to
 ///   mutable gas state.
 /// - `#[instruction(hooked)]`: Marks an instruction that may run inspector hooks or host code that
@@ -155,6 +158,7 @@ impl Parse for InstructionAttr {
 #[derive(Clone, Default)]
 struct InstructionAttrs {
     no_stack_preamble: bool,
+    no_logic: bool,
     dynamic_gas: bool,
     hooked: bool,
     evm_types: Option<Type>,
@@ -170,6 +174,9 @@ impl InstructionAttrs {
             match arg {
                 InstructionAttr::Flag(arg) if arg == "no_stack_preamble" => {
                     attrs.no_stack_preamble = true;
+                }
+                InstructionAttr::Flag(arg) if arg == "no_logic" => {
+                    attrs.no_logic = true;
                 }
                 InstructionAttr::Flag(arg) if arg == "dynamic_gas" => {
                     attrs.dynamic_gas = true;
@@ -401,10 +408,8 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         // it would access the split-off gas through the state.
         let run_body = if has_hooks || instruction_attrs.dynamic_gas {
             quote! {
-                (|| -> evm2::interpreter::Result {
-                    #hooked_cx_setup
-                    #hooked_body
-                })()?;
+                #hooked_cx_setup
+                #hooked_body
             }
         } else {
             quote! {
@@ -412,7 +417,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                     &mut *__evm2_cx.pc,
                     stack,
                     &mut *__evm2_cx.state,
-                )?;
+                )
             }
         };
         let hookable = quote! {
@@ -421,30 +426,20 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             type Base = Self;
 
             #[inline(always)]
-            #[allow(unused_mut, unused_variables, clippy::redundant_closure_call)]
+            #[allow(unused_mut, unused_variables)]
             fn execute_hooked<#hooks_bound>(
                 __evm2_pc: &mut evm2::interpreter::Pc,
-                mut stack: evm2::interpreter::StackMut<'_>,
+                __evm2_stack: evm2::interpreter::StackMut<'_>,
                 __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
             ) -> evm2::interpreter::Result {
-                let (__evm2_gas, __evm2_state) = unsafe {
-                    evm2::interpreter::private::split_gas_state(__evm2_state)
-                };
-                let mut __evm2_cx = evm2::interpreter::private::GasInstructionCx::<#evm_types> {
-                    pc: __evm2_pc,
-                    gas: __evm2_gas,
-                    state: __evm2_state,
-                    _non_exhaustive: (),
-                };
-                <#hooks_ident as evm2::interpreter::Hooks<#evm_types, Self>>::around(
-                    &mut __evm2_cx,
-                    [],
-                    |__evm2_cx, _| {
+                evm2::interpreter::private::execute_on_stack::<#evm_types, Self, #hooks_ident>(
+                    __evm2_pc,
+                    __evm2_stack,
+                    __evm2_state,
+                    |__evm2_cx, mut stack| {
                         #run_body
-                        Ok([])
                     },
-                )?;
-                Ok(())
+                )
             }
 
             fn logic_hooked<#hooks_bound>(
@@ -505,7 +500,11 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             const LOGIC: Option<evm2::interpreter::private::RawLogic<#evm_types>> =
                 Some(evm2::interpreter::private::RawLogic::new::<Self, ()>());
         };
-        (hookable, Some(logic), Some(logic_const))
+        if instruction_attrs.no_logic {
+            (hookable, None, None)
+        } else {
+            (hookable, Some(logic), Some(logic_const))
+        }
     };
     quote! {
         #(#fn_attrs)*
@@ -704,7 +703,12 @@ fn rewrite_body(
                                 evm2::interpreter::Word::from(__evm2_value)
                             }}
                         };
-                        Some(quote! { (*#ident = #value) })
+                        // The check keeps a shadowing binding of another type from changing what
+                        // the write does.
+                        Some(quote! {{
+                            evm2::interpreter::private::check_output(&#ident);
+                            *#ident = #value;
+                        }})
                     }
                     _ => None,
                 };

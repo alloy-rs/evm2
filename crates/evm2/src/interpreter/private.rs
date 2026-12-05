@@ -118,6 +118,13 @@ unsafe fn run_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
     Ok(())
 }
 
+/// Fails to compile unless `out` is an output word. `#[instruction]` calls it where it turns
+/// `out.write(x)` into an assignment.
+#[inline(always)]
+pub const fn check_output(out: &&mut Word) {
+    let _ = out;
+}
+
 /// Executes `I`, an instruction with automatic stack handling, through its logic with hooks `H`.
 #[inline(always)]
 pub fn execute_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
@@ -125,6 +132,8 @@ pub fn execute_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
     mut stack: StackMut<'_>,
     state: &mut InterpreterState<'_, '_, T>,
 ) -> Result {
+    // The stack checks room for at most one output.
+    const { assert!(I::Outputs::LEN <= 1) };
     let slots = stack.instr_stack_setup(I::Inputs::LEN, I::Outputs::LEN)?;
     // SAFETY: The stack holds the inputs.
     let inputs = unsafe { I::Inputs::read(slots) };
@@ -142,6 +151,9 @@ pub fn execute_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
 }
 
 /// Runs the logic `body` of instruction `I` with hooks `H` on `SLOTS` local stack slots.
+///
+/// An error from `body` stays the result even when the hooks return success, as it may leave the
+/// interpreter state half updated.
 #[inline(always)]
 pub fn logic_on_slots<
     'state,
@@ -156,15 +168,50 @@ pub fn logic_on_slots<
     body: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, *mut Word) -> Result,
 ) -> Result<I::Outputs> {
     const { assert!(SLOTS >= I::Inputs::LEN && SLOTS >= I::Outputs::LEN) };
-    H::around(cx, inputs, |cx, inputs| {
+    let mut stop = Ok(());
+    let outputs = H::around(cx, inputs, |cx, inputs| {
         let mut slots = [Word::ZERO; SLOTS];
         let slots = slots.as_mut_ptr();
         // SAFETY: The slots hold the inputs.
         unsafe { inputs.write(slots) };
-        body(cx, slots)?;
+        stop = body(cx, slots);
+        stop?;
         // SAFETY: The slots hold the outputs.
         Ok(unsafe { I::Outputs::read(slots) })
-    })
+    });
+    stop?;
+    outputs
+}
+
+/// Executes `body`, the stack handling body of instruction `I`, with hooks `H`.
+///
+/// An error from `body` stays the result even when the hooks return success, as it may leave the
+/// interpreter state half updated.
+#[inline(always)]
+pub fn execute_on_stack<
+    'stack,
+    'state,
+    'host,
+    T: EvmTypesHost,
+    I: Hookable<T, Inputs = [Word; 0], Outputs = [Word; 0]>,
+    H: Hooks<T, I>,
+>(
+    pc: &mut Pc,
+    stack: StackMut<'stack>,
+    state: &mut InterpreterState<'state, 'host, T>,
+    body: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, StackMut<'stack>) -> Result,
+) -> Result {
+    // SAFETY: `gas` is only used through `cx`.
+    let (gas, state) = unsafe { split_gas_state(state) };
+    let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
+    let mut stop = Ok(());
+    let result = H::around(&mut cx, [], |cx, _| {
+        stop = body(cx, stack);
+        stop?;
+        Ok([])
+    });
+    stop?;
+    result.map(drop)
 }
 
 /// The hook points inside instruction bodies, which run the hooks of a [`Points`] or nothing.

@@ -31,6 +31,7 @@ const NESTED_SUB_OPCODE: u8 = 0x25;
 const GATED_DIV_OPCODE: u8 = 0x26;
 const HOOKED_TIMESTAMP_OPCODE: u8 = 0x27;
 const HOOKED_SSTORE_OPCODE: u8 = 0x28;
+const SWALLOWED_MLOAD_OPCODE: u8 = 0x29;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -167,6 +168,22 @@ impl Hooks<TestTypes, instr::div<TestTypes>> for RevertOnZero {
     }
 }
 
+/// Turns a failed `MLOAD` into a zero word.
+struct SwallowErrors;
+
+impl Hooks<TestTypes, instr::mload<TestTypes>> for SwallowErrors {
+    fn around<'state, 'host>(
+        cx: &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+        inputs: [Word; 1],
+        run: impl FnOnce(
+            &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+            [Word; 1],
+        ) -> Result<[Word; 1]>,
+    ) -> Result<[Word; 1]> {
+        Ok(run(cx, inputs).unwrap_or([Word::ZERO]))
+    }
+}
+
 /// Writes transient storage before `TIMESTAMP`, then adds the block number to its output and
 /// charges [`HOOK_GAS`].
 struct TimestampHooks;
@@ -239,6 +256,10 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     config.set_instruction::<HookedSub>(HOOKED_SUB_OPCODE, 0);
     config.set_instruction::<Hooked<HookedSub, Double>>(NESTED_SUB_OPCODE, 0);
     config.set_instruction::<Hooked<instr::div<TestTypes>, RevertOnZero>>(GATED_DIV_OPCODE, 0);
+    config.set_instruction::<Hooked<instr::mload<TestTypes>, SwallowErrors>>(
+        SWALLOWED_MLOAD_OPCODE,
+        3,
+    );
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, TimestampHooks>>(
         HOOKED_TIMESTAMP_OPCODE,
         2,
@@ -396,6 +417,16 @@ fn around_hook_can_skip_the_instruction() {
 
     let interp = run_with(&[0, 10], &[GATED_DIV_OPCODE, op::STOP]);
     assert_eq!(interp.err, InstrStop::Revert);
+}
+
+#[test]
+fn around_hook_cannot_hide_a_failure() {
+    let interp = run_with(&[32], &[SWALLOWED_MLOAD_OPCODE, op::STOP]);
+    assert_eq!(interp.err, InstrStop::Stop);
+    assert_eq!(interp.stack(), [Word::ZERO]);
+
+    let interp = run_with(&[u64::MAX], &[SWALLOWED_MLOAD_OPCODE, op::STOP]);
+    assert_ne!(interp.err, InstrStop::Stop);
 }
 
 #[test]
