@@ -13,7 +13,12 @@ use alloy_rpc_types_trace::{
         TransactionTrace, VmTrace,
     },
 };
-use evm2::{evm::InMemoryDB, utils::address_to_word};
+use evm2::{
+    BaseEvmTypes, Inspector,
+    evm::InMemoryDB,
+    interpreter::{Interpreter, Message, MessageResult},
+    utils::address_to_word,
+};
 use evm2_inspectors::tracing::{
     TracingInspector, TracingInspectorConfig, parity::populate_state_diff,
 };
@@ -1210,7 +1215,8 @@ fn precompile_exclusion_uses_original_callee_with_delegation() {
 const NEW_ACCOUNT_STATE_GAS: u64 = 183_600;
 
 /// The cost and used gas of the call or create step before the final `STOP`, as reported by
-/// parity `vmTrace` and geth struct logs under each config.
+/// parity `vmTrace` and geth struct logs under each config. The two costs differ only for a
+/// creation, whose parity cost includes the gas it forwards to the child.
 ///
 /// The expected costs in the tests below come from running the same bytecode on go-ethereum
 /// `a0cba163b1f17f6044df84502ff13036dffb5de1` (`evm 1.17.11-unstable-a0cba163`) with
@@ -1221,8 +1227,10 @@ struct CallStep {
     gas_remaining: u64,
     /// Gas limit of the child, if one started.
     child_gas_limit: Option<u64>,
-    /// Parity cost, which equals the geth cost.
+    /// Parity cost.
     cost: u64,
+    /// Geth struct log cost.
+    geth_cost: u64,
     /// Parity used gas, with and without step deltas.
     used: u64,
 }
@@ -1263,8 +1271,7 @@ fn call_step_funded(
     .geth_traces(0, false, Default::default(), Default::default());
     let log = geth.struct_logs.iter().rev().find(|log| log.gas == step.0).unwrap();
     assert_eq!(cost_without_deltas, cost);
-    assert_eq!(log.gas_cost, cost);
-    CallStep { gas_remaining: step.0, child_gas_limit: step.1, cost, used }
+    CallStep { gas_remaining: step.0, child_gas_limit: step.1, cost, geth_cost: log.gas_cost, used }
 }
 
 #[test]
@@ -1277,6 +1284,7 @@ fn call_cost_includes_forwarded_gas() {
                 let code = hex::decode(format!("{prefix}604361ffff{opcode}00")).unwrap();
                 let step = call_step(&code, child, spec);
                 assert_eq!(step.cost, cold + 65_535);
+                assert_eq!(step.geth_cost, step.cost);
                 assert_eq!(step.used, step.gas_remaining - step.cost + 65_535 - spent);
             }
         }
@@ -1293,6 +1301,7 @@ fn call_cost_excludes_stipend() {
             let code = hex::decode(format!("{prefix}6043610400{opcode}00")).unwrap();
             let step = call_step(&code, &hex!("00"), spec);
             assert_eq!(step.cost, cost);
+            assert_eq!(step.geth_cost, step.cost);
             assert_eq!(step.used, step.gas_remaining - step.cost + 1_024);
         }
     }
@@ -1303,6 +1312,7 @@ fn precompile_call_cost_includes_forwarded_gas() {
     for spec in [SpecId::PRAGUE, SpecId::AMSTERDAM] {
         let step = call_step(&hex!("5f5f5f5f5f600461fffff100"), &[], spec);
         assert_eq!(step.cost, 100 + 65_535);
+        assert_eq!(step.geth_cost, step.cost);
         assert_eq!(step.used, step.gas_remaining - step.cost + 65_535 - 15);
     }
 }
@@ -1322,20 +1332,23 @@ fn unfunded_call_cost_includes_forwarded_gas() {
         let step = call_step(&hex!("5f5f5f5f600160436103e8f100"), child, spec);
         assert_eq!(step.child_gas_limit, Some(1_000 + 2_300));
         assert_eq!(step.cost, cost);
+        assert_eq!(step.geth_cost, step.cost);
         assert_eq!(step.used, step.gas_remaining - cost + 3_300);
     }
 }
 
 #[test]
-fn create_cost_excludes_forwarded_gas() {
+fn create_cost_includes_forwarded_gas_in_parity_only() {
     for (spec, cost, state_gas) in
         [(SpecId::PRAGUE, 32_000, 0), (SpecId::AMSTERDAM, 12_000, NEW_ACCOUNT_STATE_GAS)]
     {
         for code in [&hex!("5f5f5ff000")[..], &hex!("5f5f5f5ff500")[..]] {
             let step = call_step(code, &[], spec);
             let available = step.gas_remaining - cost - state_gas;
-            assert_eq!(step.cost, cost);
-            assert_eq!(step.child_gas_limit, Some(available - available / 64));
+            let forwarded = available - available / 64;
+            assert_eq!(step.geth_cost, cost);
+            assert_eq!(step.cost, cost + forwarded);
+            assert_eq!(step.child_gas_limit, Some(forwarded));
             assert_eq!(step.used, available);
         }
     }
@@ -1349,7 +1362,7 @@ fn create_cost_counts_all_gas_charged_before_the_child_split() {
     for (spec, state_gas) in [(SpecId::PRAGUE, 0), (SpecId::AMSTERDAM, NEW_ACCOUNT_STATE_GAS)] {
         for code in [&hex!("5f5f5ff000")[..], &hex!("5f5f5f5ff500")[..]] {
             let step = call_step(code, &[], spec);
-            let remaining = step.gas_remaining - step.cost - state_gas;
+            let remaining = step.gas_remaining - step.geth_cost - state_gas;
             assert_eq!(step.child_gas_limit, Some(remaining - remaining / 64));
         }
     }
@@ -1367,22 +1380,74 @@ fn create_cost_counts_initcode_memory_and_hash_words() {
             (&hex!("6001600052600160ff5ff000")[..], base + 23),
         ] {
             let step = call_step(code, &[], spec);
-            assert_eq!(step.cost, cost);
+            assert_eq!(step.geth_cost, cost);
+            assert_eq!(step.cost, cost + step.child_gas_limit.unwrap());
         }
         let step = call_step(&hex!("645f5f5f5f005f526005601b5ff000"), &[], spec);
-        assert_eq!(step.used, step.gas_remaining - step.cost - state_gas - 8);
+        assert_eq!(step.used, step.gas_remaining - step.geth_cost - state_gas - 8);
     }
 }
 
 #[test]
-fn unfunded_create_cost_excludes_forwarded_gas() {
+fn unfunded_create_cost_includes_forwarded_gas_in_parity_only() {
+    // Before Amsterdam the creation splits off its child's gas, fails the balance precheck and
+    // gets the gas back at once. EIP-8037 checks the balance before the split, so the creation
+    // forwards nothing.
     let code = hex!("5f5f6001f000");
     assert!(trace_vm_code(&code, &[]).ops[3].sub.is_none());
     for (spec, cost) in [(SpecId::PRAGUE, 32_000), (SpecId::AMSTERDAM, 12_000)] {
         let step = call_step(&code, &[], spec);
-        assert_eq!(step.cost, cost);
+        let forwarded = (spec < SpecId::AMSTERDAM).then(|| {
+            let available = step.gas_remaining - cost;
+            available - available / 64
+        });
+        assert_eq!(step.child_gas_limit, forwarded);
+        assert_eq!(step.geth_cost, cost);
+        assert_eq!(step.cost, cost + forwarded.unwrap_or_default());
         assert_eq!(step.used, step.gas_remaining - cost);
     }
+}
+
+/// Credits gas to the frame before the tracer sees a creation, as a host that hooks creations can.
+struct CreateCredit(u64);
+
+impl Inspector<BaseEvmTypes> for CreateCredit {
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        _: &mut Message<BaseEvmTypes>,
+    ) -> Option<MessageResult<BaseEvmTypes>> {
+        interp.gas_mut().erase_cost(self.0);
+        None
+    }
+}
+
+#[test]
+fn create_cost_nets_gas_credited_before_the_create_hook() {
+    // A Prague CREATE charges 32,000 and forwards its gas. A credit of 40,000 before the hook
+    // leaves the creation 8,000 cheaper than the child's gas, which the geth cost clamps at 0.
+    let target = Address::with_last_byte(0x42);
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(
+        &target,
+        AccountInfo::default().with_code(Bytecode::new_raw(hex!("5f5f5ff000").to_vec().into())),
+    );
+    let mut inspector =
+        (CreateCredit(40_000), TracingInspector::new(TracingInspectorConfig::parity_vm_trace()));
+    Context::mainnet()
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::PRAGUE)
+        .with_db(db)
+        .build_mainnet_with_inspector(&mut inspector)
+        .inspect_tx(TxEnv {
+            gas_limit: 1_000_000,
+            kind: TransactTo::Call(target),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_, tracer) = inspector;
+    let forwarded = tracer.traces().nodes()[1].trace.gas_limit;
+    assert_eq!(tracer.traces().nodes()[0].trace.steps[3].gas_cost, 0);
+    assert_eq!(tracer.into_parity_builder().vm_trace().ops[3].cost, forwarded - 8_000);
 }
 
 #[test]

@@ -841,6 +841,13 @@ impl CallTraceStep {
         self.extra.as_deref()?.state_gas_cost
     }
 
+    /// Returns the cost of a CREATE or CREATE2 with the gas it gave its child included, which the
+    /// step cost leaves out.
+    #[inline]
+    pub fn gas_cost_with_forwarded(&self) -> Option<u64> {
+        self.extra.as_deref()?.gas_cost_with_forwarded
+    }
+
     /// Returns the immediate bytes of the step.
     #[inline]
     pub fn immediate_bytes(&self) -> Option<&Bytes> {
@@ -878,6 +885,9 @@ pub struct CallTraceStepExtra {
     pub returndata: Bytes,
     /// Net state-gas change caused by this step.
     pub state_gas_cost: Option<i64>,
+    /// Cost of a CREATE or CREATE2 with the gas it gave its child included, which the step cost
+    /// leaves out.
+    pub gas_cost_with_forwarded: Option<u64>,
     /// Immediate bytes of the step
     pub immediate_bytes: Option<Bytes>,
     /// Optional complementary decoded step data.
@@ -890,6 +900,7 @@ impl CallTraceStepExtra {
     pub fn boxed(self) -> Option<Box<Self>> {
         let empty = self.returndata.is_empty()
             && self.state_gas_cost.is_none()
+            && self.gas_cost_with_forwarded.is_none()
             && self.immediate_bytes.is_none()
             && self.decoded.is_none();
         (!empty).then(|| Box::new(self))
@@ -1206,6 +1217,7 @@ mod step_serde {
         storage_change: &'a Option<Box<StorageChange>>,
         gas_cost: u64,
         state_gas_cost: Option<i64>,
+        gas_cost_with_forwarded: Option<u64>,
         state_gas_reservoir: Option<u64>,
         status: Option<InstrStop>,
         immediate_bytes: Option<&'a Bytes>,
@@ -1228,6 +1240,7 @@ mod step_serde {
         storage_change: Option<Box<StorageChange>>,
         gas_cost: u64,
         state_gas_cost: Option<i64>,
+        gas_cost_with_forwarded: Option<u64>,
         state_gas_reservoir: Option<u64>,
         status: Option<InstrStop>,
         immediate_bytes: Option<Bytes>,
@@ -1249,6 +1262,7 @@ mod step_serde {
                 storage_change: &self.storage_change,
                 gas_cost: self.gas_cost,
                 state_gas_cost: self.state_gas_cost(),
+                gas_cost_with_forwarded: self.gas_cost_with_forwarded(),
                 state_gas_reservoir: self.state_gas_reservoir,
                 status: self.status,
                 immediate_bytes: self.immediate_bytes(),
@@ -1277,6 +1291,7 @@ mod step_serde {
                 extra: CallTraceStepExtra {
                     returndata: step.returndata,
                     state_gas_cost: step.state_gas_cost,
+                    gas_cost_with_forwarded: step.gas_cost_with_forwarded,
                     immediate_bytes: step.immediate_bytes,
                     decoded: step.decoded,
                 }
