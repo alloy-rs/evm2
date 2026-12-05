@@ -108,6 +108,7 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
             if kind.is_parity() { "Fatal external error" } else { "fatal external error" }
                 .to_string()
         }
+        InstrStop::Reload => "reload requested".to_string(),
         status => format!("{status:?}"),
     };
 

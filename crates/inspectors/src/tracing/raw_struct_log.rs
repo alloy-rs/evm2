@@ -927,12 +927,9 @@ impl Patches {
     fn replace(&mut self, fields: Range<usize>, write: impl FnOnce(&mut Vec<u8>)) -> usize {
         let start = self.bytes.len();
         write(&mut self.bytes);
-        // A halt sets the cost to zero, which removes digits, and its error field can be shorter
-        // than them. Spaces keep the patch from shrinking the logs, which `apply` does not handle.
-        if self.bytes.len() - start < fields.len() {
-            self.bytes.resize(start + fields.len(), b' ');
-        }
         let replacement = start..self.bytes.len();
+        // A halt sets the cost to zero, which removes at most 19 digits, and its error field is
+        // longer, see `error_text_fits_the_patch_size`.
         let added = replacement.len() - fields.len();
         self.entries.push((fields, replacement));
         added
@@ -1175,16 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn patches_do_not_shrink_the_logs() {
-        let mut logs = b"0123456789".to_vec();
-        let mut patches = Patches::default();
-        assert_eq!(patches.replace(2..6, |bytes| bytes.push(b'x')), 0);
-        patches.apply(&mut logs);
-        assert_eq!(logs, b"01x   6789");
-    }
-
-    #[test]
-    fn error_text_fits_the_patch_growth() {
+    fn error_text_fits_the_patch_size() {
         let longest = br#""out of gas: not enough gas for reentrancy sentry""#.len();
         for stop in [
             InstrStop::OutOfGas,
@@ -1211,7 +1199,9 @@ mod tests {
             InstrStop::InvalidImmediateEncoding,
             InstrStop::Reload,
         ] {
-            assert!(error_json(stop).unwrap().len() <= longest, "{stop:?}");
+            let error = error_json(stop).unwrap().len();
+            assert!(error <= longest, "{stop:?}");
+            assert!(ERROR_KEY.len() + error >= 19, "{stop:?}");
         }
     }
 
