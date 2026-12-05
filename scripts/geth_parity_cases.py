@@ -741,6 +741,52 @@ def build():
          authorizationList=[authorization(1, ZERO_ADDR, 0)], gas=100000)
     c.tx(authority, gas=100000)
 
+    # --- forwarded gas of CREATE and CREATE2 on forks before and after EIP-150
+    OLD = ["Homestead", "EIP150", "London", "Cancun", "Prague", "Amsterdam"]
+    OLD2 = ["London", "Cancun", "Prague", "Amsterdam"]
+    DEEP = ["Homestead", "EIP150", "London", "Cancun", "Prague"]
+    DEEP2 = ["London", "Cancun", "Prague"]
+    TR = ["result", "jsonl", "structlog"]
+    old_runtime = asm("PUSH 0x2a", "PUSH 0", "MSTORE", "PUSH 0x20", "PUSH 0", "RETURN")
+    old_init = asm(f"PUSH {len(old_runtime)}", "PUSH 12", "PUSH 0", "CODECOPY", f"PUSH {len(old_runtime)}", "PUSH 0", "RETURN") + old_runtime
+    assert len(old_init) == 12 + len(old_runtime)
+    old_loop = asm("PUSH 1", "PUSH 0x1000000", "MSTORE")
+
+    def old_factory(op, init_code, value=0, salt=1):
+        n = len(init_code)
+
+        def program(offset):
+            lines = [f"PUSH {n}", f"PUSH2 {offset}", "PUSH 0", "CODECOPY"]
+            if op == "CREATE2":
+                lines.append(f"PUSH {salt}")
+            return [*lines, f"PUSH {n}", "PUSH 0", f"PUSH {value}", op, "PUSH 0", "SSTORE", "STOP"]
+
+        return with_data(program, init_code)
+
+    for op, forks, deep_forks in (("CREATE", OLD, DEEP), ("CREATE2", OLD2, DEEP2)):
+        name = op.lower()
+        c = case(f"{name}_fwd_gas", f"{op} step cost with forwarded gas: success, init code out of gas, too little balance, nonce overflow and out of gas at the opcode, before and after EIP-150.",
+                 forks=forks, tracers=TR)
+        c.account(A1, old_factory(op, old_init), balance=5)
+        c.account(A2, old_factory(op, old_loop), balance=5)
+        c.account(A3, old_factory(op, old_init, value=1000), balance=5)
+        c.account(A4, old_factory(op, old_init, value=1), balance=5, nonce=2**64 - 1)
+        c.account(A5, asm("PUSH 0", "PUSH 0", "PUSH 0", *(["PUSH 0"] if op == "CREATE2" else []), op, "STOP"))
+        c.tx(A1, gas=1_000_000)
+        c.tx(A2, gas=1_000_000)
+        c.tx(A3, gas=1_000_000)
+        c.tx(A4, gas=1_000_000)
+        c.tx(A5, gas=21_000 + 4 * 3 + 100)
+
+        c = case(f"{name}_fwd_depth", f"{op} recursion until the depth limit: the CREATE at depth 1024 fails before its frame starts.", forks=deep_forks, tracers=["result", "jsonl"], node=False)
+        lines = ["CODESIZE", "PUSH 0", "PUSH 0", "CODECOPY"]
+        if op == "CREATE2":
+            lines.append("PUSH 1")
+        lines += ["CODESIZE", "PUSH 0", "PUSH 0", op, "STOP"]
+        c.account(A1, asm(lines))
+        c.env["currentGasLimit"] = hex(10**13)
+        c.tx(A1, gas=5_000_000_000_000)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

@@ -1,0 +1,13 @@
+{
+  "description": "CREATE2 recursion until the depth limit: the CREATE at depth 1024 fails before its frame starts.",
+  "forks": [
+    "London",
+    "Cancun",
+    "Prague"
+  ],
+  "tracers": [
+    "result",
+    "jsonl"
+  ],
+  "node": false
+}
