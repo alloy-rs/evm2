@@ -71,8 +71,8 @@ pub trait EvmTypesHost: Sized + 'static {
     /// `checkpoint`; [`Self::message_end`] still runs. `stop` must be a revert or a halt other
     /// than [`InstrStop::FatalExternalError`]; return an [`ExecutionError`] to abort instead.
     ///
-    /// Not called for a message that fails before or during setup, or is replaced by a halted
-    /// result.
+    /// Called by [`Evm`] only. Not called for a message that fails before or during setup, is
+    /// replaced by a halted result, or is replaced by an inspector's `call` or `create`.
     #[inline(always)]
     fn message_start(
         _host: &mut Self::Host<'_>,

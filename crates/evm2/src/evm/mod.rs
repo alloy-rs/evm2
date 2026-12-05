@@ -1595,9 +1595,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             | MessageKind::DelegateCall
             | MessageKind::StaticCall => self.execute_call_message(message),
         }?;
-        // Settle the returning frame's gas for its stop reason at this single exit,
-        // rather than in each result builder, so every consumer (parent
-        // `merge_child_gas`, top-level accounting, inspectors) reads the settled gas.
+        // Settle the returning frame's gas for its stop reason here, rather than in each result
+        // builder, so every consumer (parent `merge_child_gas`, top-level accounting, inspectors)
+        // reads the settled gas. `message_end` sees gas settled for the message's own stop; this
+        // settles it again for the stop `message_end` replaced it with.
         result.gas.settle_gas(result.stop);
         Ok(result)
     }
