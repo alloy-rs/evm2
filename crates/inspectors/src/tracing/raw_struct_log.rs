@@ -927,8 +927,12 @@ impl Patches {
     fn replace(&mut self, fields: Range<usize>, write: impl FnOnce(&mut Vec<u8>)) -> usize {
         let start = self.bytes.len();
         write(&mut self.bytes);
+        // A halt sets the cost to zero, which removes digits, and its error field can be shorter
+        // than them. Spaces keep the patch from shrinking the logs, which `apply` does not handle.
+        if self.bytes.len() - start < fields.len() {
+            self.bytes.resize(start + fields.len(), b' ');
+        }
         let replacement = start..self.bytes.len();
-        // Setting a sentry's cost to zero can remove digits, but its error field adds more.
         let added = replacement.len() - fields.len();
         self.entries.push((fields, replacement));
         added
@@ -1078,11 +1082,12 @@ const STATE_GAS_COST_KEY: &[u8] = b",\"stateGasCost\":";
 const ERROR_KEY: &[u8] = b",\"error\":";
 
 /// A parent can gain a signed state gas cost and an error. Its gas cost can only shrink.
-/// `CreateContractStartingWithEF` is the longest halt name and `i64::MIN` takes 20 bytes.
+/// `ReentrancySentryOOG` has the longest halt text and `i64::MIN` takes 20 bytes.
 const MAX_PATCH_GROWTH: u64 = (STATE_GAS_COST_KEY.len()
     + 20
     + ERROR_KEY.len()
-    + br#""Some(CreateContractStartingWithEF)""#.len()) as u64;
+    + br#""out of gas: not enough gas for reentrancy sentry""#.len())
+    as u64;
 
 const RETURN_DATA_KEY: &[u8] = b",\"returnData\":\"";
 
@@ -1167,6 +1172,47 @@ mod tests {
         patches.apply(&mut logs);
         assert_eq!(logs, b"aaa0123bb456c789d");
         assert!(patches.entries.is_empty() && patches.bytes.is_empty());
+    }
+
+    #[test]
+    fn patches_do_not_shrink_the_logs() {
+        let mut logs = b"0123456789".to_vec();
+        let mut patches = Patches::default();
+        assert_eq!(patches.replace(2..6, |bytes| bytes.push(b'x')), 0);
+        patches.apply(&mut logs);
+        assert_eq!(logs, b"01x   6789");
+    }
+
+    #[test]
+    fn error_text_fits_the_patch_growth() {
+        let longest = br#""out of gas: not enough gas for reentrancy sentry""#.len();
+        for stop in [
+            InstrStop::OutOfGas,
+            InstrStop::MemoryOOG,
+            InstrStop::MemoryLimitOOG,
+            InstrStop::PrecompileOOG,
+            InstrStop::InvalidOperandOOG,
+            InstrStop::ReentrancySentryOOG,
+            InstrStop::CallNotAllowedInsideStatic,
+            InstrStop::StateChangeDuringStaticCall,
+            InstrStop::OpcodeNotFound,
+            InstrStop::InvalidFEOpcode,
+            InstrStop::InvalidJump,
+            InstrStop::NotActivated,
+            InstrStop::StackUnderflow,
+            InstrStop::StackOverflow,
+            InstrStop::OutOfOffset,
+            InstrStop::CreateCollision,
+            InstrStop::PrecompileError,
+            InstrStop::CreateContractSizeLimit,
+            InstrStop::CreateContractStartingWithEF,
+            InstrStop::CreateInitCodeSizeLimit,
+            InstrStop::FatalExternalError,
+            InstrStop::InvalidImmediateEncoding,
+            InstrStop::Reload,
+        ] {
+            assert!(error_json(stop).unwrap().len() <= longest, "{stop:?}");
+        }
     }
 
     #[test]
