@@ -2591,11 +2591,13 @@ mod tests {
     const HOOK_HALTED: Address = Address::with_last_byte(0x64);
     const HOOK_ABORTED: Address = Address::with_last_byte(0x65);
     const HOOK_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x66);
+    const HOOK_END_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x67);
 
     /// Records message hook calls. `message_start` refuses every message to [`HOOK_REFUSED`] and
     /// aborts every message to [`HOOK_ABORTED`]. `message_end` reverts every successful message to
     /// [`HOOK_FAILED`], halts every successful message to [`HOOK_HALTED`], and writes to the state
-    /// of every message that already failed.
+    /// of every message that already failed. Both take the precompiles for messages to
+    /// [`HOOK_TAKES_PRECOMPILES`] and [`HOOK_END_TAKES_PRECOMPILES`] respectively.
     struct MessageHookTestTypes;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -2651,6 +2653,9 @@ mod tests {
                 Host::sstore(host, &message.destination, &Word::ONE, &Word::from(9), false)
                     .unwrap();
                 return Ok(None);
+            }
+            if message.destination == HOOK_END_TAKES_PRECOMPILES {
+                host.take_precompiles();
             }
             Ok(match message.destination {
                 HOOK_FAILED => Some(InstrStop::Revert),
@@ -2864,8 +2869,14 @@ mod tests {
 
     #[test]
     #[should_panic = "precompile provider cannot be modified during EVM execution"]
-    fn message_hooks_run_during_execution() {
+    fn message_start_hook_runs_during_execution() {
         run_hooked_message(HOOK_TAKES_PRECOMPILES, &[op::STOP]);
+    }
+
+    #[test]
+    #[should_panic = "precompile provider cannot be modified during EVM execution"]
+    fn message_end_hook_runs_during_execution() {
+        run_hooked_message(HOOK_END_TAKES_PRECOMPILES, &[op::STOP]);
     }
 
     #[test]
