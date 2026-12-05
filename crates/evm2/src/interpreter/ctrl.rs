@@ -15,6 +15,13 @@ pub struct Pc {
 }
 
 impl<'a> BytecodeRef<'a> {
+    /// Offset of the bytecode pointer, which the x86-64 tail-call handlers read.
+    #[cfg(tco_asm)]
+    pub(crate) const BASE_OFFSET: usize = core::mem::offset_of!(Self, base);
+    /// Offset of the jump table, which the x86-64 tail-call handlers read.
+    #[cfg(tco_asm)]
+    pub(crate) const JUMP_TABLE_OFFSET: usize = core::mem::offset_of!(Self, jump_table);
+
     pub(crate) fn new(bytecode: &'a Bytecode) -> Self {
         Self {
             base: NonNull::from(bytecode.bytes_slice()).cast(),

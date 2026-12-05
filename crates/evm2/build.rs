@@ -3,7 +3,9 @@
 use std::{ffi::OsString, process::Command};
 
 fn main() {
-    for cfg in ["cranelift", "dispatch_match", "dispatch_packed", "dispatch_unpacked", "tco"] {
+    for cfg in
+        ["cranelift", "dispatch_match", "dispatch_packed", "dispatch_unpacked", "tco", "tco_asm"]
+    {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
     println!("cargo:rerun-if-changed=build.rs");
@@ -23,7 +25,15 @@ fn main() {
     let use_match = !clif && optimized && target_prefers_match();
     match DispatchBackend::load().resolve(is_wasm, target_pointer_width, no_tco, use_match) {
         DispatchBackend::Auto => unreachable!("auto backend must resolve to a concrete backend"),
-        DispatchBackend::Tco => println!("cargo:rustc-cfg=tco"),
+        DispatchBackend::Tco => {
+            println!("cargo:rustc-cfg=tco");
+            // Hand-written handlers that keep the top stack word in registers.
+            if env("CARGO_CFG_TARGET_ARCH").is_some_and(|arch| arch == "x86_64")
+                && env("CARGO_CFG_WINDOWS").is_none()
+            {
+                println!("cargo:rustc-cfg=tco_asm");
+            }
+        }
         DispatchBackend::Match => println!("cargo:rustc-cfg=dispatch_match"),
         DispatchBackend::Packed => println!("cargo:rustc-cfg=dispatch_packed"),
         DispatchBackend::Unpacked => println!("cargo:rustc-cfg=dispatch_unpacked"),

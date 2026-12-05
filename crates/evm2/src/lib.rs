@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(tco, feature(explicit_tail_calls), allow(incomplete_features))]
 #![cfg_attr(all(tco, target_arch = "x86_64"), feature(fn_align))]
+#![cfg_attr(tco_asm, feature(naked_functions_rustic_abi, offset_of_enum))]
 #![cfg_attr(all(tco, not(cranelift)), feature(rust_preserve_none_cc))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]

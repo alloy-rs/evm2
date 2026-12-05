@@ -156,6 +156,13 @@ impl JumpTable {
 }
 
 impl<'a> JumpTableRef<'a> {
+    /// Offset of the bitmap pointer, which the x86-64 tail-call handlers read.
+    #[cfg(tco_asm)]
+    pub(crate) const BASE_OFFSET: usize = core::mem::offset_of!(Self, base);
+    /// Offset of the bit length, which the x86-64 tail-call handlers read.
+    #[cfg(tco_asm)]
+    pub(crate) const BIT_LEN_OFFSET: usize = core::mem::offset_of!(Self, bit_len);
+
     /// Gets the raw bytes of the jump map.
     #[inline]
     pub const fn as_slice(&self) -> &'a [u8] {
