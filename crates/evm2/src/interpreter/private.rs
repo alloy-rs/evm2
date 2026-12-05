@@ -164,8 +164,7 @@ pub fn execute_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
 
 /// Runs the logic `body` of instruction `I` with hooks `H` on `SLOTS` local stack slots.
 ///
-/// An error from `body` stays the result even when the hooks return success, as it may leave the
-/// interpreter state half updated.
+/// See [`hooked_result`] for how the results of `body` and the hooks combine.
 #[inline(always)]
 pub fn logic_on_slots<
     'state,
@@ -191,14 +190,12 @@ pub fn logic_on_slots<
         // SAFETY: The slots hold the outputs.
         Ok(unsafe { I::Outputs::read(slots) })
     });
-    stop?;
-    outputs
+    hooked_result(stop, outputs)
 }
 
 /// Executes `body`, the stack handling body of instruction `I`, with hooks `H`.
 ///
-/// An error from `body` stays the result even when the hooks return success, as it may leave the
-/// interpreter state half updated.
+/// See [`hooked_result`] for how the results of `body` and the hooks combine.
 #[inline(always)]
 pub fn execute_on_stack<
     'stack,
@@ -222,8 +219,20 @@ pub fn execute_on_stack<
         stop?;
         Ok([])
     });
-    stop?;
-    result.map(drop)
+    hooked_result(stop, result).map(drop)
+}
+
+/// The result of an instruction whose body returned `stop` and whose hooks returned `result`.
+///
+/// A failure of the body wins, as it may leave the interpreter state half updated. A successful
+/// halt, such as `STOP`, stays unless the hooks fail.
+#[inline(always)]
+pub fn hooked_result<O>(stop: Result, result: Result<O>) -> Result<O> {
+    match stop {
+        Ok(()) => result,
+        Err(stop) if stop.is_success() => Err(result.err().unwrap_or(stop)),
+        Err(stop) => Err(stop),
+    }
 }
 
 /// The hook points inside instruction bodies, which run the hooks of a [`Points`] or nothing.

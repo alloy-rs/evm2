@@ -37,6 +37,7 @@ const CHARGED_TIMESTAMP_OPCODE: u8 = 0x2b;
 const TRAILING_COMMA_OPCODE: u8 = 0x2c;
 const SWALLOWED_THEN_AFTER_MLOAD_OPCODE: u8 = 0x2d;
 const REMAPPED_MLOAD_OPCODE: u8 = 0x2e;
+const CHARGED_STOP_OPCODE: u8 = 0x2f;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -231,6 +232,28 @@ impl Hooks<TestTypes, instr::mload<TestTypes>> for ExpectOwnError {
     }
 }
 
+/// Charges more gas than any frame has when the instruction halts successfully.
+struct ChargeOnHalt;
+
+impl Hooks<TestTypes, instr::stop<TestTypes>> for ChargeOnHalt {
+    fn around<'state, 'host>(
+        cx: &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+        inputs: [Word; 0],
+        run: impl FnOnce(
+            &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+            [Word; 0],
+        ) -> Result<[Word; 0]>,
+    ) -> Result<[Word; 0]> {
+        let outputs = run(cx, inputs);
+        if let Err(stop) = outputs
+            && stop.is_success()
+        {
+            cx.gas.spend(u64::MAX)?;
+        }
+        outputs
+    }
+}
+
 /// Panics in `after`, for instructions whose `after` must not run.
 struct PanicAfter;
 
@@ -350,6 +373,7 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
             REMAPPED_MLOAD_OPCODE,
             3,
         );
+    config.set_instruction::<Hooked<instr::stop<TestTypes>, ChargeOnHalt>>(CHARGED_STOP_OPCODE, 0);
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, ChargeAll>>(
         CHARGED_TIMESTAMP_OPCODE,
         2,
@@ -536,6 +560,10 @@ fn around_hook_cannot_hide_a_failure() {
 
     let interp = run_with(&[u64::MAX], &[REMAPPED_MLOAD_OPCODE, op::STOP]);
     assert!(!matches!(interp.err, InstrStop::Stop | InstrStop::Revert), "{:?}", interp.err);
+
+    // A hook's error replaces a successful halt.
+    let interp = run_with(&[], &[CHARGED_STOP_OPCODE]);
+    assert_eq!(interp.err, InstrStop::OutOfGas);
 
     // The failed push leaves a zero in the slot that the popped word used.
     let interp = run_with(&[0x55], &[op::POP, CHARGED_TIMESTAMP_OPCODE, op::STOP]);

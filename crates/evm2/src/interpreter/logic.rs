@@ -39,9 +39,9 @@
 //! instruction itself, so it can skip it or run code after a failure. All of them
 //! get the program counter, the gas and the interpreter state, and through the state the host. A
 //! hook that returns an error halts the instruction with it. An instruction that fails halts with
-//! its error even when `around` returns success, as it may have left the state half updated. Hooks
-//! that run a child message through the host set [`Hooks::HOOKED`], as instructions that do so are
-//! `hooked`.
+//! its error even when `around` returns success, as it may have left the state half updated; an
+//! error from a hook replaces only a successful halt such as `STOP`. Hooks that run a child message
+//! through the host set [`Hooks::HOOKED`], as instructions that do so are `hooked`.
 //!
 //! Some instructions also call hooks in the middle of their work, where they hold values that
 //! are not on the stack: [`Hooks::before_message`] and [`Hooks::after_message`] around the child
@@ -88,7 +88,7 @@
 
 use super::{
     Gas, InterpreterState, Message, MessageResult, Pc, Result, StackMut, Word,
-    private::{GasInstructionCx, Instruction, InstructionFlags, RawLogic},
+    private::{GasInstructionCx, Instruction, InstructionFlags, RawLogic, hooked_result},
 };
 use crate::{EvmTypesHost, evm::SStore};
 use alloy_primitives::Address;
@@ -221,7 +221,8 @@ pub trait Hooks<T: EvmTypesHost, I: Hookable<T>> {
 
     /// Runs the instruction through `run`. The default runs [`Self::before`], the instruction and
     /// [`Self::after`]. When `run` fails, the instruction halts with its error whatever this
-    /// returns, and so does an error from hooks that this one wraps.
+    /// returns, and so does an error from hooks that this one wraps. An error from this hook
+    /// replaces a successful halt such as `STOP`.
     #[inline(always)]
     fn around<'state, 'host>(
         cx: &mut GasInstructionCx<'_, 'state, 'host, T>,
@@ -354,28 +355,20 @@ impl<T: EvmTypesHost, I: Hookable<T>, Outer: Hooks<T, I>, Inner: Hooks<T, I>> Ho
         inputs: I::Inputs,
         run: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, I::Inputs) -> Result<I::Outputs>,
     ) -> Result<I::Outputs> {
-        // An error from the instruction or the inner hooks halts the instruction, and the outer
-        // hooks see it even when the inner hooks return success.
+        // The outer hooks see the result of the instruction and the inner hooks as the dispatch
+        // would, even when the inner hooks hide a failure.
         let mut stop = Ok(());
         let outputs = Outer::around(cx, inputs, |cx, inputs| {
             let outputs = Inner::around(cx, inputs, |cx, inputs| {
                 let outputs = run(cx, inputs);
-                if let Err(err) = outputs {
-                    stop = Err(err);
-                }
+                stop = outputs.map(drop);
                 outputs
             });
-            // The instruction's own error comes first.
-            if let Err(err) = outputs
-                && stop.is_ok()
-            {
-                stop = Err(err);
-            }
-            stop?;
+            let outputs = hooked_result(stop, outputs);
+            stop = outputs.map(drop);
             outputs
         });
-        stop?;
-        outputs
+        hooked_result(stop, outputs)
     }
 
     #[inline(always)]
