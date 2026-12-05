@@ -7,7 +7,7 @@ use crate::{
     interpreter::{
         Gas, GasTracker, Host, InstrStop, InterpreterState, Message, MessageExt, MessageKind,
         MessageResult, MessageResultExt, Result, StackMut, Word, create_preaccess_failure,
-        derive_create_destination, op,
+        derive_create_destination, op, private::HookPoints,
     },
     utils::WordExt,
     version::{GasId, GasParams},
@@ -251,82 +251,48 @@ fn prepare_call<T: EvmTypesHost>(
 
 #[instruction(no_stack_preamble, hooked)]
 pub fn call(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::Call)
+    call_inner::<_, hook!()>(stack, cx.gas, cx.state, MessageKind::Call)
 }
 
 #[instruction(no_stack_preamble, hooked)]
 pub fn callcode(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::CallCode)
+    call_inner::<_, hook!()>(stack, cx.gas, cx.state, MessageKind::CallCode)
 }
 
 #[instruction(no_stack_preamble, hooked)]
 pub fn delegatecall(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::DelegateCall)
+    call_inner::<_, hook!()>(stack, cx.gas, cx.state, MessageKind::DelegateCall)
 }
 
 #[instruction(no_stack_preamble, hooked)]
 pub fn staticcall(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::StaticCall)
+    call_inner::<_, hook!()>(stack, cx.gas, cx.state, MessageKind::StaticCall)
 }
 
 #[instruction(no_stack_preamble, hooked)]
 pub fn create<const IS_CREATE2: bool>(cx: _) -> Result {
-    create_inner(stack, cx.gas, cx.state, IS_CREATE2)
+    create_inner::<_, hook!()>(stack, cx.gas, cx.state, IS_CREATE2)
 }
 
+/// The body of [`call`], [`callcode`], [`delegatecall`] and [`staticcall`], running the hook
+/// points of `P`.
 #[inline(never)]
-fn call_inner<T: EvmTypesHost>(
-    stack: StackMut<'_>,
-    gas: &mut Gas,
-    state: &mut InterpreterState<'_, '_, T>,
-    kind: MessageKind,
-) -> Result {
-    call_with(stack, gas, state, kind, |_, _, _| Ok(()), |_, _, _, _| Ok(()))
-}
-
-/// Executes a call opcode of `kind` with hooks around its child message.
-///
-/// This is the body of [`call`], [`callcode`], [`delegatecall`] and [`staticcall`], for custom
-/// call instructions that need extra behavior. Use it from an
-/// `#[instruction(no_stack_preamble, hooked)]` function with `stack`, `cx.gas` and
-/// `cx.state`. The instruction must be `hooked`, so that the hooks and the host see its pc, opcode,
-/// stack and gas.
-///
-/// `before` runs after every charge the opcode makes, the EIP-8037 new-account state gas
-/// included, and after the forwarded gas is taken from `gas`, right before the child message
-/// executes. It may charge or credit `gas`, edit the child message (for example its `gas_limit`,
-/// `reservoir` or `ext`), or fail the instruction.
-///
-/// `after` runs once the child's gas is merged into `gas` and the upfront new-account state gas of
-/// a failed child is refunded, before the return data is copied and the success word is pushed.
-/// It may charge or credit `gas` or fail the instruction. A fatal child result returns before
-/// `after` runs.
-///
-/// An `Err` from either hook stops the instruction with that error.
-#[inline]
-pub fn call_with<T: EvmTypesHost>(
+fn call_inner<T: EvmTypesHost, P: HookPoints<T>>(
     mut stack: StackMut<'_>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     kind: MessageKind,
-    before: impl FnOnce(&mut Gas, &mut InterpreterState<'_, '_, T>, &mut Message<T>) -> Result,
-    after: impl FnOnce(
-        &mut Gas,
-        &mut InterpreterState<'_, '_, T>,
-        &Message<T>,
-        &MessageResult<T>,
-    ) -> Result,
 ) -> Result {
     let mut message = Message::<T>::default();
     let mut return_memory_range = 0..0;
     let new_account_state_gas =
         prepare_call(stack.reborrow(), gas, state, kind, &mut message, &mut return_memory_range)?;
-    before(gas, state, &mut message)?;
+    P::before_message(gas, state, &mut message)?;
 
     let mut result =
         state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
     merge_call_gas(gas.tracker_mut(), &result, new_account_state_gas)?;
-    after(gas, state, &message, &result)?;
+    P::after_message(gas, state, &message, &result)?;
     let copy_len = min(return_memory_range.len(), result.output.len());
     unsafe {
         let output = result.output.get_unchecked(..copy_len);
@@ -381,44 +347,13 @@ pub(crate) fn execute_call<T: EvmTypesHost, H: Host<T> + ?Sized>(
     Ok(result)
 }
 
+/// The body of [`create`], running the hook points of `P`.
 #[inline(never)]
-fn create_inner<T: EvmTypesHost>(
-    stack: StackMut<'_>,
-    gas: &mut Gas,
-    state: &mut InterpreterState<'_, '_, T>,
-    is_create2: bool,
-) -> Result {
-    create_with(stack, gas, state, is_create2, |_, _, _| Ok(()), |_, _, _, _| Ok(()))
-}
-
-/// Executes `CREATE` or `CREATE2` with hooks around its child message.
-///
-/// This is the body of [`create`], for custom creation instructions that need extra behavior, in
-/// the same shape as [`call_with`].
-///
-/// `before` runs after every charge the opcode makes, the EIP-8037 account-creation state gas
-/// included, and after the forwarded gas is taken from `gas`, right before the child message
-/// executes. It does not run when the opcode refuses the creation before forwarding gas (the
-/// EIP-8037 balance, nonce and depth checks).
-///
-/// `after` runs once the child's gas is merged into `gas` and the account-creation state gas of a
-/// failed creation is refunded, before the return data is set and the created address is pushed.
-/// A fatal child result returns before `after` runs.
-///
-/// Both hooks may charge or credit `gas` or fail the instruction, as in [`call_with`].
-#[inline]
-pub fn create_with<T: EvmTypesHost>(
+fn create_inner<T: EvmTypesHost, P: HookPoints<T>>(
     mut stack: StackMut<'_>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     is_create2: bool,
-    before: impl FnOnce(&mut Gas, &mut InterpreterState<'_, '_, T>, &mut Message<T>) -> Result,
-    after: impl FnOnce(
-        &mut Gas,
-        &mut InterpreterState<'_, '_, T>,
-        &Message<T>,
-        &MessageResult<T>,
-    ) -> Result,
 ) -> Result {
     require_non_staticcall(state)?;
 
@@ -525,7 +460,7 @@ pub fn create_with<T: EvmTypesHost>(
         ext: T::MessageExt::default(),
         _non_exhaustive: (),
     };
-    before(gas, state, &mut message)?;
+    P::before_message(gas, state, &mut message)?;
     let mut result =
         state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
     if result.stop.is_fatal() {
@@ -542,7 +477,7 @@ pub fn create_with<T: EvmTypesHost>(
     if charged_create_state_gas && create_failed {
         gas.refill_reservoir(state.gas_params().create_state_gas());
     }
-    after(gas, state, &message, &result)?;
+    P::after_message(gas, state, &message, &result)?;
     // EIP-211 exposes CREATE failure data only for REVERT; other failures clear returndata.
     if result.stop.is_revert() {
         state.swap_return_data(&mut result.output);
@@ -593,7 +528,7 @@ mod tests {
         constants::{CALL_DEPTH_LIMIT, MAX_INITCODE_SIZE},
         env::BlockEnvExt,
         evm::{AccountInfo, InMemoryDB},
-        interpreter::Interpreter,
+        interpreter::{Hookable, Hooked, Hooks, Interpreter},
         registry::TxRegistry,
         test_utils::{
             RunConfig, TestHost, TestInterpreter, TestTypes, create_code, legacy_bytecode, push,
@@ -1144,40 +1079,52 @@ mod tests {
     const KEPT_GAS: u64 = 1_000;
     const AFTER_FEE: u64 = 7;
 
-    // Keeps `KEPT_GAS` of the forwarded gas in the caller and charges `AFTER_FEE` after a
-    // successful child; a failed child fails the instruction.
-    #[instruction(no_stack_preamble, hooked)]
-    fn hooked_call(cx: _) -> Result {
-        call_with(
-            stack,
-            cx.gas,
-            cx.state,
-            MessageKind::Call,
-            |gas, _, message| {
-                message.gas_limit -= KEPT_GAS;
-                gas.erase_cost(KEPT_GAS);
-                Ok(())
-            },
-            |gas, _, _, result| {
-                if result.is_success() { gas.spend(AFTER_FEE) } else { Err(InstrStop::Revert) }
-            },
-        )
+    /// Keeps `KEPT_GAS` of the forwarded gas in the caller and charges `AFTER_FEE` after a
+    /// successful child; a failed child fails the instruction.
+    struct CallHooks;
+
+    impl<I: Hookable<TestTypes>> Hooks<TestTypes, I> for CallHooks {
+        fn before_message(
+            gas: &mut Gas,
+            _: &mut InterpreterState<'_, '_, TestTypes>,
+            message: &mut Message<TestTypes>,
+        ) -> Result {
+            message.gas_limit -= KEPT_GAS;
+            gas.erase_cost(KEPT_GAS);
+            Ok(())
+        }
+
+        fn after_message(
+            gas: &mut Gas,
+            _: &mut InterpreterState<'_, '_, TestTypes>,
+            _: &Message<TestTypes>,
+            result: &MessageResult<TestTypes>,
+        ) -> Result {
+            if result.is_success() { gas.spend(AFTER_FEE) } else { Err(InstrStop::Revert) }
+        }
     }
 
-    #[instruction(no_stack_preamble, hooked)]
-    fn hooked_create(cx: _) -> Result {
-        create_with(
-            stack,
-            cx.gas,
-            cx.state,
-            false,
-            |gas, _, message| {
-                message.gas_limit -= KEPT_GAS;
-                gas.erase_cost(KEPT_GAS);
-                Ok(())
-            },
-            |gas, _, _, _| gas.spend(AFTER_FEE),
-        )
+    /// Keeps `KEPT_GAS` of the forwarded gas in the caller and charges `AFTER_FEE` after the
+    /// child.
+    struct CreateHooks;
+
+    impl<I: Hookable<TestTypes>> Hooks<TestTypes, I> for CreateHooks {
+        fn before_message(
+            gas: &mut Gas,
+            state: &mut InterpreterState<'_, '_, TestTypes>,
+            message: &mut Message<TestTypes>,
+        ) -> Result {
+            <CallHooks as Hooks<TestTypes, I>>::before_message(gas, state, message)
+        }
+
+        fn after_message(
+            gas: &mut Gas,
+            _: &mut InterpreterState<'_, '_, TestTypes>,
+            _: &Message<TestTypes>,
+            _: &MessageResult<TestTypes>,
+        ) -> Result {
+            gas.spend(AFTER_FEE)
+        }
     }
 
     struct HookedConfig;
@@ -1190,8 +1137,11 @@ mod tests {
     const fn hooked_opcode_config() -> OpcodeConfig<TestTypes> {
         let mut config =
             OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::AMSTERDAM as u32 }>>();
-        config.set_instruction::<hooked_call<TestTypes>>(HOOKED_CALL, config.static_gas(op::CALL));
-        config.set_instruction::<hooked_create<TestTypes>>(
+        config.set_instruction::<Hooked<call<TestTypes>, CallHooks>>(
+            HOOKED_CALL,
+            config.static_gas(op::CALL),
+        );
+        config.set_instruction::<Hooked<create<TestTypes, false>, CreateHooks>>(
             HOOKED_CREATE,
             config.static_gas(op::CREATE),
         );
