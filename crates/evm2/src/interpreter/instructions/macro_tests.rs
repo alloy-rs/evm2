@@ -82,10 +82,11 @@ fn macro_assoc_bound(cx: _) -> out {
 }
 
 /// Writes its output with trailing commas in the arguments.
+#[rustfmt::skip]
 #[instruction]
 fn macro_write_trailing_comma() -> out {
-    out.write(Word::from(1));
-    out.write_u64(2);
+    out.write(Word::from(1),);
+    out.write_u64(2,);
 }
 
 /// `ADD` followed by `ISZERO`, built from their logic.
