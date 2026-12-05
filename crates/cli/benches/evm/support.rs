@@ -2,6 +2,7 @@ use crate::fixture::Suites;
 use criterion::{BatchSize, BenchmarkGroup, black_box, measurement::WallTime};
 use evm2::{
     BaseEvmTypes, Evm, Precompiles, SpecId,
+    bytecode::Bytecode,
     env::BlockEnv,
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
     evm::InMemoryDB,
@@ -35,7 +36,7 @@ impl PreparedBench {
     }
 
     pub(crate) fn sanity_check(&self) {
-        let mut runner = Runner::new(self);
+        let mut runner = Runner::new(self, false);
         let result = runner.run().unwrap_or_else(|err| {
             panic!("{} benchmark transaction must execute: {err:?}", self.name)
         });
@@ -47,16 +48,21 @@ impl PreparedBench {
         );
     }
 
-    pub(crate) fn bench(&self, group: &mut BenchmarkGroup<'_, WallTime>) {
-        group.bench_function(self.name.as_ref(), |b| {
+    /// Benchmarks the transaction. With `cold`, every sample runs on freshly loaded bytecode that
+    /// has never been executed.
+    pub(crate) fn bench(&self, group: &mut BenchmarkGroup<'_, WallTime>, cold: bool) {
+        let name = if cold { format!("{}/cold", self.name) } else { self.name.to_string() };
+        group.bench_function(name, |b| {
             b.iter_batched(
-                || Runner::new(self),
+                || Runner::new(self, cold),
                 |mut runner| {
                     black_box(runner.run().unwrap_or_else(|err| {
                         panic!("{} benchmark transaction must execute: {err:?}", self.name)
                     }))
                 },
-                BatchSize::SmallInput,
+                // Cold samples set up right before each run, like code just loaded from a
+                // database.
+                if cold { BatchSize::PerIteration } else { BatchSize::SmallInput },
             );
         });
     }
@@ -68,11 +74,15 @@ struct Runner {
 }
 
 impl Runner {
-    fn new(prepared: &PreparedBench) -> Self {
-        Self {
-            evm: new_evm(prepared.spec, prepared.block, prepared.db.clone()),
-            tx: prepared.tx.clone(),
+    fn new(prepared: &PreparedBench, cold: bool) -> Self {
+        let mut db = prepared.db.clone();
+        if cold {
+            for (&hash, code) in &mut db.cache.contracts {
+                *code = Bytecode::from_stored(code.original_bytes());
+                code.seed_hash(hash);
+            }
         }
+        Self { evm: new_evm(prepared.spec, prepared.block, db), tx: prepared.tx.clone() }
     }
 
     fn run(&mut self) -> evm2::registry::HandlerResult<evm2::TxResult> {

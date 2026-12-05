@@ -1,11 +1,14 @@
-use crate::bytecode::{Bytecode, JumpTableRef};
-use core::ptr::NonNull;
+use crate::{
+    bytecode::{Bytecode, LazyJumpTable, LazyJumpTableRef},
+    interpreter::InstrStop,
+};
+use core::{hint::cold_path, ptr::NonNull};
 
 /// EVM bytecode view.
 #[derive(Clone, Copy, Debug)]
 pub struct BytecodeRef<'a> {
     base: NonNull<u8>,
-    jump_table: JumpTableRef<'a>,
+    jump_table: LazyJumpTableRef<'a>,
 }
 
 /// Program counter state.
@@ -28,10 +31,16 @@ impl<'a> BytecodeRef<'a> {
         self.base.as_ptr()
     }
 
-    /// Returns whether `pc` points to a valid jump destination.
+    /// Moves `pc` to `target` if it is a valid jump destination.
     #[inline]
-    pub const fn is_valid_jumpdest(&self, pc: usize) -> bool {
-        self.jump_table.is_valid(pc)
+    pub(crate) fn jump(&self, pc: &mut Pc, target: usize) -> Result<(), InstrStop> {
+        if !self.jump_table.is_proven(target) {
+            cold_path();
+            return jump_cold(self.jump_table.table(), self.as_ptr(), pc, target);
+        }
+        // SAFETY: proven destinations are within the code.
+        unsafe { pc.set_unchecked(*self, target) };
+        Ok(())
     }
 
     /// # Safety
@@ -47,6 +56,26 @@ impl<'a> BytecodeRef<'a> {
     pub const fn pc_offset(&self, pc: Pc) -> usize {
         unsafe { pc.as_ptr().offset_from(self.as_ptr()) as usize }
     }
+}
+
+/// Validates `target` and moves `pc` to it.
+///
+/// Out of line with only register arguments, so that [`BytecodeRef::jump`] saves no registers for
+/// it.
+#[cold]
+#[inline(never)]
+fn jump_cold(
+    table: &LazyJumpTable,
+    code: *const u8,
+    pc: &mut Pc,
+    target: usize,
+) -> Result<(), InstrStop> {
+    if !table.validate(code, target) {
+        return Err(InstrStop::InvalidJump);
+    }
+    // SAFETY: valid destinations are within the code.
+    *pc = Pc::new(unsafe { code.add(target) });
+    Ok(())
 }
 
 impl Pc {
