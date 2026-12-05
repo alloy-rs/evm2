@@ -35,6 +35,7 @@ const SWALLOWED_MLOAD_OPCODE: u8 = 0x29;
 const SWALLOWED_CHARGED_MLOAD_OPCODE: u8 = 0x2a;
 const CHARGED_TIMESTAMP_OPCODE: u8 = 0x2b;
 const TRAILING_COMMA_OPCODE: u8 = 0x2c;
+const SWALLOWED_THEN_AFTER_MLOAD_OPCODE: u8 = 0x2d;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -195,6 +196,19 @@ impl Hooks<TestTypes, instr::mload<TestTypes>> for SwallowErrors {
     }
 }
 
+/// Panics in `after`, for instructions whose `after` must not run.
+struct PanicAfter;
+
+impl<I: Hookable<TestTypes>> Hooks<TestTypes, I> for PanicAfter {
+    fn after(
+        _: &mut GasInstructionCx<'_, '_, '_, TestTypes>,
+        _: &I::Inputs,
+        _: &mut I::Outputs,
+    ) -> Result {
+        panic!("`after` ran for a failed instruction")
+    }
+}
+
 /// Charges more gas than any frame has after the instruction.
 struct ChargeAll;
 
@@ -290,6 +304,10 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     );
     config.set_instruction::<Hooked<Hooked<instr::mload<TestTypes>, ChargeAll>, SwallowErrors>>(
         SWALLOWED_CHARGED_MLOAD_OPCODE,
+        3,
+    );
+    config.set_instruction::<Hooked<Hooked<instr::mload<TestTypes>, SwallowErrors>, PanicAfter>>(
+        SWALLOWED_THEN_AFTER_MLOAD_OPCODE,
         3,
     );
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, ChargeAll>>(
@@ -472,6 +490,9 @@ fn around_hook_cannot_hide_a_failure() {
 
     let interp = run_with(&[32], &[SWALLOWED_CHARGED_MLOAD_OPCODE, op::STOP]);
     assert_ne!(interp.err, InstrStop::Stop, "an inner hook's error halts the instruction");
+
+    let interp = run_with(&[u64::MAX], &[SWALLOWED_THEN_AFTER_MLOAD_OPCODE, op::STOP]);
+    assert_ne!(interp.err, InstrStop::Stop, "outer hooks see the failure an inner hook hid");
 
     // The failed push leaves a zero in the slot that the popped word used.
     let interp = run_with(&[0x55], &[op::POP, CHARGED_TIMESTAMP_OPCODE, op::STOP]);

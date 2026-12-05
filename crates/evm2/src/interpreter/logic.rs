@@ -354,11 +354,21 @@ impl<T: EvmTypesHost, I: Hookable<T>, Outer: Hooks<T, I>, Inner: Hooks<T, I>> Ho
         inputs: I::Inputs,
         run: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, I::Inputs) -> Result<I::Outputs>,
     ) -> Result<I::Outputs> {
-        // An error from the inner hooks halts the instruction, as one from the instruction does.
+        // An error from the instruction or the inner hooks halts the instruction, and the outer
+        // hooks see it even when the inner hooks return success.
         let mut stop = Ok(());
         let outputs = Outer::around(cx, inputs, |cx, inputs| {
-            let outputs = Inner::around(cx, inputs, run);
-            stop = outputs.map(drop);
+            let outputs = Inner::around(cx, inputs, |cx, inputs| {
+                let outputs = run(cx, inputs);
+                if let Err(err) = outputs {
+                    stop = Err(err);
+                }
+                outputs
+            });
+            if let Err(err) = outputs {
+                stop = Err(err);
+            }
+            stop?;
             outputs
         });
         stop?;
