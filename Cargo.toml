@@ -188,3 +188,14 @@ strip = "none"
 inherits = "release"
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+# Pending trace field support; replace with a release when available.
+alloy-consensus = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
+alloy-consensus-any = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
+alloy-eips = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
+alloy-network-primitives = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
+alloy-rpc-types-eth = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
+alloy-rpc-types-trace = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
+alloy-serde = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
+alloy-tx-macros = { git = "https://github.com/alloy-rs/alloy", rev = "658b5a180fc0f9ed188e14f903bef5d68125c0e6" }
