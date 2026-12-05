@@ -37,9 +37,10 @@ use syn::{
 /// - `#[instruction(no_stack_preamble)]`: Disables automatic stack input and output handling. The
 ///   body receives a `stack` local and is responsible for all stack reads, writes, and bounds
 ///   checks.
-/// - `#[instruction(moves_pc)]`: Marks an instruction that moves the program counter itself, which
-///   the dispatch then leaves alone. Its logic is only correct at its own opcode, and a hook that
-///   skipped it would run it again, so it gets no logic and no hooks.
+/// - `#[instruction(moves_pc)]`: Marks an instruction that moves the program counter itself, as
+///   `JUMP` and `JUMPI` do. The dispatch leaves the program counter alone only at the `JUMP` and
+///   `JUMPI` opcodes. The logic of such an instruction is only correct at its own opcode, and a
+///   hook that skipped it would run it again, so it gets no logic and no hooks.
 /// - `#[instruction(dynamic_gas)]`: Exposes `cx.gas` and marks the instruction as needing access to
 ///   mutable gas state.
 /// - `#[instruction(hooked)]`: Marks an instruction that may run inspector hooks or host code that
