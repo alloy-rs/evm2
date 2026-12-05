@@ -27,6 +27,14 @@ fn macro_add([a, b]: [Word]) -> out {
     *out = *a + *b;
 }
 
+/// Writes inside the arguments of a macro call stay as they are.
+#[instruction]
+fn macro_write_in_macro([_]: [Word]) -> out {
+    out.write_u64(core::hint::black_box(7_u64));
+    let kept = core::stringify!(out.write(Word::ZERO));
+    debug_assert!(kept.starts_with("out"));
+}
+
 /// An argument that only the `u64` of `write_u64` gives a type.
 #[instruction]
 fn macro_write_u64_default([_]: [Word]) -> out {
@@ -199,6 +207,7 @@ fn instruction_macro_logic_runs_without_the_stack() {
     assert!(macro_no_stack_preamble::<TestTypes>::LOGIC.is_none());
     assert!(macro_trailing_comma::<TestTypes>::LOGIC.is_some());
     assert!(macro_write_u64_default::<TestTypes>::LOGIC.is_some());
+    assert!(macro_write_in_macro::<TestTypes>::LOGIC.is_some());
     for (a, b, expected) in [(2, 3, 0), (0, 0, 1)] {
         let mut code = Vec::new();
         push(&mut code, b);

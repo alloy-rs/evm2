@@ -586,6 +586,11 @@ fn plain_writes(body: TokenStream2, outputs: &[Ident]) -> TokenStream2 {
                     None => out.push(TokenTree::Ident(ident)),
                 }
             }
+            // The arguments of a macro call may inspect their tokens, so they stay as they are.
+            TokenTree::Group(group) if matches!(out.last(), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') =>
+            {
+                out.push(TokenTree::Group(group));
+            }
             TokenTree::Group(group) => {
                 let mut new = Group::new(group.delimiter(), plain_writes(group.stream(), outputs));
                 new.set_span(group.span());
