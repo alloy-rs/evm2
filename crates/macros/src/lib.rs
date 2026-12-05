@@ -572,7 +572,7 @@ fn plain_writes(body: TokenStream2, outputs: &[Ident]) -> TokenStream2 {
                         let value = if method == "write" {
                             quote! { (#args) }
                         } else {
-                            quote! { evm2::interpreter::Word::from(#args) }
+                            quote! { evm2::interpreter::Word::from::<u64>(#args) }
                         };
                         Some(quote! { (*#ident = #value) })
                     }

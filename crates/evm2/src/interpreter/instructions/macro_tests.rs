@@ -27,6 +27,12 @@ fn macro_add([a, b]: [Word]) -> out {
     *out = *a + *b;
 }
 
+/// An argument that only the `u64` of `write_u64` gives a type.
+#[instruction]
+fn macro_write_u64_default([a]: [Word]) -> out {
+    out.write_u64(Default::default());
+}
+
 // rustfmt would drop the trailing comma that this instruction tests.
 #[rustfmt::skip]
 #[instruction]
@@ -192,6 +198,7 @@ fn instruction_macro_evm_types_assoc_colon_bound_attribute() {
 fn instruction_macro_logic_runs_without_the_stack() {
     assert!(macro_no_stack_preamble::<TestTypes>::LOGIC.is_none());
     assert!(macro_trailing_comma::<TestTypes>::LOGIC.is_some());
+    assert!(macro_write_u64_default::<TestTypes>::LOGIC.is_some());
     for (a, b, expected) in [(2, 3, 0), (0, 0, 1)] {
         let mut code = Vec::new();
         push(&mut code, b);
