@@ -35,6 +35,7 @@ fn step_costs(code: &[u8], balance: u64, gas_limit: u64) -> (Vec<u64>, Vec<Optio
     }
     let geth = inspect(TracingInspectorConfig::default_geth()).geth_builder().geth_traces(
         0,
+        false,
         Default::default(),
         Default::default(),
     );

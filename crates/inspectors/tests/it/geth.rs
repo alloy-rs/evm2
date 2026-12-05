@@ -1807,6 +1807,7 @@ fn test_geth_default_tracer_omits_empty_return_data() {
     let frame =
         insp.with_transaction_gas_used(res.result.tx_gas_used()).geth_builder().geth_traces(
             res.result.tx_gas_used(),
+            !res.result.is_success(),
             res.result.output().unwrap_or_default().clone(),
             GethDefaultTracingOptions::default().enable_return_data(),
         );
@@ -2264,7 +2265,7 @@ fn test_geth_struct_logs_follow_calls_to_precompiles() {
         .unwrap();
     assert!(res.result.is_success(), "{res:#?}");
 
-    let frame = inspector.geth_builder().geth_traces(0, Bytes::new(), Default::default());
+    let frame = inspector.geth_builder().geth_traces(0, false, Bytes::new(), Default::default());
     let ops: Vec<_> = frame.struct_logs.iter().map(|log| (&*log.op, log.depth)).collect();
     let mut expected = vec![("PUSH1", 1); 5];
     expected.extend([("PUSH2", 1), ("PUSH2", 1), ("CALL", 1), ("POP", 1)]);
@@ -2329,6 +2330,7 @@ fn test_geth_opcode_limit() {
                 .result;
             inspector.geth_builder().geth_traces(
                 result.tx_gas_used(),
+                !result.is_success(),
                 result.output().cloned().unwrap_or_default(),
                 opts,
             )
@@ -2391,7 +2393,12 @@ fn test_geth_opcode_limit() {
             }
             // Builder options also apply to already collected unlimited traces.
             assert_eq!(
-                unlimited.geth_builder().geth_traces(full.gas, full.return_value.clone(), opts),
+                unlimited.geth_builder().geth_traces(
+                    full.gas,
+                    full.failed,
+                    full.return_value.clone(),
+                    opts
+                ),
                 expected
             );
         }
@@ -2917,6 +2924,42 @@ fn keccak256_preimage_tracer_stops_recording_at_the_byte_limit() {
             }
             Err(_) => assert!(exceeded),
         }
+    }
+}
+
+#[test]
+fn failed_keccak256_charges_its_padding_every_time() {
+    // Two STATICCALLs with 5 gas to a child whose KECCAK256 of 64 bytes of empty memory runs out
+    // of gas. Both inspectors retain the preimage once but pad it twice.
+    let child = Address::with_last_byte(0x43);
+    let call = [&hex!("5f5f5f5f73")[..], child.as_slice(), &hex!("6005fa50")].concat();
+    let (contract, mut db) = contract_with_code(&[&call[..], &call, &[op::STOP]].concat());
+    db.insert_account_info(
+        &child,
+        AccountInfo::default().with_code(Bytecode::new_raw(hex!("60405f20").into())),
+    );
+    let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(contract), ..Default::default() };
+    for (limit, exceeded) in [(128, false), (127, true)] {
+        let limits = TraceLimits::default().set_max_recorded_bytes(Some(limit));
+        let mut keccak = Keccak256PreimageInspector::new(limits);
+        Context::mainnet()
+            .with_db(db.clone())
+            .build_mainnet_with_inspector(&mut keccak)
+            .inspect_tx(tx.clone())
+            .unwrap();
+        assert_eq!(keccak.limit_exceeded(), exceeded);
+        assert_eq!(
+            keccak.json_result().ok().map(|preimages| preimages.as_object().unwrap().len()),
+            (!exceeded).then_some(1)
+        );
+
+        let mut erc7562 = Erc7562Inspector::new(Erc7562Config::default()).with_limits(limits);
+        Context::mainnet()
+            .with_db(db.clone())
+            .build_mainnet_with_inspector(&mut erc7562)
+            .inspect_tx(tx.clone())
+            .unwrap();
+        assert_eq!(erc7562.limit_exceeded(), exceeded);
     }
 }
 
