@@ -365,7 +365,10 @@ impl<T: EvmTypesHost, I: Hookable<T>, Outer: Hooks<T, I>, Inner: Hooks<T, I>> Ho
                 }
                 outputs
             });
-            if let Err(err) = outputs {
+            // The instruction's own error comes first.
+            if let Err(err) = outputs
+                && stop.is_ok()
+            {
                 stop = Err(err);
             }
             stop?;
