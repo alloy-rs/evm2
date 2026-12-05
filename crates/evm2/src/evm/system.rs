@@ -232,6 +232,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         tx: SystemTx,
     ) -> impl Future<Output = r#async::AsyncResult<ExecutedTx<'_, 'a, T>, HandlerError>> + Send + '_
     where
+        T::SpecId: Send,
+        T::Tx: Send,
+        T::EvmExt: Send,
+        T::MessageExt: Send,
+        T::MessageResultExt: Send,
+        T::TxEnvExt: Send,
+        T::TxResultExt: Send,
+        T::BlockEnvExt: Send,
         'a: 'static,
     {
         self.assert_erased_send();
@@ -242,7 +250,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // requires all erased EVM fields to have been verified by `Evm::evm_is_send`.
         unsafe {
             r#async::on_fiber_result_with_stack(stack, move || {
-                let SendEvmRef { evm } = evm;
+                // `{ evm }` captures the whole wrapper rather than only its inner field.
+                let SendEvmRef { evm } = { evm };
                 evm.system_call(tx)
             })
         }
