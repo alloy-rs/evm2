@@ -37,9 +37,9 @@ use syn::{
 /// - `#[instruction(no_stack_preamble)]`: Disables automatic stack input and output handling. The
 ///   body receives a `stack` local and is responsible for all stack reads, writes, and bounds
 ///   checks.
-/// - `#[instruction(no_logic)]`: Generates no `InstructionLogic` and no `Instruction::LOGIC`, for
-///   an instruction whose logic is only correct at its own opcode, such as one that moves the
-///   program counter itself.
+/// - `#[instruction(moves_pc)]`: Marks an instruction that moves the program counter itself, which
+///   the dispatch then leaves alone. Its logic is only correct at its own opcode, and a hook that
+///   skipped it would run it again, so it gets no logic and no hooks.
 /// - `#[instruction(dynamic_gas)]`: Exposes `cx.gas` and marks the instruction as needing access to
 ///   mutable gas state.
 /// - `#[instruction(hooked)]`: Marks an instruction that may run inspector hooks or host code that
@@ -162,7 +162,7 @@ impl Parse for InstructionAttr {
 #[derive(Clone, Default)]
 struct InstructionAttrs {
     no_stack_preamble: bool,
-    no_logic: bool,
+    moves_pc: bool,
     dynamic_gas: bool,
     hooked: bool,
     evm_types: Option<Type>,
@@ -179,8 +179,8 @@ impl InstructionAttrs {
                 InstructionAttr::Flag(arg) if arg == "no_stack_preamble" => {
                     attrs.no_stack_preamble = true;
                 }
-                InstructionAttr::Flag(arg) if arg == "no_logic" => {
-                    attrs.no_logic = true;
+                InstructionAttr::Flag(arg) if arg == "moves_pc" => {
+                    attrs.moves_pc = true;
                 }
                 InstructionAttr::Flag(arg) if arg == "dynamic_gas" => {
                     attrs.dynamic_gas = true;
@@ -504,11 +504,20 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             const LOGIC: Option<evm2::interpreter::private::RawLogic<#evm_types>> =
                 Some(evm2::interpreter::private::RawLogic::new::<Self, ()>());
         };
-        if instruction_attrs.no_logic {
-            (hookable, None, None)
-        } else {
-            (hookable, Some(logic), Some(logic_const))
-        }
+        // Raw logic carries no flags, so instructions that run child messages get none.
+        (hookable, Some(logic), (!instruction_attrs.hooked).then_some(logic_const))
+    };
+    let (hookable, logic, logic_const) = if instruction_attrs.moves_pc {
+        (None, None, None)
+    } else {
+        let hookable = quote! {
+            impl #struct_generics evm2::interpreter::Hookable<#evm_types> for #ident #type_generics
+            #where_clause
+            {
+                #hookable
+            }
+        };
+        (Some(hookable), logic, logic_const)
     };
     quote! {
         #(#fn_attrs)*
@@ -537,11 +546,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             }
         }
 
-        impl #struct_generics evm2::interpreter::Hookable<#evm_types> for #ident #type_generics
-        #where_clause
-        {
-            #hookable
-        }
+        #hookable
 
         #logic
     }

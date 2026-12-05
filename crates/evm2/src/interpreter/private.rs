@@ -46,7 +46,8 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
 /// and the instruction leaves its outputs in the first `outputs` slots the same way. It does
 /// everything else the instruction does, such as charging dynamic gas or moving `pc`, but checks
 /// no stack bounds and charges no static gas, which the dispatch does. Its caller must keep the
-/// gas in `state` current, as a [`InstructionFlags::DYNAMIC_GAS`] instruction does.
+/// gas in `state` current, as a [`InstructionFlags::DYNAMIC_GAS`] instruction does. Instructions
+/// that need [`InstructionFlags::HOOKED`] have none.
 pub struct RawLogic<T: EvmTypesHost> {
     /// Stack words the instruction reads.
     pub inputs: u8,
