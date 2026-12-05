@@ -23,10 +23,6 @@ impl fmt::Debug for Memory {
 }
 
 impl Memory {
-    /// Offset of the data, which the x86-64 tail-call handlers read.
-    #[cfg(tco_asm)]
-    pub(crate) const DATA_OFFSET: usize = core::mem::offset_of!(Self, data);
-
     /// Creates memory with the default capacity.
     #[inline]
     pub fn new() -> Self {

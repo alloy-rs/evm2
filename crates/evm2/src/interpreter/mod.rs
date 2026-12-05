@@ -25,6 +25,8 @@ mod ctrl;
 pub use ctrl::{BytecodeRef, Pc};
 
 mod stack;
+#[cfg(tco)]
+pub(crate) use stack::CachedTop;
 pub(crate) use stack::{RawStack, StackBacking};
 pub use stack::{Stack, StackMut, StackRef, Word};
 

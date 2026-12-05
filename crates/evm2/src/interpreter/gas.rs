@@ -536,10 +536,6 @@ pub struct Gas {
 }
 
 impl Gas {
-    /// Offset of the memory size in words, which the x86-64 tail-call handlers read.
-    #[cfg(tco_asm)]
-    pub(crate) const MEMORY_WORDS_OFFSET: usize = core::mem::offset_of!(Self, memory.words_num);
-
     /// Creates gas with `limit` execution gas.
     #[inline]
     pub const fn new(limit: u64) -> Self {

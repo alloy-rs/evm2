@@ -1,10 +1,17 @@
-use super::{Gas, InterpreterState, Pc, Result, StackMut, Word};
+use super::{Gas, InterpreterState, Pc, Result, StackMut};
 use crate::EvmTypesHost;
 use bitflags::bitflags;
+
+pub use super::stack::{Cached, CachedTop, InMemory, StackOut, StackWindow, TopSlot};
 
 /// Function signature of an `#[instruction]`.
 pub(crate) type InstructionImplFn<T> =
     fn(pc: &mut Pc, stack: StackMut<'_>, state: &mut InterpreterState<'_, '_, T>) -> Result;
+
+/// Function signature of an `#[instruction]` that runs with the top word cached.
+#[cfg(tco)]
+pub(crate) type CachedInstructionImplFn<T> =
+    fn(pc: &mut Pc, stack: StackMut<'_, Cached>, state: &mut InterpreterState<'_, '_, T>) -> Result;
 
 bitflags! {
     /// Properties of an [`Instruction`] that the dispatch acts on.
@@ -25,8 +32,11 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
     const FLAGS: InstructionFlags = InstructionFlags::DYNAMIC_GAS;
 
     /// Executes this instruction.
-    fn execute(pc: &mut Pc, stack: StackMut<'_>, state: &mut InterpreterState<'_, '_, T>)
-    -> Result;
+    fn execute<S: TopSlot>(
+        pc: &mut Pc,
+        stack: StackMut<'_, S>,
+        state: &mut InterpreterState<'_, '_, T>,
+    ) -> Result;
 }
 
 /// Instruction execution context.
@@ -66,11 +76,11 @@ impl<T: EvmTypesHost> core::fmt::Debug for GasInstructionCx<'_, '_, '_, T> {
 }
 
 #[inline(always)]
-pub fn instr_stack_setup(
-    stack: &mut StackMut<'_>,
+pub fn instr_stack_setup<S: TopSlot>(
+    stack: &mut StackMut<'_, S>,
     input: usize,
     output: usize,
-) -> Result<*mut Word> {
+) -> Result<StackWindow> {
     stack.instr_stack_setup(input, output)
 }
 

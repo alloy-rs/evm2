@@ -256,7 +256,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     /// Returns the current mutable operand stack.
     #[inline]
     pub const fn stack_mut(&mut self) -> StackMut<'_> {
-        StackMut { stack: &mut self.stack, len: &mut self.stack_len }
+        StackMut::new(&mut self.stack, &mut self.stack_len)
     }
 
     /// Returns the current gas state.
@@ -367,11 +367,6 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     pub const fn message_field_offset_for_jit() -> usize {
         core::mem::offset_of!(Self, message)
     }
-
-    /// Offset of the bytecode view, which the x86-64 tail-call handlers read.
-    #[cfg(tco_asm)]
-    pub(in crate::interpreter) const BYTECODE_REF_OFFSET: usize =
-        core::mem::offset_of!(Self, bytecode_ref.Some.0);
 
     /// Returns return data from the last call-like operation.
     #[inline]
@@ -559,7 +554,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         let (state, mut stack) = unsafe {
             (
                 InterpreterState::wrap_mut(&mut *this),
-                StackMut { stack: &mut (*this).stack, len: &mut (*this).stack_len },
+                StackMut::new(&mut (*this).stack, &mut (*this).stack_len),
             )
         };
         let start = pc.as_ptr();
