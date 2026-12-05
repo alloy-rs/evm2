@@ -434,14 +434,6 @@ impl TracingInspector {
         // the currently active call is the parent of the new call
         let parent = self.trace_stack.last().map(|entry| entry.trace_idx);
 
-        // The parent's call or create step is the one waiting for its `step_end`. A step that got
-        // no hook, as the opcode filter allows, left no pending step in the parent.
-        let parent_step_omitted = parent.is_some_and(|parent| {
-            self.step_stack
-                .last()
-                .is_none_or(|step| step.trace_idx != parent || step.step_idx == usize::MAX)
-        });
-
         let trace_idx = self.traces.push_trace(
             parent,
             CallTrace {
@@ -455,7 +447,6 @@ impl TracingInspector {
                 maybe_precompile,
                 gas_limit,
                 steps,
-                parent_step_omitted,
                 ..Default::default()
             },
         );
@@ -658,11 +649,13 @@ impl TracingInspector {
         } else {
             0
         };
-        // The state gas cost is only known in `step_end`, so every EIP-8037 step may need it.
+        // The state gas cost is only known in `step_end`, so every EIP-8037 step may need it, and
+        // so may a creation, for the gas it forwards.
         let has_extra = (self.config.record_returndata_snapshots
             && !interp.return_data().is_empty())
             || (self.config.record_immediate_bytes && immediate_size(op.get()) != 0)
-            || interp.version().feature(EvmFeatures::EIP8037);
+            || interp.version().feature(EvmFeatures::EIP8037)
+            || matches!(op.get(), op::CREATE | op::CREATE2);
         let extra = if has_extra { size_of::<CallTraceStepExtra>() } else { 0 };
         let delta = if self.config.record_step_deltas { size_of::<StepDelta>() } else { 0 };
         size_of::<CallTraceStep>()
@@ -687,6 +680,7 @@ impl TracingInspector {
             pending.after_charge = Some(ChargedGas {
                 gas: gas.remaining_excluding_state_spill().saturating_add(forwarded),
                 state_gas_spent: gas.state_gas_spent(),
+                forwarded,
             });
         }
     }
@@ -752,6 +746,13 @@ impl TracingInspector {
         let state_gas_delta = state_gas_after.saturating_sub(state_gas_spent);
         if step.state_gas_reservoir.is_some() && state_gas_delta != 0 {
             step.extra.get_or_insert_default().state_gas_cost = Some(state_gas_delta);
+        }
+
+        // Parity counts the gas a creation gives its child in the step cost. Geth does not.
+        if let Some(after) = after_charge
+            && after.forwarded != 0
+        {
+            step.extra.get_or_insert_default().forwarded_gas = after.forwarded;
         }
 
         // set the status
@@ -1117,6 +1118,8 @@ struct ChargedGas {
     gas: u64,
     /// The state gas spent.
     state_gas_spent: i64,
+    /// The gas the step gave to its child, which a create step's cost leaves out.
+    forwarded: u64,
 }
 
 #[cfg(test)]

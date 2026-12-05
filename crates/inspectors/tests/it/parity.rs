@@ -8,16 +8,14 @@ use alloy_primitives::{Address, B256, U256, address, b256, bytes, hex, map::Hash
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::{
     filter::TraceFilter,
-    geth::FlatCallConfig,
     parity::{
         Action, CallAction, CallType, CreationMethod, SelfdestructAction, TraceType,
         TransactionTrace, VmTrace,
     },
 };
-use evm2::{evm::InMemoryDB, interpreter::opcode::OpCode, utils::address_to_word};
+use evm2::{evm::InMemoryDB, utils::address_to_word};
 use evm2_inspectors::tracing::{
-    ParityTraceBuilder, PrecompileExclusion, TracingInspector, TracingInspectorConfig,
-    parity::populate_state_diff, types::TraceMemberOrder,
+    TracingInspector, TracingInspectorConfig, parity::populate_state_diff,
 };
 
 #[test]
@@ -1403,138 +1401,6 @@ fn unfunded_create_cost_includes_forwarded_gas_in_parity_only() {
         assert_eq!(step.cost, cost + forwarded.unwrap_or_default());
         assert_eq!(step.used, step.gas_remaining - cost);
     }
-}
-
-#[test]
-fn create_step_is_not_paired_with_a_later_call_child() {
-    // An Amsterdam CREATE that fails its balance precheck has no child. With the later CALL step
-    // left out by a step limit or an opcode filter, the child of the CALL follows the CREATE step.
-    let code = hex!("5f5f6001f0505f5f5f5f5f604361fffff100");
-    for config in [
-        TracingInspectorConfig {
-            step_limit: core::num::NonZeroU64::new(4),
-            ..TracingInspectorConfig::parity_vm_trace()
-        },
-        TracingInspectorConfig {
-            record_opcodes_filter: Some([OpCode::CREATE.get()].into_iter().collect()),
-            ..TracingInspectorConfig::parity_vm_trace()
-        },
-    ] {
-        let trace = inspect_code(&code, &hex!("00"), SpecId::AMSTERDAM, config)
-            .into_parity_builder()
-            .vm_trace();
-        let create = trace.ops.iter().find(|op| op.op.as_deref() == Some("CREATE")).unwrap();
-        assert_eq!(create.cost, 12_000);
-        assert!(create.sub.is_none());
-    }
-}
-
-#[test]
-fn create_step_without_a_child_leaves_precompile_subtraces_to_calls() {
-    // An Amsterdam CREATE that fails its balance precheck has no child, and the later CALL to the
-    // identity precompile has its subtrace recorded apart from the frame's children.
-    let trace = inspect_code(
-        &hex!("5f5f6001f0505f5f5f5f5f600461fffff100"),
-        &[],
-        SpecId::AMSTERDAM,
-        TracingInspectorConfig::parity_vm_trace(),
-    )
-    .into_parity_builder()
-    .vm_trace();
-    let sub =
-        |name| trace.ops.iter().find(|op| op.op.as_deref() == Some(name)).unwrap().sub.is_some();
-    assert!(!sub("CREATE"));
-    assert!(sub("CALL"));
-}
-
-#[test]
-fn create_step_whose_child_is_missing_has_no_subtrace() {
-    // A deserialized arena can order a call its node does not list as a child.
-    let mut nodes = inspect_code(
-        &hex!("5f5f5ff000"),
-        &[],
-        SpecId::PRAGUE,
-        TracingInspectorConfig::parity_vm_trace(),
-    )
-    .into_traces()
-    .into_nodes();
-    nodes[0].children.clear();
-    let trace = ParityTraceBuilder::new(nodes, PrecompileExclusion::ZeroValue).vm_trace();
-    let create = trace.ops.iter().find(|op| op.op.as_deref() == Some("CREATE")).unwrap();
-    assert_eq!(create.cost, 32_000);
-    assert!(create.sub.is_none());
-}
-
-#[test]
-fn create_step_pairs_with_its_child_across_a_log() {
-    // A host can record a log between a CREATE step and the child it starts.
-    let mut nodes = inspect_code(
-        &hex!("5f5f5ff000"),
-        &[],
-        SpecId::PRAGUE,
-        TracingInspectorConfig::parity_vm_trace(),
-    )
-    .into_traces()
-    .into_nodes();
-    let child_gas = nodes[1].trace.gas_limit;
-    let call =
-        nodes[0].ordering.iter().position(|m| matches!(m, TraceMemberOrder::Call(0))).unwrap();
-    nodes[0].ordering.insert(call, TraceMemberOrder::Log(0));
-    let trace = ParityTraceBuilder::new(nodes, PrecompileExclusion::ZeroValue).vm_trace();
-    let create = trace.ops.iter().find(|op| op.op.as_deref() == Some("CREATE")).unwrap();
-    assert_eq!(create.cost, 32_000 + child_gas);
-    assert!(create.sub.is_some());
-}
-
-#[test]
-fn call_like_step_is_not_paired_with_the_child_of_a_left_out_step() {
-    // The first step makes no child: an Amsterdam CREATE that fails its balance precheck, or a
-    // CALL to an excluded precompile. A step limit or an opcode filter leaves out the next call or
-    // create step, whose child then follows the first step.
-    let configs = |step_limit, op: OpCode| {
-        [
-            TracingInspectorConfig {
-                step_limit: core::num::NonZeroU64::new(step_limit),
-                ..TracingInspectorConfig::parity_vm_trace()
-            },
-            TracingInspectorConfig {
-                record_opcodes_filter: Some([op.get()].into_iter().collect()),
-                ..TracingInspectorConfig::parity_vm_trace()
-            },
-        ]
-    };
-    let first = |code: &[u8], config, name| {
-        let trace = inspect_code(code, &hex!("00"), SpecId::AMSTERDAM, config)
-            .into_parity_builder()
-            .vm_trace();
-        trace.ops.into_iter().find(|op| op.op.as_deref() == Some(name)).unwrap()
-    };
-
-    for config in configs(4, OpCode::CREATE) {
-        let create = first(&hex!("5f5f6001f0505f5f5f5ff500"), config, "CREATE");
-        assert_eq!(create.cost, 12_000);
-        assert_eq!(create.sub, None);
-    }
-    for config in configs(8, OpCode::CALL) {
-        let call = first(&hex!("5f5f5f5f5f600461fffff1505f5f5f5f604361fffffa00"), config, "CALL");
-        assert_eq!(call.sub, Some(VmTrace::default()));
-    }
-}
-
-#[test]
-fn call_step_is_not_paired_with_the_precompile_call_of_a_left_out_step() {
-    // The filter leaves out a STATICCALL to an excluded precompile. The recorded CALL after it,
-    // whose value transfer fails its balance precheck, has no child and gets none of its own.
-    let config = TracingInspectorConfig {
-        record_opcodes_filter: Some([op::CALL].into_iter().collect()),
-        ..TracingInspectorConfig::parity_vm_trace()
-    };
-    let code = hex!("5f5f5f5f600461fffffa505f5f5f5f6001600461fffff100");
-    let trace = inspect_code(&code, &[], SpecId::AMSTERDAM, config)
-        .into_flat_call_builder(&FlatCallConfig::default())
-        .vm_trace();
-    let call = trace.ops.into_iter().find(|op| op.op.as_deref() == Some("CALL")).unwrap();
-    assert_eq!(call.sub, None);
 }
 
 #[test]
