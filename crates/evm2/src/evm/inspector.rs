@@ -463,7 +463,7 @@ mod tests {
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnvExt,
         ethereum::{TxEnvelope, ethereum_tx_registry},
-        evm::{AccountInfo, EmptyDB, InMemoryDB, SYSTEM_ADDRESS, State, StateCheckpoint},
+        evm::{AccountInfo, EmptyDB, InMemoryDB, SStore, SYSTEM_ADDRESS, State, StateCheckpoint},
         interpreter::{
             Gas, GasInstructionCx, GasTracker, Hookable, Hooked, Hooks, Host, InstrStop,
             Interpreter, InterpreterState, Message, MessageExt, MessageInput, MessageKind,
@@ -1312,20 +1312,43 @@ mod tests {
             cx: &mut GasInstructionCx<'_, '_, '_, BaseEvmTypes>,
             _: &mut I::Inputs,
         ) -> crate::interpreter::Result {
-            let to = Address::repeat_byte(0x66);
-            let current = cx.state.message();
-            let mut message = MessageExt {
-                kind: MessageKind::Call,
-                depth: current.depth + 1,
-                gas_limit: 10_000,
-                destination: to,
-                call_target: to,
-                caller: current.destination,
-                code_address: to,
-                ..Default::default()
-            };
-            cx.state.host().execute_message(&mut message).map_err(|error| cx.state.fail(error))?;
-            Ok(())
+            run_child(cx.state)
+        }
+    }
+
+    /// Runs a child message through the host.
+    fn run_child(state: &mut InterpreterState<'_, '_, BaseEvmTypes>) -> crate::interpreter::Result {
+        let to = Address::repeat_byte(0x66);
+        let current = state.message();
+        let mut message = MessageExt {
+            kind: MessageKind::Call,
+            depth: current.depth + 1,
+            gas_limit: 10_000,
+            destination: to,
+            call_target: to,
+            caller: current.destination,
+            code_address: to,
+            ..Default::default()
+        };
+        state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
+        Ok(())
+    }
+
+    /// Hooks that run a child message after the `SSTORE` write, and spend the rest of the gas so
+    /// that the instruction then runs out of gas.
+    struct ChildCallInSstore;
+
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for ChildCallInSstore {
+        const HOOKED: bool = true;
+
+        fn after_sstore_write(
+            gas: &mut Gas,
+            state: &mut InterpreterState<'_, '_, BaseEvmTypes>,
+            _: &Address,
+            _: &SStore,
+        ) -> crate::interpreter::Result {
+            run_child(state)?;
+            gas.spend(gas.remaining())
         }
     }
 
@@ -1349,8 +1372,8 @@ mod tests {
         }
     }
 
-    /// The base config with hooks `H` around the instruction of opcode `OP`, one of `POP`, `STOP`
-    /// and `RETURN`, installed at [`CUSTOM_CALL`].
+    /// The base config with hooks `H` around the instruction of opcode `OP`, one of `POP`, `STOP`,
+    /// `RETURN` and `SSTORE`, installed at [`CUSTOM_CALL`].
     struct ChildCallFirstConfig<const OP: u8, H = ChildCallFirst>(PhantomData<H>);
 
     impl<
@@ -1358,6 +1381,7 @@ mod tests {
         H: Hooks<BaseEvmTypes, instr::pop<BaseEvmTypes>>
             + Hooks<BaseEvmTypes, instr::stop<BaseEvmTypes>>
             + Hooks<BaseEvmTypes, instr::r#return<BaseEvmTypes>>
+            + Hooks<BaseEvmTypes, instr::sstore<BaseEvmTypes>>
             + 'static,
     > EvmConfig<BaseEvmTypes> for ChildCallFirstConfig<OP, H>
     {
@@ -1374,6 +1398,9 @@ mod tests {
                 }
                 op::RETURN => config
                     .set_instruction::<Hooked<instr::r#return<BaseEvmTypes>, H>>(CUSTOM_CALL, 0),
+                op::SSTORE => {
+                    config.set_instruction::<Hooked<instr::sstore<BaseEvmTypes>, H>>(CUSTOM_CALL, 0)
+                }
                 _ => panic!("unsupported opcode"),
             }
             config
@@ -1414,6 +1441,16 @@ mod tests {
             >(inspector(), CUSTOM_CALL, &[]);
             assert_eq!(result.stop, stop);
         }
+        // A failure of the body wins over the stop, as the body may leave the state half updated.
+        let inspector = ConfigInspector {
+            stop_after_child: Some(InstrStop::Stop),
+            ..ConfigInspector::new(OpcodeSet::EMPTY)
+        };
+        let code = vec![op::PUSH1, 1, op::PUSH0, CUSTOM_CALL, op::STOP];
+        let (result, _) = run_config_code::<ChildCallFirstConfig<{ op::SSTORE }, ChildCallInSstore>>(
+            inspector, code,
+        );
+        assert_eq!(result.stop, InstrStop::OutOfGas);
     }
 
     #[test]
