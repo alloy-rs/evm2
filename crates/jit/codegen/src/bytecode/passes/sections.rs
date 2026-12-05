@@ -277,7 +277,7 @@ impl SectionsAnalysis {
         let mut section = self.stack.section();
         if self.continues {
             let low = self.chain_offset - section.inputs as i32;
-            let high = self.chain_offset + section.max_growth as i32;
+            let high = self.chain_offset + section.max_growth;
             if low >= self.checked.start {
                 section.inputs = 0;
             }
@@ -287,7 +287,7 @@ impl SectionsAnalysis {
             self.checked = self.checked.start.min(low)..self.checked.end.max(high);
         } else {
             self.chain_offset = 0;
-            self.checked = -(section.inputs as i32)..section.max_growth as i32;
+            self.checked = -(section.inputs as i32)..section.max_growth;
         }
         self.stack.save_to(bytecode, section, self.continues);
     }
