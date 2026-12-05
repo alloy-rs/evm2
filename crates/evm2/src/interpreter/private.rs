@@ -50,11 +50,25 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
 /// no stack bounds and charges no static gas, which the dispatch does.
 pub struct InstructionLogic<T: EvmTypesHost> {
     /// Stack words the instruction reads.
-    pub inputs: u8,
+    pub(crate) inputs: u8,
     /// Stack words the instruction writes.
-    pub outputs: u8,
+    pub(crate) outputs: u8,
     /// Runs the instruction on its slots.
-    pub run: InstructionLogicFn<T>,
+    pub(crate) run: InstructionLogicFn<T>,
+}
+
+impl<T: EvmTypesHost> InstructionLogic<T> {
+    /// Returns the logic that `run` gives an instruction that reads `inputs` words and writes
+    /// `outputs`.
+    ///
+    /// # Safety
+    ///
+    /// `run` must read and write no more than `max(inputs, outputs)` slots, and must do what the
+    /// instruction does to the words that it reads and writes.
+    #[inline]
+    pub const unsafe fn new(inputs: u8, outputs: u8, run: InstructionLogicFn<T>) -> Self {
+        Self { inputs, outputs, run }
+    }
 }
 
 /// Function signature of [`InstructionLogic::run`].

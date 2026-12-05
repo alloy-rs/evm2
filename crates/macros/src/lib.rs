@@ -384,10 +384,13 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         } else {
             quote! {
                 const LOGIC: Option<evm2::interpreter::private::InstructionLogic<#evm_types>> =
-                    Some(evm2::interpreter::private::InstructionLogic {
-                        inputs: #input_count as u8,
-                        outputs: #output_count as u8,
-                        run: Self::logic,
+                    // SAFETY: `logic` reads and writes the slots of the inputs and outputs.
+                    Some(unsafe {
+                        evm2::interpreter::private::InstructionLogic::new(
+                            #input_count as u8,
+                            #output_count as u8,
+                            Self::logic,
+                        )
                     });
             }
         };
