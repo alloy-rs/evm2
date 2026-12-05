@@ -34,6 +34,7 @@ const HOOKED_SSTORE_OPCODE: u8 = 0x28;
 const SWALLOWED_MLOAD_OPCODE: u8 = 0x29;
 const SWALLOWED_CHARGED_MLOAD_OPCODE: u8 = 0x2a;
 const CHARGED_TIMESTAMP_OPCODE: u8 = 0x2b;
+const TRAILING_COMMA_OPCODE: u8 = 0x2c;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -78,6 +79,13 @@ impl MacroHostExt for TestHost {
 #[instruction(EvmTypes = TestTypes)]
 fn macro_assoc_bound(cx: _) -> out {
     *out = cx.state.host().macro_bound_value();
+}
+
+/// Writes its output with trailing commas in the arguments.
+#[instruction]
+fn macro_write_trailing_comma() -> out {
+    out.write(Word::from(1));
+    out.write_u64(2);
 }
 
 /// `ADD` followed by `ISZERO`, built from their logic.
@@ -266,6 +274,10 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     config.set_instruction::<macro_type_bound<TestTypes>>(TYPE_BOUND_OPCODE, 0);
     config.set_instruction::<macro_assoc_bound>(ASSOC_BOUND_OPCODE, 0);
     config.set_instruction::<macro_add_iszero<TestTypes>>(ADD_ISZERO_OPCODE, 6);
+    config.set_instruction::<Hooked<macro_write_trailing_comma<TestTypes>, ()>>(
+        TRAILING_COMMA_OPCODE,
+        0,
+    );
     config.set_instruction::<macro_exp_logic<TestTypes>>(EXP_LOGIC_OPCODE, 10);
     config.set_instruction::<RawLogic>(RAW_LOGIC_OPCODE, 0);
     config.set_instruction::<HookedSub>(HOOKED_SUB_OPCODE, 0);
@@ -376,6 +388,12 @@ fn run_with(words: &[u64], ops: &[u8]) -> TestInterpreter {
     }
     code.extend(ops);
     run(RunConfig::new(code))
+}
+
+#[test]
+fn output_writes_take_trailing_commas() {
+    let interp = run_with(&[], &[TRAILING_COMMA_OPCODE, op::STOP]);
+    assert_eq!(interp.stack(), [Word::from(2)]);
 }
 
 #[test]

@@ -700,7 +700,19 @@ fn rewrite_body(
                         && args.delimiter() == Delimiter::Parenthesis
                         && (method == "write" || method == "write_u64") =>
                     {
-                        let args = rewrite_body(args.stream(), points, outputs, stack, has_hooks);
+                        // The argument may end with a comma, which an assignment cannot take.
+                        let mut args = args.stream().into_iter().collect::<Vec<_>>();
+                        if matches!(args.last(), Some(TokenTree::Punct(comma)) if comma.as_char() == ',')
+                        {
+                            args.pop();
+                        }
+                        let args = rewrite_body(
+                            args.into_iter().collect(),
+                            points,
+                            outputs,
+                            stack,
+                            has_hooks,
+                        );
                         let write = match (stack, method == "write") {
                             (true, true) => quote! { evm2::utils::WordExt::write(#ident, #args) },
                             (true, false) => {
