@@ -72,11 +72,17 @@
 //! [`Hooked`] is an instruction itself: install it at the opcode with the opcode's static gas.
 //! Hooks compose by nesting: in `Hooked<Hooked<I, A>, B>`, `B` runs outside `A`, and each is
 //! written against `I`. `B` runs its `before` hooks first and its `after` hooks last, and sees
-//! the edits of `A`. Opcodes that a config does not wrap run exactly as before, and a wrapped
-//! opcode pays only for the hooks it runs.
+//! the edits of `A`. Opcodes that a config does not wrap keep their stack handlers. A wrapped
+//! opcode syncs gas with the state around it, as `dynamic_gas` instructions do, and moves its
+//! words through arrays.
 //!
-//! The interpreter still runs inspector step hooks around a wrapped opcode. Compiled code runs
-//! a wrapped opcode by calling its instruction, or leaves the frame to the interpreter.
+//! Hooks see the stack words of instructions with automatic stack handling only. To run an
+//! instruction such as `CALL` and then work on the stack, a `hooked` custom instruction calls its
+//! stack handler, `call::<T>::execute(cx.pc, stack.reborrow(), cx.state)`, with
+//! [`Instruction`] in scope.
+//!
+//! The interpreter runs inspector step hooks around a wrapped opcode. Compiled code runs a
+//! wrapped opcode by calling its instruction, or leaves the frame to the interpreter.
 
 use super::{
     Gas, InterpreterState, Message, MessageResult, Pc, Result, StackMut, Word,
@@ -170,7 +176,8 @@ pub trait InstructionLogic<T: EvmTypesHost>: Hookable<T> {
     /// bounds and charging the static gas. `cx.pc` is the opcode's program counter, which an
     /// instruction that reads immediates uses and moves. The dispatch then moves it past the
     /// installed opcode and its immediates, unless the opcode is `JUMP` or `JUMPI`, so the logic
-    /// of `JUMP` and `JUMPI` is correct only at those opcodes.
+    /// of `JUMP` and `JUMPI` is correct only at those opcodes. When the logic runs a child message,
+    /// as a [`Hooked`] with [`Hooks::HOOKED`] may, the caller must be `hooked` too.
     #[inline(always)]
     fn logic(
         cx: &mut GasInstructionCx<'_, '_, '_, T>,
