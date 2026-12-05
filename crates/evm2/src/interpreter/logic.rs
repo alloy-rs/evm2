@@ -220,8 +220,8 @@ pub trait Hooks<T: EvmTypesHost, I: Hookable<T>> {
 
     /// Runs the instruction through `run`. The default runs [`Self::before`], the instruction and
     /// [`Self::after`]. When `run` fails, the instruction halts with its error whatever this
-    /// returns. `JUMP` and `JUMPI` move the program counter themselves: a hook that skips them
-    /// must fail, or the opcode runs again.
+    /// returns, and so does an error from hooks that this one wraps. `JUMP` and `JUMPI` move the
+    /// program counter themselves: a hook that skips them must fail, or the opcode runs again.
     #[inline(always)]
     fn around<'state, 'host>(
         cx: &mut GasInstructionCx<'_, 'state, 'host, T>,
@@ -353,7 +353,15 @@ impl<T: EvmTypesHost, I: Hookable<T>, Outer: Hooks<T, I>, Inner: Hooks<T, I>> Ho
         inputs: I::Inputs,
         run: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, I::Inputs) -> Result<I::Outputs>,
     ) -> Result<I::Outputs> {
-        Outer::around(cx, inputs, |cx, inputs| Inner::around(cx, inputs, run))
+        // An error from the inner hooks halts the instruction, as one from the instruction does.
+        let mut stop = Ok(());
+        let outputs = Outer::around(cx, inputs, |cx, inputs| {
+            let outputs = Inner::around(cx, inputs, run);
+            stop = outputs.map(drop);
+            outputs
+        });
+        stop?;
+        outputs
     }
 
     #[inline(always)]
