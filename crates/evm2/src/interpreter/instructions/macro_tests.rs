@@ -32,6 +32,7 @@ const GATED_DIV_OPCODE: u8 = 0x26;
 const HOOKED_TIMESTAMP_OPCODE: u8 = 0x27;
 const HOOKED_SSTORE_OPCODE: u8 = 0x28;
 const SWALLOWED_MLOAD_OPCODE: u8 = 0x29;
+const SWALLOWED_CHARGED_MLOAD_OPCODE: u8 = 0x2a;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -184,6 +185,19 @@ impl Hooks<TestTypes, instr::mload<TestTypes>> for SwallowErrors {
     }
 }
 
+/// Charges more gas than any frame has after the instruction.
+struct ChargeAll;
+
+impl<I: Hookable<TestTypes>> Hooks<TestTypes, I> for ChargeAll {
+    fn after(
+        cx: &mut GasInstructionCx<'_, '_, '_, TestTypes>,
+        _: &I::Inputs,
+        _: &mut I::Outputs,
+    ) -> Result {
+        cx.gas.spend(u64::MAX)
+    }
+}
+
 /// Writes transient storage before `TIMESTAMP`, then adds the block number to its output and
 /// charges [`HOOK_GAS`].
 struct TimestampHooks;
@@ -258,6 +272,10 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     config.set_instruction::<Hooked<instr::div<TestTypes>, RevertOnZero>>(GATED_DIV_OPCODE, 0);
     config.set_instruction::<Hooked<instr::mload<TestTypes>, SwallowErrors>>(
         SWALLOWED_MLOAD_OPCODE,
+        3,
+    );
+    config.set_instruction::<Hooked<Hooked<instr::mload<TestTypes>, ChargeAll>, SwallowErrors>>(
+        SWALLOWED_CHARGED_MLOAD_OPCODE,
         3,
     );
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, TimestampHooks>>(
@@ -427,6 +445,9 @@ fn around_hook_cannot_hide_a_failure() {
 
     let interp = run_with(&[u64::MAX], &[SWALLOWED_MLOAD_OPCODE, op::STOP]);
     assert_ne!(interp.err, InstrStop::Stop);
+
+    let interp = run_with(&[32], &[SWALLOWED_CHARGED_MLOAD_OPCODE, op::STOP]);
+    assert_ne!(interp.err, InstrStop::Stop, "an inner hook's error halts the instruction");
 }
 
 #[test]
