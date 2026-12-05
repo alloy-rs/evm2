@@ -38,7 +38,7 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
         }
         .to_string(),
         InstrStop::MemoryOOG => {
-            if kind.is_parity() { "Out of gas" } else { "out of gas: out of memory" }.to_string()
+            if kind.is_parity() { "Out of gas" } else { "out of gas" }.to_string()
         }
         InstrStop::MemoryLimitOOG => {
             if kind.is_parity() { "Out of gas" } else { "out of gas: reach memory limit" }
@@ -58,7 +58,9 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
         InstrStop::StackUnderflow => {
             if kind.is_parity() { "Stack underflow" } else { "stack underflow" }.to_string()
         }
-        InstrStop::StackOverflow => "Out of stack".to_string(),
+        InstrStop::StackOverflow => {
+            if kind.is_parity() { "Out of stack" } else { "stack limit reached" }.to_string()
+        }
         InstrStop::StateChangeDuringStaticCall | InstrStop::CallNotAllowedInsideStatic => {
             if kind.is_parity() { "Mutable Call In Static Context" } else { "write protection" }
                 .to_string()
