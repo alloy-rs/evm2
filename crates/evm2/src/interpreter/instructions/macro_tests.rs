@@ -29,7 +29,7 @@ fn macro_add([a, b]: [Word]) -> out {
 
 /// An argument that only the `u64` of `write_u64` gives a type.
 #[instruction]
-fn macro_write_u64_default([a]: [Word]) -> out {
+fn macro_write_u64_default([_]: [Word]) -> out {
     out.write_u64(Default::default());
 }
 
