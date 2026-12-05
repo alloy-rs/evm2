@@ -884,7 +884,7 @@ pub struct CallTraceStepExtra {
     pub returndata: Bytes,
     /// Net state-gas change caused by this step.
     pub state_gas_cost: Option<i64>,
-    /// Gas a CREATE or CREATE2 gave its child, which the step cost leaves out like geth.
+    /// Gas a CREATE or CREATE2 gave its child, which the step cost leaves out.
     pub forwarded_gas: u64,
     /// Immediate bytes of the step
     pub immediate_bytes: Option<Bytes>,

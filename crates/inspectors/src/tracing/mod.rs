@@ -680,8 +680,14 @@ impl TracingInspector {
             pending.after_charge = Some(ChargedGas {
                 gas: gas.remaining_excluding_state_spill().saturating_add(forwarded),
                 state_gas_spent: gas.state_gas_spent(),
-                forwarded,
             });
+            // A create step's cost leaves out the gas it forwards, which Parity counts.
+            if forwarded != 0
+                && let Some(step) =
+                    self.traces.arena[pending.trace_idx].trace.steps.get_mut(pending.step_idx)
+            {
+                step.extra.get_or_insert_default().forwarded_gas = forwarded;
+            }
         }
     }
 
@@ -746,13 +752,6 @@ impl TracingInspector {
         let state_gas_delta = state_gas_after.saturating_sub(state_gas_spent);
         if step.state_gas_reservoir.is_some() && state_gas_delta != 0 {
             step.extra.get_or_insert_default().state_gas_cost = Some(state_gas_delta);
-        }
-
-        // Parity counts the gas a creation gives its child in the step cost. Geth does not.
-        if let Some(after) = after_charge
-            && after.forwarded != 0
-        {
-            step.extra.get_or_insert_default().forwarded_gas = after.forwarded;
         }
 
         // set the status
@@ -1118,8 +1117,6 @@ struct ChargedGas {
     gas: u64,
     /// The state gas spent.
     state_gas_spent: i64,
-    /// The gas the step gave to its child, which a create step's cost leaves out.
-    forwarded: u64,
 }
 
 #[cfg(test)]
