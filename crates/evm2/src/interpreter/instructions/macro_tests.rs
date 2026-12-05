@@ -33,6 +33,7 @@ const HOOKED_TIMESTAMP_OPCODE: u8 = 0x27;
 const HOOKED_SSTORE_OPCODE: u8 = 0x28;
 const SWALLOWED_MLOAD_OPCODE: u8 = 0x29;
 const SWALLOWED_CHARGED_MLOAD_OPCODE: u8 = 0x2a;
+const CHARGED_TIMESTAMP_OPCODE: u8 = 0x2b;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -278,6 +279,10 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
         SWALLOWED_CHARGED_MLOAD_OPCODE,
         3,
     );
+    config.set_instruction::<Hooked<instr::timestamp<TestTypes>, ChargeAll>>(
+        CHARGED_TIMESTAMP_OPCODE,
+        2,
+    );
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, TimestampHooks>>(
         HOOKED_TIMESTAMP_OPCODE,
         2,
@@ -448,6 +453,11 @@ fn around_hook_cannot_hide_a_failure() {
 
     let interp = run_with(&[32], &[SWALLOWED_CHARGED_MLOAD_OPCODE, op::STOP]);
     assert_ne!(interp.err, InstrStop::Stop, "an inner hook's error halts the instruction");
+
+    // The failed push leaves a zero in the slot that the popped word used.
+    let interp = run_with(&[0x55], &[op::POP, CHARGED_TIMESTAMP_OPCODE, op::STOP]);
+    assert_eq!(interp.err, InstrStop::OutOfGas);
+    assert_eq!(interp.stack(), [Word::ZERO]);
 }
 
 #[test]

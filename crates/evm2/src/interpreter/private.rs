@@ -140,7 +140,18 @@ pub fn execute_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
     // SAFETY: `gas` is only used through `cx`.
     let (gas, state) = unsafe { split_gas_state(state) };
     let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
-    let outputs = I::logic_hooked::<H>(&mut cx, inputs)?;
+    let outputs = match I::logic_hooked::<H>(&mut cx, inputs) {
+        Ok(outputs) => outputs,
+        Err(stop) => {
+            // The stack already grew, and inspectors read it before they see the error, so the
+            // new slot must hold a word.
+            if I::Inputs::LEN < I::Outputs::LEN {
+                // SAFETY: The stack has room for the output.
+                unsafe { (*slots).write(Word::ZERO) };
+            }
+            return Err(stop);
+        }
+    };
     // The outputs are usually in general-purpose registers, so write them with whole-word stores
     // as instructions do.
     for i in 0..I::Outputs::LEN {
