@@ -182,7 +182,8 @@ pub fn logic_on_slots<
     let mut stop = Ok(());
     let outputs = H::around(cx, inputs, |cx, inputs| {
         if H::HOOKED {
-            cx.state.result()?;
+            stop = cx.state.result();
+            stop?;
         }
         let mut slots = [Word::ZERO; SLOTS];
         let slots = slots.as_mut_ptr();
@@ -219,7 +220,8 @@ pub fn execute_on_stack<
     let mut stop = Ok(());
     let result = H::around(&mut cx, [], |cx, _| {
         if H::HOOKED {
-            cx.state.result()?;
+            stop = cx.state.result();
+            stop?;
         }
         stop = body(cx, stack);
         stop?;

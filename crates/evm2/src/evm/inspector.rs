@@ -479,7 +479,7 @@ mod tests {
     use alloc::{boxed::Box, vec, vec::Vec};
     use alloy_consensus::{TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, Bytes, Log, TxKind, U256};
-    use core::assert_matches;
+    use core::{assert_matches, marker::PhantomData};
     use evm2_macros::instruction;
 
     #[derive(Default)]
@@ -1325,31 +1325,51 @@ mod tests {
         }
     }
 
-    /// The base config with [`ChildCallFirst`] around the instruction of opcode `OP`, one of `POP`,
-    /// `STOP` and `RETURN`, installed at [`CUSTOM_CALL`].
-    struct ChildCallFirstConfig<const OP: u8>;
+    /// Hooks that run [`ChildCallFirst`] and the instruction, and turn any failure into
+    /// [`InstrStop::OutOfGas`].
+    struct ChildCallFirstOutOfGas;
 
-    impl<const OP: u8> EvmConfig<BaseEvmTypes> for ChildCallFirstConfig<OP> {
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for ChildCallFirstOutOfGas {
+        const HOOKED: bool = true;
+
+        fn around<'state, 'host>(
+            cx: &mut GasInstructionCx<'_, 'state, 'host, BaseEvmTypes>,
+            mut inputs: I::Inputs,
+            run: impl FnOnce(
+                &mut GasInstructionCx<'_, 'state, 'host, BaseEvmTypes>,
+                I::Inputs,
+            ) -> crate::interpreter::Result<I::Outputs>,
+        ) -> crate::interpreter::Result<I::Outputs> {
+            <ChildCallFirst as Hooks<BaseEvmTypes, I>>::before(cx, &mut inputs)?;
+            run(cx, inputs).map_err(|_| InstrStop::OutOfGas)
+        }
+    }
+
+    /// The base config with hooks `H` around the instruction of opcode `OP`, one of `POP`, `STOP`
+    /// and `RETURN`, installed at [`CUSTOM_CALL`].
+    struct ChildCallFirstConfig<const OP: u8, H = ChildCallFirst>(PhantomData<H>);
+
+    impl<
+        const OP: u8,
+        H: Hooks<BaseEvmTypes, instr::pop<BaseEvmTypes>>
+            + Hooks<BaseEvmTypes, instr::stop<BaseEvmTypes>>
+            + Hooks<BaseEvmTypes, instr::r#return<BaseEvmTypes>>
+            + 'static,
+    > EvmConfig<BaseEvmTypes> for ChildCallFirstConfig<OP, H>
+    {
         const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
         const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
             let mut config =
                 OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
             match OP {
-                op::POP => config
-                    .set_instruction::<Hooked<instr::pop<BaseEvmTypes>, ChildCallFirst>>(
-                        CUSTOM_CALL,
-                        100,
-                    ),
-                op::STOP => config
-                    .set_instruction::<Hooked<instr::stop<BaseEvmTypes>, ChildCallFirst>>(
-                        CUSTOM_CALL,
-                        0,
-                    ),
+                op::POP => {
+                    config.set_instruction::<Hooked<instr::pop<BaseEvmTypes>, H>>(CUSTOM_CALL, 100)
+                }
+                op::STOP => {
+                    config.set_instruction::<Hooked<instr::stop<BaseEvmTypes>, H>>(CUSTOM_CALL, 0)
+                }
                 op::RETURN => config
-                    .set_instruction::<Hooked<instr::r#return<BaseEvmTypes>, ChildCallFirst>>(
-                        CUSTOM_CALL,
-                        0,
-                    ),
+                    .set_instruction::<Hooked<instr::r#return<BaseEvmTypes>, H>>(CUSTOM_CALL, 0),
                 _ => panic!("unsupported opcode"),
             }
             config
@@ -1373,6 +1393,11 @@ mod tests {
             run_config_code::<ChildCallFirstConfig<{ op::RETURN }>>(inspector(), code);
         assert_eq!(result.stop, InstrStop::Revert);
         assert_eq!(result.output, Bytes::new());
+        // The stop wins over the failure the hooks return in its place.
+        let (result, _) = run_custom_call::<
+            ChildCallFirstConfig<{ op::POP }, ChildCallFirstOutOfGas>,
+        >(inspector(), CUSTOM_CALL, &[]);
+        assert_eq!(result.stop, InstrStop::Revert);
     }
 
     #[test]
