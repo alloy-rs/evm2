@@ -4,6 +4,7 @@ use crate::{
     runtime::{
         api::{CompiledProgram, ProgramKind},
         config::{CompilationEvent, CompilationKind, RuntimeConfig, RuntimeTuning},
+        mapping_pressure::MappingPressure,
         storage::{
             ArtifactKey, ArtifactManifest, ArtifactStore, RuntimeCacheKey, StoredArtifact,
             compile_config_hash,
@@ -275,6 +276,8 @@ struct BackendState {
     generation: u64,
     /// Last time an eviction sweep was run.
     last_sweep: Instant,
+    /// Process-wide native mapping pressure, sampled before new native code.
+    mapping_pressure: MappingPressure,
     /// Optional user callback for compilation events.
     on_compilation: Option<Arc<dyn Fn(CompilationEvent) + Send + Sync>>,
 }
@@ -450,6 +453,15 @@ impl BackendState {
             sync_notifier,
             generation: self.generation,
         };
+        let hotness = entry.hotness;
+        self.entries.get_mut(&key).unwrap().phase = EntryPhase::Working;
+        self.unlink_cold_entry(&key);
+
+        if !self.allow_native_link(false) {
+            self.defer_entry(&key);
+            job.sync_notifier.notify();
+            return;
+        }
 
         match self.workers.try_send(job) {
             Ok(()) => {
@@ -457,16 +469,15 @@ impl BackendState {
                     code_hash = %key.code_hash,
                     spec_id = ?key.spec_id,
                     ?kind,
-                    hotness = entry.hotness,
+                    hotness,
                     pending_jobs = self.pending_jobs + 1,
                     "dispatched compilation",
                 );
-                entry.phase = EntryPhase::Working;
-                self.unlink_cold_entry(&key);
                 self.pending_jobs += 1;
                 self.inner.stats.compilations_dispatched.fetch_add(1, Ordering::Relaxed);
             }
             Err(job) => {
+                self.defer_entry(&key);
                 warn!(code_hash = %key.code_hash, "worker pool saturated, dropping request");
                 job.sync_notifier.notify();
             }
@@ -477,7 +488,7 @@ impl BackendState {
     /// Returns `true` if the artifact was loaded successfully.
     fn try_load_persisted_aot(&mut self, key: &RuntimeCacheKey) -> bool {
         let store = match &self.store {
-            Some(s) => s,
+            Some(s) => Arc::clone(s),
             None => return false,
         };
 
@@ -492,6 +503,7 @@ impl BackendState {
                 );
                 false
             }
+            Ok(Some(_stored)) if !self.allow_native_link(false) => false,
             Ok(Some(stored)) => match self.jit_object_linker.link_stored(*key, &stored) {
                 Ok(program) => {
                     debug!(
@@ -503,6 +515,7 @@ impl BackendState {
                     true
                 }
                 Err(e) => {
+                    self.allow_native_link(true);
                     warn!(
                         code_hash = %key.code_hash,
                         error = %e,
@@ -636,6 +649,7 @@ impl BackendState {
                 self.handle_jit_object_success(result.key, success, result.compile_duration);
             }
             Err(err) => {
+                self.allow_native_link(true);
                 self.fail_entry(&result.key, kind, result.transient);
                 self.inner.stats.compilations_failed.fetch_add(1, Ordering::Relaxed);
 
@@ -657,6 +671,11 @@ impl BackendState {
         success: JitObjectSuccess,
         compile_duration: std::time::Duration,
     ) {
+        if !self.allow_native_link(false) {
+            self.defer_entry(&key);
+            self.inner.stats.compilations_failed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         match self.jit_object_linker.link(
             &success.symbol_name,
             &success.object_bytes,
@@ -677,6 +696,7 @@ impl BackendState {
                 );
             }
             Err(err) => {
+                self.allow_native_link(true);
                 self.fail_entry(&key, CompilationKind::Jit, false);
                 self.inner.stats.compilations_failed.fetch_add(1, Ordering::Relaxed);
 
@@ -729,6 +749,10 @@ impl BackendState {
 
             // Load from store to get the canonical path, then link.
             match store.load(&artifact_key) {
+                Ok(Some(_stored)) if !self.allow_native_link(false) => {
+                    self.defer_entry(&key);
+                    self.inner.stats.compilations_failed.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(Some(stored)) => match self.jit_object_linker.link_stored(key, &stored) {
                     Ok(program) => {
                         self.insert_resident(key, Arc::new(program));
@@ -742,6 +766,7 @@ impl BackendState {
                         );
                     }
                     Err(e) => {
+                        self.allow_native_link(true);
                         warn!(
                             code_hash = %key.code_hash,
                             error = %e,
@@ -781,8 +806,11 @@ impl BackendState {
         }
     }
 
-    /// Runs an eviction sweep: removes idle entries and enforces the memory budget.
+    /// Runs an eviction sweep: removes idle entries and enforces native resource budgets.
     fn run_eviction_sweep(&mut self) {
+        if self.mapping_pressure.sweep_due(self.tuning.eviction_sweep_interval) {
+            self.allow_native_link(true);
+        }
         if !self.should_sweep() {
             return;
         }
@@ -860,6 +888,45 @@ impl BackendState {
         }
     }
 
+    /// Evicts resident code until the process has room for another native mapping allocation.
+    fn allow_native_link(&mut self, force: bool) -> bool {
+        match self.mapping_pressure.check(force) {
+            Ok(false) => true,
+            Ok(true) => self.reclaim_native_mappings(),
+            Err(error) => {
+                debug!(%error, "native mapping admission deferred");
+                false
+            }
+        }
+    }
+
+    fn reclaim_native_mappings(&mut self) -> bool {
+        let mut entries: Vec<(RuntimeCacheKey, Instant)> =
+            self.resident_meta.iter().map(|(key, meta)| (*key, meta.last_hit_at)).collect();
+        entries.sort_by_key(|(_, last_hit_at)| *last_hit_at);
+
+        for batch in entries.chunks(64) {
+            for (key, _) in batch {
+                self.remove_resident(key);
+                self.remove_evicted_entry(key);
+                self.inner.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            match self.mapping_pressure.below_low() {
+                Ok(true) => {
+                    self.mapping_pressure.reclaimed();
+                    return true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(%error, "failed to measure native mapping pressure");
+                    return false;
+                }
+            }
+        }
+        // Eviction can leave mappings alive while callers hold CompiledProgram handles.
+        false
+    }
+
     /// Returns whether eviction is configured and a sweep is due.
     fn should_sweep(&self) -> bool {
         // Over budget — sweep immediately regardless of interval.
@@ -912,6 +979,15 @@ impl BackendState {
         self.link_cold_entry(key);
         // Explicit requests are not capped on admission, so cap their failures here.
         while self.entries.len() > self.max_entries() && self.evict_oldest_cold_entry() {}
+    }
+
+    /// Returns a pressure-deferred job to the cold queue so a later request can retry it.
+    fn defer_entry(&mut self, key: &RuntimeCacheKey) {
+        let Some(entry) = self.entries.get_mut(key) else { return };
+        entry.phase = EntryPhase::Cold;
+        if entry.cold_links.is_none() {
+            self.link_cold_entry(key);
+        }
     }
 
     /// Unlinks a cold entry on dispatch or removal, without scanning the table.
@@ -992,6 +1068,7 @@ pub(crate) fn run(
         pending_jobs: 0,
         generation: 0,
         last_sweep: now,
+        mapping_pressure: MappingPressure::new(config.tuning.native_mapping_watermarks()),
         on_compilation: config.on_compilation,
     };
 
@@ -1033,7 +1110,7 @@ pub(crate) fn run(
 #[cfg(test)]
 mod notifier_tests {
     use super::*;
-    use crate::runtime::{BackendShared, stats::RuntimeStats};
+    use crate::runtime::{BackendShared, RuntimeArtifactStore, stats::RuntimeStats};
     use evm2::{SpecId, interpreter::op};
     use std::{sync::atomic::AtomicUsize, time::Duration};
 
@@ -1067,6 +1144,7 @@ mod notifier_tests {
             pending_jobs: 0,
             generation: 0,
             last_sweep: Instant::now(),
+            mapping_pressure: MappingPressure::new(config.tuning.native_mapping_watermarks()),
             on_compilation: None,
         }
     }
@@ -1079,6 +1157,109 @@ mod notifier_tests {
         let key = RuntimeCacheKey { code_hash: keccak256(&bytecode), spec_id: SpecId::CANCUN };
         state.handle_lookup_observed(LookupEvent { key, code: bytecode });
         key
+    }
+
+    #[test]
+    fn mapping_reclaim_preserves_an_aot_request_for_a_resident_key() {
+        let mut state =
+            new_state(RuntimeTuning { idle_evict_duration: None, ..Default::default() });
+        let key = observe(&mut state, 1);
+        state.entries.get_mut(&key).unwrap().phase = EntryPhase::Working;
+        state.unlink_cold_entry(&key);
+        state.resident_meta.insert(key, ResidentMeta { last_hit_at: Instant::now() });
+
+        state.reclaim_native_mappings();
+        assert!(state.entries.contains_key(&key));
+        state.defer_entry(&key);
+        assert_eq!(state.entries[&key].phase, EntryPhase::Cold);
+
+        let code = state.entries[&key].bytecode.clone();
+        let (tx, rx) = chan::bounded(1);
+        state.try_admit(
+            CompilationKind::Aot,
+            key,
+            code,
+            SyncNotifier::new(tx),
+            AdmitMode::Explicit,
+        );
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(state.entries[&key].phase, EntryPhase::Cold);
+    }
+
+    #[test]
+    fn mapping_denial_from_object_link_remains_retryable() {
+        let mut state = new_state(RuntimeTuning {
+            idle_evict_duration: None,
+            native_mapping_watermarks: Some((0, 0)),
+            ..Default::default()
+        });
+        let key = observe(&mut state, 2);
+        state.entries.get_mut(&key).unwrap().phase = EntryPhase::Working;
+        state.unlink_cold_entry(&key);
+
+        state.handle_jit_object_success(
+            key,
+            JitObjectSuccess {
+                symbol_name: "unused".to_owned(),
+                object_bytes: Bytes::new(),
+                builtin_symbols: Vec::new(),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(state.entries[&key].phase, EntryPhase::Cold);
+        assert_eq!(state.inner.stats.compilations_failed.load(Ordering::Relaxed), 1);
+
+        state.mapping_pressure = MappingPressure::new(None);
+        let code = state.entries[&key].bytecode.clone();
+        let (tx, rx) = chan::bounded(1);
+        state.try_admit(
+            CompilationKind::Jit,
+            key,
+            code,
+            SyncNotifier::new(tx),
+            AdmitMode::Explicit,
+        );
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(state.entries[&key].phase, EntryPhase::Cold);
+    }
+
+    #[test]
+    fn mapping_denial_from_aot_link_remains_retryable() {
+        let mut state = new_state(RuntimeTuning {
+            idle_evict_duration: None,
+            native_mapping_watermarks: Some((0, 0)),
+            ..Default::default()
+        });
+        let store = Arc::new(RuntimeArtifactStore::new().unwrap());
+        state.store = Some(store.clone());
+        let key = observe(&mut state, 3);
+        let code = state.entries[&key].bytecode.clone();
+        state.entries.get_mut(&key).unwrap().phase = EntryPhase::Working;
+        state.unlink_cold_entry(&key);
+
+        state.handle_aot_success(
+            key,
+            AotSuccess {
+                symbol_name: "unused".to_owned(),
+                object_bytes: vec![0],
+                bytecode_len: code.len(),
+            },
+        );
+        assert_eq!(state.entries[&key].phase, EntryPhase::Cold);
+        assert_eq!(state.inner.stats.compilations_failed.load(Ordering::Relaxed), 1);
+
+        store.clear().unwrap();
+        state.mapping_pressure = MappingPressure::new(None);
+        let (tx, rx) = chan::bounded(1);
+        state.try_admit(
+            CompilationKind::Aot,
+            key,
+            code,
+            SyncNotifier::new(tx),
+            AdmitMode::Explicit,
+        );
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(state.entries[&key].phase, EntryPhase::Cold);
     }
 
     #[test]

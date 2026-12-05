@@ -1319,6 +1319,46 @@ fn memory_budget_evicts_aot_entries() {
     poll_until(std::time::Duration::from_secs(10), || (tb.stats().evictions >= 1).then_some(()));
 }
 
+#[test]
+#[cfg(all(feature = "llvm", target_os = "linux"))]
+fn native_mapping_pressure_evicts_and_recovers_after_handles_drop() {
+    // Warm up LLVM before setting low process-wide watermarks for this backend.
+    let warmup = TestBackend::default_1w();
+    warmup.compile_jit_sync(TestBackend::req_cancun(BYTECODE_RET42)).unwrap();
+    let baseline = std::fs::read_to_string("/proc/self/maps").unwrap().lines().count();
+    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
+        resident_code_cache_bytes: 0,
+        idle_evict_duration: None,
+        native_mapping_watermarks: Some((baseline + 128, baseline + 96)),
+        ..Default::default()
+    });
+
+    let mut held = Vec::new();
+    for i in 0..200 {
+        let code = indexed_bytecode(i);
+        tb.compile_jit_sync(TestBackend::req_cancun(&code)).unwrap();
+        if let Some(program) = tb.get_compiled(alloy_primitives::keccak256(&code), SpecId::CANCUN) {
+            held.push(program);
+        }
+        if tb.stats().evictions > 0 {
+            break;
+        }
+    }
+    assert!(tb.stats().evictions > 0, "native mappings should trigger eviction");
+    assert!(!held.is_empty());
+
+    let code = indexed_bytecode(250);
+    let hash = alloy_primitives::keccak256(&code);
+    tb.compile_jit_sync(TestBackend::req_cancun(&code)).unwrap();
+    assert!(tb.get_compiled(hash, SpecId::CANCUN).is_none());
+    assert!(matches!(tb.lookup(TestBackend::req_cancun(&code)), LookupDecision::Unavailable(_)));
+
+    drop(held);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    tb.compile_jit_sync(TestBackend::req_cancun(&code)).unwrap();
+    assert!(tb.get_compiled(hash, SpecId::CANCUN).is_some());
+}
+
 // ===========================================================================
 // Tests: concurrency.
 // ===========================================================================
