@@ -223,8 +223,8 @@ pub fn commit_detached_transaction<T: EvmTypes>(
 ) -> TxResult<T> {
     let TxResultWithState { result, pending_state, .. } = output;
     accumulate_pending_state(block_state, stream_state, on_state_update, &pending_state);
-    // Reattach the finalized transaction so evm2 retains its account capacity and recycles
-    // storage maps for the next transaction instead of dropping the detached allocations.
+    // Reattach the finalized transaction so evm2 retains its account capacity, up to a bound, and
+    // recycles storage maps for the next transaction instead of dropping the detached allocations.
     evm.state_mut().set_pending_state(pending_state);
     evm.state_mut().commit_transaction();
     result
