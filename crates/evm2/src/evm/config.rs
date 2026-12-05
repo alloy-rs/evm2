@@ -88,7 +88,8 @@ pub trait EvmTypesHost: Sized + 'static {
     ///
     /// Returning `Some(stop)` fails a successful message, rolling its state back to `checkpoint`
     /// and clearing its output. `stop` follows the rules of [`Self::message_start`]. Must return
-    /// `None` for a message that already failed.
+    /// `None` for a message that already failed. State changes made by either hook are kept only
+    /// if the message succeeds.
     #[inline(always)]
     fn message_end(
         _host: &mut Self::Host<'_>,

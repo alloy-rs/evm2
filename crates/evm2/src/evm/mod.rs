@@ -1954,7 +1954,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         message: &Message<T>,
         checkpoint: &StateCheckpoint,
     ) -> Result<Option<MessageResult<T>>, ExecutionError> {
-        let Some(stop) = T::message_start(self, message, checkpoint)? else {
+        let Some(stop) = T::message_start(self.enter_execution().evm, message, checkpoint)? else {
             return Ok(None);
         };
         assert_hook_failure_stop("message_start", stop);
@@ -1973,7 +1973,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         mut result: MessageResult<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
         result.gas.settle_gas(result.stop);
-        let Some(stop) = T::message_end(self, message, &checkpoint, &result)? else {
+        let Some(stop) = T::message_end(self.enter_execution().evm, message, &checkpoint, &result)?
+        else {
+            if !result.stop.is_success() {
+                // Drop the hook's own writes: a failed message changes no state.
+                self.state.rollback(checkpoint, self.features);
+            }
             return Ok(result);
         };
         assert!(result.stop.is_success(), "message_end failed a message that already failed");
@@ -2585,10 +2590,12 @@ mod tests {
     const HOOK_REFUSED: Address = Address::with_last_byte(0x63);
     const HOOK_HALTED: Address = Address::with_last_byte(0x64);
     const HOOK_ABORTED: Address = Address::with_last_byte(0x65);
+    const HOOK_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x66);
 
     /// Records message hook calls. `message_start` refuses every message to [`HOOK_REFUSED`] and
     /// aborts every message to [`HOOK_ABORTED`]. `message_end` reverts every successful message to
-    /// [`HOOK_FAILED`] and halts every successful message to [`HOOK_HALTED`].
+    /// [`HOOK_FAILED`], halts every successful message to [`HOOK_HALTED`], and writes to the state
+    /// of every message that already failed.
     struct MessageHookTestTypes;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -2623,6 +2630,10 @@ mod tests {
             match message.destination {
                 HOOK_REFUSED => Ok(Some(InstrStop::Revert)),
                 HOOK_ABORTED => Err(ExecutionError::Fatal("aborted".into())),
+                HOOK_TAKES_PRECOMPILES => {
+                    host.take_precompiles();
+                    Ok(None)
+                }
                 _ => Ok(None),
             }
         }
@@ -2636,6 +2647,9 @@ mod tests {
             host.ext_mut()
                 .push(HookEvent::End { destination: message.destination, stop: result.stop });
             if !result.stop.is_success() {
+                host.log(Log::new_unchecked(message.destination, Vec::new(), Bytes::new()));
+                Host::sstore(host, &message.destination, &Word::ONE, &Word::from(9), false)
+                    .unwrap();
                 return Ok(None);
             }
             Ok(match message.destination {
@@ -2834,6 +2848,24 @@ mod tests {
         assert_eq!(halted.stop, InstrStop::OutOfGas);
         assert_eq!(halted.gas.remaining(), 0, "a halt consumes all gas");
         assert_eq!(halted.gas.refunded(), 0);
+    }
+
+    #[test]
+    fn message_end_hook_writes_to_a_failed_message_are_dropped() {
+        let (mut evm, result) = run_hooked_message(HOOK_REFUSED, &[op::STOP]);
+
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert!(evm.logs().is_empty());
+        assert_eq!(
+            evm.state.storage_slot_untracked(&HOOK_REFUSED, &Word::ONE).unwrap(),
+            Word::from(7)
+        );
+    }
+
+    #[test]
+    #[should_panic = "precompile provider cannot be modified during EVM execution"]
+    fn message_hooks_run_during_execution() {
+        run_hooked_message(HOOK_TAKES_PRECOMPILES, &[op::STOP]);
     }
 
     #[test]
