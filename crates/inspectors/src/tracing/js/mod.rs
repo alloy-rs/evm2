@@ -2149,4 +2149,23 @@ mod tests {
         let actual = with_message_suffix(err, " suffix", &mut ctx);
         assert_eq!(actual.as_native().unwrap(), &expected);
     }
+
+    #[test]
+    fn deep_result_json_is_bounded() {
+        let deep = "var o = {}; for (var i = 0; i < 100000; i++) { o = {a: o}; }";
+        for body in [
+            "return o;",
+            "var s = JSON.stringify; JSON.stringify = function(v) { return s(v); }; return o;",
+            "JSON.stringify = function() { throw 1; }; return o;",
+            "JSON.isRawJSON = function() { return true; }; return o;",
+        ] {
+            let code =
+                format!("{{ fault: function() {{}}, result: function() {{ {deep} {body} }} }}");
+            let err = try_run_trace(&code, None, true).unwrap_err().to_string();
+            assert!(
+                err.starts_with("RangeError: result exceeds maximum depth of 127 "),
+                "{body}: {err}"
+            );
+        }
+    }
 }
