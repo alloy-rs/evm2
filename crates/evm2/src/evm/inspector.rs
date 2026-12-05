@@ -465,9 +465,9 @@ mod tests {
         ethereum::{TxEnvelope, ethereum_tx_registry},
         evm::{AccountInfo, EmptyDB, InMemoryDB, SYSTEM_ADDRESS, State, StateCheckpoint},
         interpreter::{
-            Gas, GasTracker, Hookable, Hooked, Hooks, Host, InstrStop, Interpreter,
-            InterpreterState, Message, MessageExt, MessageInput, MessageKind, MessageResult,
-            MessageResultExt, Word, instructions as instr, op, private::Instruction,
+            Gas, GasInstructionCx, GasTracker, Hookable, Hooked, Hooks, Host, InstrStop,
+            Interpreter, InterpreterState, Message, MessageExt, MessageInput, MessageKind,
+            MessageResult, MessageResultExt, Word, instructions as instr, op, private::Instruction,
         },
         registry::TxRegistry,
         test_utils::{
@@ -1288,6 +1288,57 @@ mod tests {
     #[test]
     fn hooked_opcode_that_runs_a_message_through_the_host_rereads_the_steps() {
         assert_custom_call_rereads_the_steps::<HostCallConfig>();
+    }
+
+    /// Hooks that run a child message through the host before the instruction.
+    struct ChildCallFirst;
+
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for ChildCallFirst {
+        const HOOKED: bool = true;
+
+        fn before(
+            cx: &mut GasInstructionCx<'_, '_, '_, BaseEvmTypes>,
+            _: &mut I::Inputs,
+        ) -> crate::interpreter::Result {
+            let to = Address::repeat_byte(0x66);
+            let current = cx.state.message();
+            let mut message = MessageExt {
+                kind: MessageKind::Call,
+                depth: current.depth + 1,
+                gas_limit: 10_000,
+                destination: to,
+                call_target: to,
+                caller: current.destination,
+                code_address: to,
+                ..Default::default()
+            };
+            cx.state.host().execute_message(&mut message).map_err(|error| cx.state.fail(error))?;
+            Ok(())
+        }
+    }
+
+    /// The base config with `POP` and [`ChildCallFirst`] installed at [`CUSTOM_CALL`].
+    struct ChildCallFirstConfig;
+
+    impl EvmConfig<BaseEvmTypes> for ChildCallFirstConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<Hooked<instr::pop<BaseEvmTypes>, ChildCallFirst>>(
+                CUSTOM_CALL,
+                100,
+            );
+            config
+        };
+    }
+
+    #[test]
+    fn hook_that_runs_a_message_keeps_the_stop_an_inspector_set() {
+        let inspector =
+            ConfigInspector { stop_after_child: true, ..ConfigInspector::new(OpcodeSet::EMPTY) };
+        let (result, _) = run_custom_call::<ChildCallFirstConfig>(inspector, CUSTOM_CALL, &[]);
+        assert_eq!(result.stop, InstrStop::Revert);
     }
 
     #[test]

@@ -190,7 +190,7 @@ pub fn logic_on_slots<
         // SAFETY: The slots hold the outputs.
         Ok(unsafe { I::Outputs::read(slots) })
     });
-    finish_hooked(cx.state, stop, outputs)
+    finish_hooked(cx.state, H::HOOKED, stop, outputs)
 }
 
 /// Executes `body`, the stack handling body of instruction `I`, with hooks `H`.
@@ -219,17 +219,21 @@ pub fn execute_on_stack<
         stop?;
         Ok([])
     });
-    finish_hooked(cx.state, stop, result).map(drop)
+    finish_hooked(cx.state, H::HOOKED, stop, result).map(drop)
 }
 
 /// The final result of an instruction whose body returned `stop` and whose hooks returned
 /// `result`, as [`hooked_result`] combines them.
 ///
 /// A hook error that replaces a successful halt also drops the output that `RETURN` recorded, as
-/// the frame no longer returns it.
+/// the frame no longer returns it. A hook that replaces it with
+/// [`InstrStop::Revert`](super::InstrStop::Revert) sets the revert data itself, such as with the
+/// logic of `REVERT`. With `hooked` hooks, a stop that an inspector set while a hook ran a child
+/// message ends the instruction, as it ends `CALL`.
 #[inline(always)]
 fn finish_hooked<T: EvmTypesHost, O>(
     state: &mut InterpreterState<'_, '_, T>,
+    hooked: bool,
     stop: Result,
     result: Result<O>,
 ) -> Result<O> {
@@ -237,10 +241,15 @@ fn finish_hooked<T: EvmTypesHost, O>(
     if let (Err(halt), Err(err)) = (stop, &result)
         && halt.is_success()
         && *err != halt
+        && !err.is_revert()
     {
         state.set_output(0..0);
     }
-    result
+    let outputs = result?;
+    if hooked {
+        state.result()?;
+    }
+    Ok(outputs)
 }
 
 /// The result of an instruction whose body returned `stop` and whose hooks returned `result`.

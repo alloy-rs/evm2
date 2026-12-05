@@ -39,6 +39,7 @@ const SWALLOWED_THEN_AFTER_MLOAD_OPCODE: u8 = 0x2d;
 const REMAPPED_MLOAD_OPCODE: u8 = 0x2e;
 const CHARGED_STOP_OPCODE: u8 = 0x2f;
 const CHARGED_RETURN_OPCODE: u8 = 0x30;
+const REVERTED_RETURN_OPCODE: u8 = 0x31;
 const HOOK_GAS: u64 = 100;
 const SSTORE_SURCHARGE: u64 = 1_000;
 
@@ -255,6 +256,26 @@ impl<I: Hookable<TestTypes>> Hooks<TestTypes, I> for ChargeOnHalt {
     }
 }
 
+/// Reverts with one byte of data after `RETURN` succeeds.
+struct RevertAfterReturn;
+
+impl Hooks<TestTypes, instr::r#return<TestTypes>> for RevertAfterReturn {
+    fn around<'state, 'host>(
+        cx: &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+        inputs: [Word; 2],
+        run: impl FnOnce(
+            &mut GasInstructionCx<'_, 'state, 'host, TestTypes>,
+            [Word; 2],
+        ) -> Result<[Word; 0]>,
+    ) -> Result<[Word; 0]> {
+        let outputs = run(cx, inputs);
+        if outputs == Err(InstrStop::Return) {
+            instr::revert::logic(cx, [Word::ZERO, Word::from(1)])?;
+        }
+        outputs
+    }
+}
+
 /// Panics in `after`, for instructions whose `after` must not run.
 struct PanicAfter;
 
@@ -377,6 +398,10 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     config.set_instruction::<Hooked<instr::stop<TestTypes>, ChargeOnHalt>>(CHARGED_STOP_OPCODE, 0);
     config.set_instruction::<Hooked<instr::r#return<TestTypes>, ChargeOnHalt>>(
         CHARGED_RETURN_OPCODE,
+        0,
+    );
+    config.set_instruction::<Hooked<instr::r#return<TestTypes>, RevertAfterReturn>>(
+        REVERTED_RETURN_OPCODE,
         0,
     );
     config.set_instruction::<Hooked<instr::timestamp<TestTypes>, ChargeAll>>(
@@ -572,6 +597,9 @@ fn around_hook_cannot_hide_a_failure() {
     let interp = run_with(&[32, 0], &[CHARGED_RETURN_OPCODE]);
     assert_eq!(interp.err, InstrStop::OutOfGas);
     assert!(interp.output().is_empty(), "the failed frame returns no data");
+    let interp = run_with(&[32, 0], &[REVERTED_RETURN_OPCODE]);
+    assert_eq!(interp.err, InstrStop::Revert);
+    assert_eq!(interp.output(), [0], "the hook's revert data stays");
 
     // The failed push leaves a zero in the slot that the popped word used.
     let interp = run_with(&[0x55], &[op::POP, CHARGED_TIMESTAMP_OPCODE, op::STOP]);
