@@ -329,11 +329,25 @@ class Tool:
         return run(cmd)
 
 
-def write_inputs(directory, case, alloc):
+def fork_env(env, fork):
+    """The env fields `fork` knows: t8n panics on the blob fields before Cancun."""
+    env = dict(env)
+    for key, since in (("currentBaseFee", "London"), ("currentRandom", "Merge"), ("currentExcessBlobGas", "Cancun"), ("parentBeaconBlockRoot", "Cancun"), ("withdrawals", "Shanghai")):
+        if fork_index(fork) < fork_index(since):
+            env.pop(key, None)
+    if fork_index(fork) < fork_index("Merge") and int(env.get("currentDifficulty", "0x0"), 16) == 0:
+        env["currentDifficulty"] = "0x20000"
+    return env
+
+
+def write_inputs(directory, case, alloc, fork):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "alloc.json").write_text(json.dumps(alloc))
-    (directory / "env.json").write_text(json.dumps(case.env))
-    (directory / "txs.json").write_text(json.dumps(case.txs))
+    (directory / "env.json").write_text(json.dumps(fork_env(case.env, fork)))
+    txs = case.txs
+    if fork_index(fork) < fork_index("EIP158"):  # EIP-155 replay protection starts with Spurious Dragon
+        txs = [{**tx, "protected": False} if "type" not in tx else tx for tx in txs]
+    (directory / "txs.json").write_text(json.dumps(txs))
 
 
 def read_outputs(out):
@@ -897,7 +911,7 @@ def process(args, tools, case, fork, jobs, workdir):
     found, errors, geth_runs = [], [], {}
     inputs = workdir / "inputs"
     alloc = with_predeploys(case.alloc, fork)
-    write_inputs(inputs, case, alloc)
+    write_inputs(inputs, case, alloc, fork)
     node_ids = [t for t in jobs if t not in T8N_TRACERS]
     node_out, geth_result = {}, None
     if node_ids and not args.offline:
