@@ -721,6 +721,13 @@ fn rewrite_body(
                 }
             }
             TokenTree::Group(group) => {
+                // Macro arguments keep their output writes, so the macro sees the same tokens as
+                // in the stack handler.
+                let in_macro = matches!(
+                    out.as_slice(),
+                    [.., TokenTree::Ident(_), TokenTree::Punct(bang)] if bang.as_char() == '!'
+                );
+                let outputs = if in_macro { &[] } else { outputs };
                 let mut new = Group::new(
                     group.delimiter(),
                     rewrite_body(group.stream(), points, outputs, has_hooks),
