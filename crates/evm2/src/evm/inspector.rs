@@ -465,8 +465,9 @@ mod tests {
         ethereum::{TxEnvelope, ethereum_tx_registry},
         evm::{AccountInfo, EmptyDB, InMemoryDB, SYSTEM_ADDRESS, State, StateCheckpoint},
         interpreter::{
-            GasTracker, Host, InstrStop, Interpreter, Message, MessageExt, MessageInput,
-            MessageKind, MessageResult, MessageResultExt, Word, instructions as instr, op,
+            Gas, GasTracker, Hookable, Hooked, Hooks, Host, InstrStop, Interpreter,
+            InterpreterState, Message, MessageExt, MessageInput, MessageKind, MessageResult,
+            MessageResultExt, Word, instructions as instr, op,
         },
         registry::TxRegistry,
         test_utils::{
@@ -1114,17 +1115,10 @@ mod tests {
         };
     }
 
-    /// A hooked call that pushes a word after `call_with`.
+    /// A hooked call that pushes a word after running `CALL`.
     #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
     fn call_then_push(cx: _) -> Result {
-        instr::call_with(
-            stack.reborrow(),
-            cx.gas,
-            cx.state,
-            MessageKind::Call,
-            |_, _, _| Ok(()),
-            |_, _, _, _| Ok(()),
-        )?;
+        instr::call::<BaseEvmTypes>::execute(cx.pc, stack.reborrow(), cx.state)?;
         stack.push_u64(0x77)?;
         Ok(())
     }
@@ -1142,7 +1136,7 @@ mod tests {
         };
     }
 
-    /// A hooked call that runs its child message through the host instead of `call_with`.
+    /// A hooked call that runs its child message through the host instead of `CALL`.
     #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
     fn host_call(cx: _) -> Result {
         let [_, to, _, _, _, _, _] = stack.popn::<7>()?;
@@ -1176,23 +1170,24 @@ mod tests {
         };
     }
 
-    /// A call whose `before` hook overwrites the caller's memory.
-    #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
-    fn overwriting_call(cx: _) -> Result {
-        instr::call_with(
-            stack,
-            cx.gas,
-            cx.state,
-            MessageKind::Call,
-            |_, state, _| {
-                state.memory().set(0, &[0xbb; 32]);
-                Ok(())
-            },
-            |_, _, _, _| Ok(()),
-        )
+    /// Hooks that overwrite the caller's memory before the child message.
+    struct OverwriteMemory;
+
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for OverwriteMemory {
+        fn before_message(
+            _: &mut Gas,
+            state: &mut InterpreterState<'_, '_, BaseEvmTypes>,
+            _: &mut Message<BaseEvmTypes>,
+        ) -> crate::interpreter::Result {
+            state.memory().set(0, &[0xbb; 32]);
+            Ok(())
+        }
     }
 
-    /// The base config with [`overwriting_call`] installed at [`CUSTOM_CALL`].
+    /// A call whose `before_message` hook overwrites the caller's memory.
+    type OverwritingCall = Hooked<instr::call<BaseEvmTypes>, OverwriteMemory>;
+
+    /// The base config with [`OverwritingCall`] installed at [`CUSTOM_CALL`].
     struct OverwritingCallConfig;
 
     impl EvmConfig<BaseEvmTypes> for OverwritingCallConfig {
@@ -1200,7 +1195,7 @@ mod tests {
         const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
             let mut config =
                 OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
-            config.set_instruction::<overwriting_call>(CUSTOM_CALL, 100);
+            config.set_instruction::<OverwritingCall>(CUSTOM_CALL, 100);
             config
         };
     }
@@ -1413,14 +1408,14 @@ mod tests {
     }
 
     #[test]
-    fn code_after_call_with_runs_when_the_steps_change() {
+    fn code_after_call_runs_when_the_steps_change() {
         let (expected, full) = run_custom_call::<CallThenPushConfig>(
             ConfigInspector::new(OpcodeSet::ALL),
             CUSTOM_CALL,
             &[],
         );
         let gas = full.steps.iter().find(|record| record.0 == op::GAS).unwrap();
-        // The instruction pushes a word after `call_with`, below the one that `GAS` pushes.
+        // The instruction pushes a word after `CALL`, below the one that `GAS` pushes.
         assert_eq!(gas.2, [Word::ONE, Word::from(0x77)]);
 
         let (result, inspector) = run_custom_call::<CallThenPushConfig>(
@@ -2090,7 +2085,7 @@ mod tests {
     }
 
     #[test]
-    fn call_with_hook_overwriting_caller_memory_changes_child_input() {
+    fn before_message_hook_overwriting_caller_memory_changes_child_input() {
         let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
             ExecutionConfig::for_config::<OverwritingCallConfig>(),
             SpecId::OSAKA,

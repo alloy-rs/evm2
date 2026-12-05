@@ -6,10 +6,7 @@ pub use gas::{Gas, GasTracker, MemoryGas};
 #[macro_use]
 mod utils;
 
-/// Base EVM instruction implementations.
-///
-/// This module is not part of the stable API and has no stability guarantees.
-#[doc(hidden)]
+#[allow(missing_docs)] // Instructions are named after their opcodes.
 pub mod instructions;
 pub use instructions::i256;
 
@@ -17,6 +14,10 @@ pub(crate) mod dispatch;
 
 #[doc(hidden)] // For macro only. Not public API.
 pub mod private;
+pub use private::GasInstructionCx;
+
+pub mod logic;
+pub use logic::{Hookable, Hooked, Hooks, InstructionLogic, Words};
 
 pub mod opcode;
 pub use opcode::op;

@@ -1,6 +1,11 @@
-use super::{Gas, InterpreterState, Pc, Result, StackMut, Word};
-use crate::EvmTypesHost;
+use super::{
+    Gas, Hookable, Hooks, InterpreterState, Message, MessageResult, Pc, Result, StackMut, Word,
+    Words,
+};
+use crate::{EvmTypesHost, evm::SStore, utils::WordExt};
+use alloy_primitives::Address;
 use bitflags::bitflags;
+use core::marker::PhantomData;
 
 /// Function signature of an `#[instruction]`.
 pub(crate) type InstructionImplFn<T> =
@@ -24,9 +29,218 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
     /// The properties of this instruction.
     const FLAGS: InstructionFlags = InstructionFlags::DYNAMIC_GAS;
 
+    /// The instruction's logic over its stack slots, for instructions with a fixed number of stack
+    /// inputs and outputs. `#[instruction]` sets it unless `no_stack_preamble`.
+    const LOGIC: Option<RawLogic<T>> = None;
+
     /// Executes this instruction.
     fn execute(pc: &mut Pc, stack: StackMut<'_>, state: &mut InterpreterState<'_, '_, T>)
     -> Result;
+}
+
+/// An instruction's logic over the stack slots it reads and writes, for callers that pick
+/// instructions from a table, such as [`OpcodeConfig`](crate::OpcodeConfig).
+///
+/// [`Self::run`] gets the `max(inputs, outputs)` slots the instruction uses, deepest first, in the
+/// stack's own layout: the inputs fill the first `inputs` slots with the top of the stack last,
+/// and the instruction leaves its outputs in the first `outputs` slots the same way. It does
+/// everything else the instruction does, such as charging dynamic gas or moving `pc`, but checks
+/// no stack bounds and charges no static gas, which the dispatch does. Its caller must keep the
+/// gas in `state` current, as a [`InstructionFlags::DYNAMIC_GAS`] instruction does.
+pub struct RawLogic<T: EvmTypesHost> {
+    /// Stack words the instruction reads.
+    pub inputs: u8,
+    /// Stack words the instruction writes.
+    pub outputs: u8,
+    /// Runs the instruction on its slots.
+    pub run: RawLogicFn<T>,
+}
+
+/// Function signature of [`RawLogic::run`].
+///
+/// # Safety
+///
+/// The slots must hold the `max(inputs, outputs)` words of the instruction.
+pub type RawLogicFn<T> =
+    unsafe fn(pc: &mut Pc, state: &mut InterpreterState<'_, '_, T>, slots: &mut [Word]) -> Result;
+
+impl<T: EvmTypesHost> RawLogic<T> {
+    /// Returns the logic of `I` with hooks `H`.
+    pub const fn new<I: Hookable<T>, H: Hooks<T, I::Base>>() -> Self {
+        Self {
+            inputs: I::Inputs::LEN as u8,
+            outputs: I::Outputs::LEN as u8,
+            run: run_logic::<T, I, H>,
+        }
+    }
+}
+
+impl<T: EvmTypesHost> Clone for RawLogic<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: EvmTypesHost> Copy for RawLogic<T> {}
+
+impl<T: EvmTypesHost> core::fmt::Debug for RawLogic<T> {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RawLogic")
+            .field("inputs", &self.inputs)
+            .field("outputs", &self.outputs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The body of [`RawLogic::run`].
+///
+/// # Safety
+///
+/// See [`RawLogicFn`].
+unsafe fn run_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
+    pc: &mut Pc,
+    state: &mut InterpreterState<'_, '_, T>,
+    slots: &mut [Word],
+) -> Result {
+    debug_assert!(slots.len() >= I::Inputs::LEN.max(I::Outputs::LEN));
+    let slots = slots.as_mut_ptr();
+    // SAFETY: The caller passes the instruction's slots.
+    let inputs = unsafe { I::Inputs::read(slots) };
+    // SAFETY: `gas` is only used through `cx`.
+    let (gas, state) = unsafe { split_gas_state(state) };
+    let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
+    let outputs = I::logic_hooked::<H>(&mut cx, inputs)?;
+    // SAFETY: The caller passes the instruction's slots.
+    unsafe { outputs.write(slots) };
+    Ok(())
+}
+
+/// Executes `I`, an instruction with automatic stack handling, through its logic with hooks `H`.
+#[inline(always)]
+pub fn execute_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
+    pc: &mut Pc,
+    mut stack: StackMut<'_>,
+    state: &mut InterpreterState<'_, '_, T>,
+) -> Result {
+    let slots = stack.instr_stack_setup(I::Inputs::LEN, I::Outputs::LEN)?;
+    // SAFETY: The stack holds the inputs.
+    let inputs = unsafe { I::Inputs::read(slots) };
+    // SAFETY: `gas` is only used through `cx`.
+    let (gas, state) = unsafe { split_gas_state(state) };
+    let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
+    let outputs = I::logic_hooked::<H>(&mut cx, inputs)?;
+    // The outputs are usually in general-purpose registers, so write them with whole-word stores
+    // as instructions do.
+    for (i, output) in outputs.as_ref().iter().enumerate() {
+        // SAFETY: The stack has room for the outputs.
+        unsafe { (*slots.add(I::Outputs::LEN - 1 - i)).write(*output) };
+    }
+    Ok(())
+}
+
+/// Runs the logic `body` of instruction `I` with hooks `H` on `SLOTS` local stack slots.
+#[inline(always)]
+pub fn logic_on_slots<
+    'state,
+    'host,
+    T: EvmTypesHost,
+    I: Hookable<T>,
+    H: Hooks<T, I>,
+    const SLOTS: usize,
+>(
+    cx: &mut GasInstructionCx<'_, 'state, 'host, T>,
+    inputs: I::Inputs,
+    body: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, *mut Word) -> Result,
+) -> Result<I::Outputs> {
+    H::around(cx, inputs, |cx, inputs| {
+        let mut slots = [Word::ZERO; SLOTS];
+        let slots = slots.as_mut_ptr();
+        // SAFETY: The slots hold the inputs.
+        unsafe { inputs.write(slots) };
+        body(cx, slots)?;
+        // SAFETY: The slots hold the outputs.
+        Ok(unsafe { I::Outputs::read(slots) })
+    })
+}
+
+/// The hook points inside instruction bodies, which run the hooks of a [`Points`] or nothing.
+///
+/// `#[instruction]` turns `hook!()` in a body into a type that implements this trait, which the
+/// body passes to the helper that runs the hook points.
+pub trait HookPoints<T: EvmTypesHost> {
+    /// See [`Hooks::before_message`].
+    #[inline(always)]
+    fn before_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Result {
+        let _ = (gas, state, message);
+        Ok(())
+    }
+
+    /// See [`Hooks::after_message`].
+    #[inline(always)]
+    fn after_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &Message<T>,
+        result: &MessageResult<T>,
+    ) -> Result {
+        let _ = (gas, state, message, result);
+        Ok(())
+    }
+
+    /// See [`Hooks::after_sstore_write`].
+    #[inline(always)]
+    fn after_sstore_write(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        address: &Address,
+        sstore: &SStore,
+    ) -> Result {
+        let _ = (gas, state, address, sstore);
+        Ok(())
+    }
+}
+
+impl<T: EvmTypesHost> HookPoints<T> for () {}
+
+/// The hook points of hooks `H` on instruction `I`.
+#[allow(missing_debug_implementations)]
+pub struct Points<I, H>(PhantomData<fn() -> (I, H)>);
+
+impl<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I>> HookPoints<T> for Points<I, H> {
+    #[inline(always)]
+    fn before_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Result {
+        H::before_message(gas, state, message)
+    }
+
+    #[inline(always)]
+    fn after_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &Message<T>,
+        result: &MessageResult<T>,
+    ) -> Result {
+        H::after_message(gas, state, message, result)
+    }
+
+    #[inline(always)]
+    fn after_sstore_write(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        address: &Address,
+        sstore: &SStore,
+    ) -> Result {
+        H::after_sstore_write(gas, state, address, sstore)
+    }
 }
 
 /// Instruction execution context.
