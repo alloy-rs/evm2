@@ -375,19 +375,21 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 }
             }
         };
-        let logic_const = quote! {
-            const LOGIC: Option<evm2::interpreter::private::InstructionLogic<#evm_types>> =
-                Some(evm2::interpreter::private::InstructionLogic {
-                    inputs: {
-                        assert!(#input_count <= u8::MAX as usize);
-                        #input_count as u8
-                    },
-                    outputs: {
-                        assert!(#output_count <= u8::MAX as usize);
-                        #output_count as u8
-                    },
-                    run: Self::logic,
-                });
+        // The arity of a fused opcode fits a byte; an instruction that reads or writes more words
+        // runs on the stack only.
+        let logic_const = if slot_count > u8::MAX as usize {
+            quote! {
+                const LOGIC: Option<evm2::interpreter::private::InstructionLogic<#evm_types>> = None;
+            }
+        } else {
+            quote! {
+                const LOGIC: Option<evm2::interpreter::private::InstructionLogic<#evm_types>> =
+                    Some(evm2::interpreter::private::InstructionLogic {
+                        inputs: #input_count as u8,
+                        outputs: #output_count as u8,
+                        run: Self::logic,
+                    });
+            }
         };
         (logic, logic_const)
     });
