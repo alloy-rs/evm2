@@ -65,6 +65,10 @@ use syn::{
 /// body names the hook points type that helpers such as `sstore_inner::<_, hook!()>` take: the
 /// hooks on the hooked path, and nothing in the stack handler.
 ///
+/// Outside the arguments of other macros, `out.write(x)` and `out.write_u64(x)` on an output are
+/// the `evm2::utils::WordExt` writes whatever other traits are in scope, and the logic turns them
+/// into plain assignments.
+///
 /// ## Examples
 ///
 /// ### Full Signature
@@ -331,8 +335,8 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
     let hooks_ident = Ident::new("__Evm2H", ident.span());
     let hooked_points = quote! { evm2::interpreter::private::Points<Self, #hooks_ident> };
     let mut has_hooks = false;
-    let hooked_body = rewrite_body(body.clone(), &hooked_points, &outputs, &mut has_hooks);
-    let body = rewrite_body(body, &quote! { () }, &[], &mut has_hooks);
+    let hooked_body = rewrite_body(body.clone(), &hooked_points, &outputs, false, &mut has_hooks);
+    let body = rewrite_body(body, &quote! { () }, &outputs, true, &mut has_hooks);
     let stack_setup = if instruction_attrs.no_stack_preamble {
         None
     } else {
@@ -643,16 +647,18 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
 }
 
 /// Rewrites `hook!()` in an instruction body to the hook points type `points`, and
-/// `out.write(x)` and `out.write_u64(x)` on `outputs` to plain assignments. Sets `has_hooks` when
-/// the body has a `hook!()`.
+/// `out.write(x)` and `out.write_u64(x)` on `outputs` to the `WordExt` stack writes when `stack`
+/// is set, or to plain assignments in the logic. Sets `has_hooks` when the body has a `hook!()`.
 ///
 /// The stack writes store a whole word at once, so the next instruction's load of it forwards from
 /// the store. Instruction logic runs on words its caller may keep in registers, where those stores
-/// would force each word through memory.
+/// would force each word through memory. Both paths name the write explicitly, so a `write`
+/// method from another trait in scope cannot make them differ.
 fn rewrite_body(
     body: TokenStream2,
     points: &TokenStream2,
     outputs: &[Ident],
+    stack: bool,
     has_hooks: &mut bool,
 ) -> TokenStream2 {
     let mut out = Vec::new();
@@ -694,20 +700,25 @@ fn rewrite_body(
                         && args.delimiter() == Delimiter::Parenthesis
                         && (method == "write" || method == "write_u64") =>
                     {
-                        let args = rewrite_body(args.stream(), points, outputs, has_hooks);
-                        let value = if method == "write" {
-                            quote! { (#args) }
-                        } else {
-                            quote! {{
-                                let __evm2_value: u64 = #args;
-                                evm2::interpreter::Word::from(__evm2_value)
-                            }}
+                        let args = rewrite_body(args.stream(), points, outputs, stack, has_hooks);
+                        let write = match (stack, method == "write") {
+                            (true, true) => quote! { evm2::utils::WordExt::write(#ident, #args) },
+                            (true, false) => {
+                                quote! { evm2::utils::WordExt::write_u64(#ident, #args) }
+                            }
+                            (false, true) => quote! { *#ident = (#args) },
+                            (false, false) => quote! {
+                                *#ident = {
+                                    let __evm2_value: u64 = #args;
+                                    evm2::interpreter::Word::from(__evm2_value)
+                                }
+                            },
                         };
                         // The check keeps a shadowing binding of another type from changing what
                         // the write does.
                         Some(quote! {{
                             evm2::interpreter::private::check_output(&#ident);
-                            *#ident = #value;
+                            #write;
                         }})
                     }
                     _ => None,
@@ -730,7 +741,7 @@ fn rewrite_body(
                 let outputs = if in_macro { &[] } else { outputs };
                 let mut new = Group::new(
                     group.delimiter(),
-                    rewrite_body(group.stream(), points, outputs, has_hooks),
+                    rewrite_body(group.stream(), points, outputs, stack, has_hooks),
                 );
                 new.set_span(group.span());
                 out.push(TokenTree::Group(new));
