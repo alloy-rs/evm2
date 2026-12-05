@@ -2,10 +2,13 @@ use crate::{
     BaseEvmConfig, EvmConfig, EvmTypesHost, SpecId,
     interpreter::{
         instructions as instr, op,
-        private::{Instruction, InstructionFlags, InstructionImplFn},
+        private::{InMemory, Instruction, InstructionFlags, InstructionImplFn},
     },
 };
 use core::fmt;
+
+#[cfg(tco)]
+use crate::interpreter::private::{Cached, CachedInstructionImplFn};
 
 /// Type-specific opcode configuration.
 ///
@@ -26,6 +29,9 @@ pub struct OpcodeConfig<T: EvmTypesHost> {
 
 pub(crate) struct InstructionInfo<T: EvmTypesHost> {
     pub(crate) instr: InstructionImplFn<T>,
+    /// The instruction for a cached top word, if the opcode can run with one.
+    #[cfg(tco)]
+    pub(crate) cached: Option<CachedInstructionImplFn<T>>,
     pub(crate) flags: InstructionFlags,
 }
 
@@ -174,7 +180,21 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         assert!(opcode != op::INVALID, "INVALID opcode cannot be overridden");
         self.set_static_gas(opcode, gas);
         self.instruction_sets[opcode as usize] += 1;
-        if self.instruction_impls.set(opcode, I::execute, I::FLAGS) {
+        // Only the cheap opcodes get an instance for a cached top word, so that the others compile
+        // once.
+        #[cfg(tco)]
+        let cached = if crate::interpreter::dispatch::caches_op(opcode) {
+            Some(I::execute::<Cached> as CachedInstructionImplFn<T>)
+        } else {
+            None
+        };
+        if self.instruction_impls.set(
+            opcode,
+            I::execute::<InMemory>,
+            #[cfg(tco)]
+            cached,
+            I::FLAGS,
+        ) {
             self.bump_revision(opcode);
         }
     }
@@ -254,6 +274,8 @@ impl StaticGasTable {
 
 struct InstructionImplTable<T: EvmTypesHost> {
     instrs: [Option<InstructionImplFn<T>>; 256],
+    #[cfg(tco)]
+    cached: [Option<CachedInstructionImplFn<T>>; 256],
     flags: [InstructionFlags; 256],
 }
 
@@ -261,16 +283,28 @@ impl<T: EvmTypesHost> InstructionImplTable<T> {
     /// Creates an empty instruction implementation table.
     #[inline]
     const fn empty() -> Self {
-        Self { instrs: [None; 256], flags: [InstructionFlags::empty(); 256] }
+        Self {
+            instrs: [None; 256],
+            #[cfg(tco)]
+            cached: [None; 256],
+            flags: [InstructionFlags::empty(); 256],
+        }
     }
 
     /// Returns the instruction implementation for `opcode`.
     #[inline(always)]
     const fn get(&self, opcode: u8) -> InstructionInfo<T> {
         match self.instrs[opcode as usize] {
-            Some(instr) => InstructionInfo { instr, flags: self.flags[opcode as usize] },
+            Some(instr) => InstructionInfo {
+                instr,
+                #[cfg(tco)]
+                cached: self.cached[opcode as usize],
+                flags: self.flags[opcode as usize],
+            },
             None => InstructionInfo {
-                instr: instr::invalid::<T>::execute,
+                instr: instr::invalid::<T>::execute::<InMemory>,
+                #[cfg(tco)]
+                cached: None,
                 flags: InstructionFlags::empty(),
             },
         }
@@ -288,10 +322,15 @@ impl<T: EvmTypesHost> InstructionImplTable<T> {
         &mut self,
         opcode: u8,
         instr: InstructionImplFn<T>,
+        #[cfg(tco)] cached: Option<CachedInstructionImplFn<T>>,
         flags: InstructionFlags,
     ) -> bool {
         let index = opcode as usize;
         self.instrs[index] = Some(instr);
+        #[cfg(tco)]
+        {
+            self.cached[index] = cached;
+        }
         self.flags[index] = flags;
         true
     }

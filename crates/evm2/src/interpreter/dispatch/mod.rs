@@ -60,9 +60,15 @@ core::cfg_select! {
     }
 }
 
+use imp::{new_table, set_entry};
+
+pub(in crate::interpreter) use imp::run;
+
 #[cfg(dispatch_match)]
 pub(crate) use imp::MatchLoop;
-pub(in crate::interpreter) use imp::run;
+#[cfg(tco)]
+pub(crate) use imp::caches_op;
+pub(in crate::interpreter) use imp::copy_entry;
 
 #[inline(always)]
 fn run_state<'a, 'frame, 'host, T: EvmTypesHost>(
@@ -109,7 +115,7 @@ where
 {
     let mut table = match previous {
         Some(previous) => *previous,
-        None => [imp::dispatch::<T, C, M, { op::INVALID }> as imp::RawInstrFn<T>; 256],
+        None => new_table::<T, C, M>(),
     };
     let vt = C::OPCODE_CONFIG;
 
@@ -117,7 +123,7 @@ where
         ($($op:literal,)*) => {
             $(
                 if instruction_changed(vt, previous_opcode_config, $op) && !vt.is_unknown_opcode($op) {
-                    table[$op] = imp::dispatch::<T, C, M, $op> as imp::RawInstrFn<T>;
+                    set_entry::<T, C, M, $op>(&mut table);
                 }
             )*
         };

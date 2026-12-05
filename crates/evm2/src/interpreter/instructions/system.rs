@@ -7,7 +7,7 @@ use crate::{
     interpreter::{
         Gas, GasTracker, Host, InstrStop, InterpreterState, Message, MessageExt, MessageKind,
         MessageResult, MessageResultExt, Result, StackMut, Word, create_preaccess_failure,
-        derive_create_destination, op,
+        derive_create_destination, op, private::TopSlot,
     },
     utils::WordExt,
     version::{GasId, GasParams},
@@ -166,8 +166,8 @@ const fn merge_call_gas<E>(
 }
 
 #[inline(never)]
-fn prepare_call<T: EvmTypesHost>(
-    mut stack: StackMut<'_>,
+fn prepare_call<T: EvmTypesHost, S: TopSlot>(
+    mut stack: StackMut<'_, S>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     kind: MessageKind,
@@ -275,8 +275,8 @@ pub fn create<const IS_CREATE2: bool>(cx: _) -> Result {
 }
 
 #[inline(never)]
-fn call_inner<T: EvmTypesHost>(
-    stack: StackMut<'_>,
+fn call_inner<T: EvmTypesHost, S: TopSlot>(
+    stack: StackMut<'_, S>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     kind: MessageKind,
@@ -304,8 +304,8 @@ fn call_inner<T: EvmTypesHost>(
 ///
 /// An `Err` from either hook stops the instruction with that error.
 #[inline]
-pub fn call_with<T: EvmTypesHost>(
-    mut stack: StackMut<'_>,
+pub fn call_with<T: EvmTypesHost, S: TopSlot>(
+    mut stack: StackMut<'_, S>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     kind: MessageKind,
@@ -382,8 +382,8 @@ pub(crate) fn execute_call<T: EvmTypesHost, H: Host<T> + ?Sized>(
 }
 
 #[inline(never)]
-fn create_inner<T: EvmTypesHost>(
-    stack: StackMut<'_>,
+fn create_inner<T: EvmTypesHost, S: TopSlot>(
+    stack: StackMut<'_, S>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     is_create2: bool,
@@ -407,8 +407,8 @@ fn create_inner<T: EvmTypesHost>(
 ///
 /// Both hooks may charge or credit `gas` or fail the instruction, as in [`call_with`].
 #[inline]
-pub fn create_with<T: EvmTypesHost>(
-    mut stack: StackMut<'_>,
+pub fn create_with<T: EvmTypesHost, S: TopSlot>(
+    mut stack: StackMut<'_, S>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     is_create2: bool,

@@ -940,9 +940,7 @@ mod tests {
         (db, code)
     }
 
-    #[test]
-    fn sparse_steps_match_full_inspector_at_those_opcodes() {
-        let (db, code) = config_test_code();
+    fn assert_sparse_steps_match(db: InMemoryDB, code: Vec<u8>, step_sets: Vec<Vec<u8>>) {
         let (expected, expected_logs) = run_evm_uninspected(db.clone(), code.clone(), 1_000_000);
         let (result, full, _) = run_evm_with_inspector_db(
             db.clone(),
@@ -954,13 +952,7 @@ mod tests {
         assert_eq!(result, expected);
         assert_eq!(full.logs, expected_logs);
 
-        for opcodes in [
-            vec![op::SLOAD, op::SSTORE, op::CALL, op::CREATE],
-            vec![op::SLOAD],
-            vec![op::CALL, op::CREATE, op::CREATE2],
-            vec![op::POP, op::STOP, op::LOG0],
-            vec![op::INVALID],
-        ] {
+        for opcodes in step_sets {
             let steps = opcode_set(opcodes);
             let (result, sparse, _) = run_evm_with_inspector_db(
                 db.clone(),
@@ -982,6 +974,32 @@ mod tests {
             assert_eq!(sparse.step_ends, filter(&full.step_ends));
             assert_eq!((sparse.calls, sparse.creates), (full.calls, full.creates));
         }
+    }
+
+    #[test]
+    fn sparse_steps_match_full_inspector_at_those_opcodes() {
+        let (db, code) = config_test_code();
+        assert_sparse_steps_match(
+            db,
+            code,
+            vec![
+                vec![op::SLOAD, op::SSTORE, op::CALL, op::CREATE],
+                vec![op::SLOAD],
+                vec![op::CALL, op::CREATE, op::CREATE2],
+                vec![op::POP, op::STOP, op::LOG0],
+                vec![op::INVALID],
+            ],
+        );
+    }
+
+    #[test]
+    fn sparse_steps_match_full_inspector_after_undefined_opcode() {
+        let (db, _) = config_test_code();
+        assert_sparse_steps_match(
+            db,
+            vec![op::PUSH1, 0, 0x0C],
+            vec![vec![0x0C], vec![op::INVALID]],
+        );
     }
 
     #[test]

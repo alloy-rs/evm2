@@ -256,7 +256,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     /// Returns the current mutable operand stack.
     #[inline]
     pub const fn stack_mut(&mut self) -> StackMut<'_> {
-        StackMut { stack: &mut self.stack, len: &mut self.stack_len }
+        StackMut::new(&mut self.stack, &mut self.stack_len)
     }
 
     /// Returns the current gas state.
@@ -554,7 +554,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         let (state, mut stack) = unsafe {
             (
                 InterpreterState::wrap_mut(&mut *this),
-                StackMut { stack: &mut (*this).stack, len: &mut (*this).stack_len },
+                StackMut::new(&mut (*this).stack, &mut (*this).stack_len),
             )
         };
         let start = pc.as_ptr();
@@ -690,7 +690,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             table.instructions = *config.instructions;
             for op in 0..=u8::MAX {
                 if self.steps.contains(op) {
-                    table.instructions[op as usize] = config.inspect_instructions[op as usize];
+                    dispatch::copy_entry(&mut table.instructions, config.inspect_instructions, op);
                 }
             }
         }

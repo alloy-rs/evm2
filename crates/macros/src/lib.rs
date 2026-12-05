@@ -25,8 +25,8 @@ use syn::{
 ///   reference per non-`_` pattern. Inputs that overlap output slots are shared reborrows of the
 ///   output slot; other inputs are shared references. Use reference patterns like `[&x]: [Word]` to
 ///   copy.
-/// - `-> out`: Automatic stack output. The output name is a mutable `Word` slot. At most one output
-///   is supported.
+/// - `-> out`: Automatic stack output. The output name is a `StackOut`, which dereferences to a
+///   mutable `Word` slot and has `write` and `write_u64` methods. At most one output is supported.
 /// - `-> Result`: Fallible instruction with no automatic outputs. The body must evaluate to
 ///   `evm2::interpreter::Result`, so `?` can be used to return an `InstrStop`.
 /// - `-> Result<out>`: Fallible instruction with automatic outputs. The body gets mutable output
@@ -370,9 +370,9 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             const FLAGS: evm2::interpreter::private::InstructionFlags = #flags;
 
             #[inline]
-            fn execute(
+            fn execute<__Evm2Top: evm2::interpreter::private::TopSlot>(
                 __evm2_pc: &mut evm2::interpreter::Pc,
-                mut stack: evm2::interpreter::StackMut<'_>,
+                mut stack: evm2::interpreter::StackMut<'_, __Evm2Top>,
                 __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
             ) -> evm2::interpreter::Result {
                 evm2::asm_comment!(#asm_comment);
@@ -474,7 +474,7 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
     let stack_bindings = stack_bindings(inputs, outputs);
 
     quote! {
-        let ptr = evm2::interpreter::private::instr_stack_setup(
+        let mut window = evm2::interpreter::private::instr_stack_setup(
             &mut stack,
             #input_count,
             #output_count,
@@ -491,15 +491,13 @@ fn stack_bindings(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
         let output = outputs.iter().rev().nth(i);
         let binding = match (input, output) {
             (Some(Pat::Wild(_)), None) => TokenStream2::new(),
-            (Some(Pat::Wild(_)), Some(output)) | (None, Some(output)) => {
-                output_binding(output, stack_slot_ptr(i, output.span()))
-            }
+            (Some(Pat::Wild(_)), Some(output)) | (None, Some(output)) => output_binding(output, i),
             (Some(input), None) => input_binding(input, stack_slot_ptr(i, input.span())),
             (Some(input), Some(output)) => {
                 if simple_ident(input).is_some_and(|input| input == *output) {
-                    output_binding(output, stack_slot_ptr(i, output.span()))
+                    output_binding(output, i)
                 } else {
-                    let output_binding = output_binding(output, stack_slot_ptr(i, output.span()));
+                    let output_binding = output_binding(output, i);
                     let input_binding = input_reborrow_binding(input, output);
                     quote! {
                         #output_binding
@@ -517,10 +515,10 @@ fn stack_bindings(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
     }
 }
 
-fn output_binding(output: &Ident, ptr: TokenStream2) -> TokenStream2 {
+fn output_binding(output: &Ident, i: usize) -> TokenStream2 {
     let span = output.span();
     quote_spanned! {
-        span=> let #output = unsafe { &mut *#ptr };
+        span=> #[allow(unused_mut)] let mut #output = unsafe { window.output(#i) };
     }
 }
 
@@ -539,11 +537,7 @@ fn input_reborrow_binding(input: &Pat, output: &Ident) -> TokenStream2 {
 }
 
 fn stack_slot_ptr(i: usize, span: proc_macro2::Span) -> TokenStream2 {
-    if i == 0 {
-        quote_spanned! { span=> ptr }
-    } else {
-        quote_spanned! { span=> ptr.add(#i) }
-    }
+    quote_spanned! { span=> window.slot(#i) }
 }
 
 fn simple_ident(input: &Pat) -> Option<Ident> {
