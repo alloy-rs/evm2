@@ -1317,18 +1317,26 @@ mod tests {
         }
     }
 
-    /// The base config with `POP` and [`ChildCallFirst`] installed at [`CUSTOM_CALL`].
-    struct ChildCallFirstConfig;
+    /// The base config with [`ChildCallFirst`] around `STOP` if `HALT`, else `POP`, installed at
+    /// [`CUSTOM_CALL`].
+    struct ChildCallFirstConfig<const HALT: bool>;
 
-    impl EvmConfig<BaseEvmTypes> for ChildCallFirstConfig {
+    impl<const HALT: bool> EvmConfig<BaseEvmTypes> for ChildCallFirstConfig<HALT> {
         const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
         const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
             let mut config =
                 OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
-            config.set_instruction::<Hooked<instr::pop<BaseEvmTypes>, ChildCallFirst>>(
-                CUSTOM_CALL,
-                100,
-            );
+            if HALT {
+                config.set_instruction::<Hooked<instr::stop<BaseEvmTypes>, ChildCallFirst>>(
+                    CUSTOM_CALL,
+                    0,
+                );
+            } else {
+                config.set_instruction::<Hooked<instr::pop<BaseEvmTypes>, ChildCallFirst>>(
+                    CUSTOM_CALL,
+                    100,
+                );
+            }
             config
         };
     }
@@ -1336,8 +1344,12 @@ mod tests {
     #[test]
     fn hook_that_runs_a_message_keeps_the_stop_an_inspector_set() {
         let inspector =
-            ConfigInspector { stop_after_child: true, ..ConfigInspector::new(OpcodeSet::EMPTY) };
-        let (result, _) = run_custom_call::<ChildCallFirstConfig>(inspector, CUSTOM_CALL, &[]);
+            || ConfigInspector { stop_after_child: true, ..ConfigInspector::new(OpcodeSet::EMPTY) };
+        let (result, _) =
+            run_custom_call::<ChildCallFirstConfig<false>>(inspector(), CUSTOM_CALL, &[]);
+        assert_eq!(result.stop, InstrStop::Revert);
+        let (result, _) =
+            run_custom_call::<ChildCallFirstConfig<true>>(inspector(), CUSTOM_CALL, &[]);
         assert_eq!(result.stop, InstrStop::Revert);
     }
 

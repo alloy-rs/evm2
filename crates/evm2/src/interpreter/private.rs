@@ -229,7 +229,7 @@ pub fn execute_on_stack<
 /// the frame no longer returns it. A hook that replaces it with
 /// [`InstrStop::Revert`](super::InstrStop::Revert) sets the revert data itself, such as with the
 /// logic of `REVERT`. With `hooked` hooks, a stop that an inspector set while a hook ran a child
-/// message ends the instruction, as it ends `CALL`.
+/// message ends the instruction, as it ends `CALL`, and replaces a successful halt.
 #[inline(always)]
 fn finish_hooked<T: EvmTypesHost, O>(
     state: &mut InterpreterState<'_, '_, T>,
@@ -237,7 +237,13 @@ fn finish_hooked<T: EvmTypesHost, O>(
     stop: Result,
     result: Result<O>,
 ) -> Result<O> {
-    let result = hooked_result(stop, result);
+    let mut result = hooked_result(stop, result);
+    if hooked
+        && result.as_ref().err().is_none_or(|err| err.is_success())
+        && let Err(inspector_stop) = state.result()
+    {
+        result = Err(inspector_stop);
+    }
     if let (Err(halt), Err(err)) = (stop, &result)
         && halt.is_success()
         && *err != halt
@@ -245,11 +251,7 @@ fn finish_hooked<T: EvmTypesHost, O>(
     {
         state.set_output(0..0);
     }
-    let outputs = result?;
-    if hooked {
-        state.result()?;
-    }
-    Ok(outputs)
+    result
 }
 
 /// The result of an instruction whose body returned `stop` and whose hooks returned `result`.
