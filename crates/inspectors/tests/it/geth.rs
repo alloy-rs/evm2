@@ -5,6 +5,7 @@ mod consistency;
 mod raw_struct_logs;
 mod refund_counter;
 mod runtime_oog;
+mod transaction_logs;
 
 use crate::utils::{
     AccountInfo, Bytecode, Context, ETH_TRANSFER_LOG_ADDRESS, SpecId, TransactTo, TxEnv,
