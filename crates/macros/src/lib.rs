@@ -562,7 +562,13 @@ fn plain_writes(body: TokenStream2, outputs: &[Ident]) -> TokenStream2 {
                         && args.delimiter() == proc_macro2::Delimiter::Parenthesis
                         && (method == "write" || method == "write_u64") =>
                     {
-                        let args = plain_writes(args.stream(), outputs);
+                        // A trailing comma is not part of the value.
+                        let mut args = args.stream().into_iter().collect::<Vec<_>>();
+                        if matches!(args.last(), Some(TokenTree::Punct(comma)) if comma.as_char() == ',')
+                        {
+                            args.pop();
+                        }
+                        let args = plain_writes(args.into_iter().collect(), outputs);
                         let value = if method == "write" {
                             quote! { (#args) }
                         } else {

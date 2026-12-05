@@ -26,8 +26,9 @@
 //! fit, the dispatch runs the first opcode of the sequence on its own, and the rest follow in the
 //! code, so each opcode halts at its own check. Opcodes that may fail, such as memory accesses,
 //! charge their own static gas as they run, so they halt with the gas the opcodes before them
-//! left. A sequence that halts in the middle leaves the program counter at its start and the stack
-//! as it was before it, which only a halt that discards the frame allows.
+//! left. A sequence that halts in the middle, by an error or by a custom opcode that stops the
+//! frame successfully, leaves the program counter at its start and the stack as it was before it,
+//! which only a halt that discards the frame allows.
 //!
 //! An opcode that a sequence runs gets a program counter at its own place in the code, and must
 //! not move it. JUMP and JUMPI, which end a sequence, are the only ones that do.
