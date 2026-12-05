@@ -65,7 +65,7 @@ impl Bytecode<'_> {
             }
 
             let exit_height = *heights.last().unwrap();
-            let max_height = entry_height + section.max_growth as i32;
+            let max_height = entry_height + section.max_growth;
 
             // If the block's terminator diverges, no successor will read the stack,
             // so all exit positions are dead unless `inspect_stack` is set.
