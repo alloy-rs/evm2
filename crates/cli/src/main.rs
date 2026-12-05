@@ -7,6 +7,8 @@ mod ethereum;
 mod fixture;
 mod fuzzer;
 mod list;
+#[cfg(feature = "jit")]
+mod output_dir;
 mod replay;
 #[cfg(feature = "jit")]
 mod run;
