@@ -78,11 +78,10 @@
 //! opcode syncs gas with the state around it, as `dynamic_gas` instructions do, and moves its
 //! words through arrays.
 //!
-//! Hooks see the stack words of instructions with automatic stack handling only. To run an
-//! instruction such as `CALL` and then work on the stack, a `hooked` custom instruction calls its
-//! stack handler, `call::<T>::execute(cx.pc, stack.reborrow(), cx.state)`, with
-//! [`Instruction`] in scope. The handler charges gas through `cx.state`, so the custom instruction
-//! must not use `cx.gas` after that call.
+//! Hooks see the stack words of instructions with automatic stack handling only; hooks on `CALL`
+//! and `CREATE` see the child message through [`Hooks::before_message`] and
+//! [`Hooks::after_message`]. `JUMP` and `JUMPI` move the program counter themselves, so they have
+//! no logic and cannot be wrapped.
 //!
 //! The interpreter runs inspector step hooks around a wrapped opcode. Compiled code runs a
 //! wrapped opcode by calling its instruction, or leaves the frame to the interpreter.
@@ -222,8 +221,7 @@ pub trait Hooks<T: EvmTypesHost, I: Hookable<T>> {
 
     /// Runs the instruction through `run`. The default runs [`Self::before`], the instruction and
     /// [`Self::after`]. When `run` fails, the instruction halts with its error whatever this
-    /// returns, and so does an error from hooks that this one wraps. `JUMP` and `JUMPI` move the
-    /// program counter themselves: a hook that skips them must fail, or the opcode runs again.
+    /// returns, and so does an error from hooks that this one wraps.
     #[inline(always)]
     fn around<'state, 'host>(
         cx: &mut GasInstructionCx<'_, 'state, 'host, T>,
@@ -300,8 +298,9 @@ impl<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>> Instruction<T> for H
         .union(InstructionFlags::DYNAMIC_GAS)
         .union(if H::HOOKED { InstructionFlags::HOOKED } else { InstructionFlags::empty() });
 
+    // Raw logic carries no flags, so hooks that run child messages get none.
     const LOGIC: Option<RawLogic<T>> =
-        if I::LOGIC.is_some() { Some(RawLogic::new::<I, H>()) } else { None };
+        if I::LOGIC.is_some() && !H::HOOKED { Some(RawLogic::new::<I, H>()) } else { None };
 
     #[inline(always)]
     fn execute(

@@ -16,12 +16,12 @@ pub fn stop() -> Result {
     Err(InstrStop::Stop)
 }
 
-#[instruction(no_logic)]
+#[instruction(moves_pc)]
 pub fn jump(cx: _, [target]: [Word]) -> Result {
     jump_inner(target, &mut cx)
 }
 
-#[instruction(no_logic)]
+#[instruction(moves_pc)]
 pub fn jumpi(cx: _, [target, cond]: [Word]) -> Result {
     if !cond.is_zero() {
         jump_inner(target, &mut cx)?;
