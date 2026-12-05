@@ -181,6 +181,9 @@ pub fn logic_on_slots<
     const { assert!(SLOTS >= I::Inputs::LEN && SLOTS >= I::Outputs::LEN) };
     let mut stop = Ok(());
     let outputs = H::around(cx, inputs, |cx, inputs| {
+        if H::HOOKED {
+            cx.state.result()?;
+        }
         let mut slots = [Word::ZERO; SLOTS];
         let slots = slots.as_mut_ptr();
         // SAFETY: The slots hold the inputs.
@@ -215,6 +218,9 @@ pub fn execute_on_stack<
     let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
     let mut stop = Ok(());
     let result = H::around(&mut cx, [], |cx, _| {
+        if H::HOOKED {
+            cx.state.result()?;
+        }
         stop = body(cx, stack);
         stop?;
         Ok([])
@@ -229,7 +235,9 @@ pub fn execute_on_stack<
 /// the frame no longer returns it. A hook that replaces it with
 /// [`InstrStop::Revert`](super::InstrStop::Revert) sets the revert data itself, such as with the
 /// logic of `REVERT`. With `hooked` hooks, a stop that an inspector set while a hook ran a child
-/// message ends the instruction, as it ends `CALL`, and replaces a successful halt.
+/// message ends the instruction, as it ends `CALL`: before the body if a hook ran it first, so the
+/// body cannot change the output that goes with the stop, and over a successful halt if a hook ran
+/// it after the body.
 #[inline(always)]
 fn finish_hooked<T: EvmTypesHost, O>(
     state: &mut InterpreterState<'_, '_, T>,

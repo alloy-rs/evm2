@@ -1211,6 +1211,14 @@ mod tests {
         code.push(message_op);
         code.extend(immediates);
         code.extend([op::GAS, op::POP, op::STOP]);
+        run_config_code::<C>(inspector, code)
+    }
+
+    /// Runs `code` with the opcodes of `C` and `inspector`.
+    fn run_config_code<C: EvmConfig<BaseEvmTypes>>(
+        inspector: ConfigInspector,
+        code: Vec<u8>,
+    ) -> (MessageResult<BaseEvmTypes>, ConfigInspector) {
         let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
             ExecutionConfig::for_config::<C>(),
             SpecId::OSAKA,
@@ -1317,25 +1325,32 @@ mod tests {
         }
     }
 
-    /// The base config with [`ChildCallFirst`] around `STOP` if `HALT`, else `POP`, installed at
-    /// [`CUSTOM_CALL`].
-    struct ChildCallFirstConfig<const HALT: bool>;
+    /// The base config with [`ChildCallFirst`] around the instruction of opcode `OP`, one of `POP`,
+    /// `STOP` and `RETURN`, installed at [`CUSTOM_CALL`].
+    struct ChildCallFirstConfig<const OP: u8>;
 
-    impl<const HALT: bool> EvmConfig<BaseEvmTypes> for ChildCallFirstConfig<HALT> {
+    impl<const OP: u8> EvmConfig<BaseEvmTypes> for ChildCallFirstConfig<OP> {
         const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
         const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
             let mut config =
                 OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
-            if HALT {
-                config.set_instruction::<Hooked<instr::stop<BaseEvmTypes>, ChildCallFirst>>(
-                    CUSTOM_CALL,
-                    0,
-                );
-            } else {
-                config.set_instruction::<Hooked<instr::pop<BaseEvmTypes>, ChildCallFirst>>(
-                    CUSTOM_CALL,
-                    100,
-                );
+            match OP {
+                op::POP => config
+                    .set_instruction::<Hooked<instr::pop<BaseEvmTypes>, ChildCallFirst>>(
+                        CUSTOM_CALL,
+                        100,
+                    ),
+                op::STOP => config
+                    .set_instruction::<Hooked<instr::stop<BaseEvmTypes>, ChildCallFirst>>(
+                        CUSTOM_CALL,
+                        0,
+                    ),
+                op::RETURN => config
+                    .set_instruction::<Hooked<instr::r#return<BaseEvmTypes>, ChildCallFirst>>(
+                        CUSTOM_CALL,
+                        0,
+                    ),
+                _ => panic!("unsupported opcode"),
             }
             config
         };
@@ -1346,11 +1361,18 @@ mod tests {
         let inspector =
             || ConfigInspector { stop_after_child: true, ..ConfigInspector::new(OpcodeSet::EMPTY) };
         let (result, _) =
-            run_custom_call::<ChildCallFirstConfig<false>>(inspector(), CUSTOM_CALL, &[]);
+            run_custom_call::<ChildCallFirstConfig<{ op::POP }>>(inspector(), CUSTOM_CALL, &[]);
         assert_eq!(result.stop, InstrStop::Revert);
         let (result, _) =
-            run_custom_call::<ChildCallFirstConfig<true>>(inspector(), CUSTOM_CALL, &[]);
+            run_custom_call::<ChildCallFirstConfig<{ op::STOP }>>(inspector(), CUSTOM_CALL, &[]);
         assert_eq!(result.stop, InstrStop::Revert);
+        // `RETURN` does not run, so its output does not become the revert data.
+        let code =
+            vec![op::PUSH1, 0xaa, op::PUSH0, op::MSTORE8, op::PUSH1, 1, op::PUSH0, CUSTOM_CALL];
+        let (result, _) =
+            run_config_code::<ChildCallFirstConfig<{ op::RETURN }>>(inspector(), code);
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.output, Bytes::new());
     }
 
     #[test]
