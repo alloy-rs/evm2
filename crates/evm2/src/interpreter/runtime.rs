@@ -368,18 +368,10 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         core::mem::offset_of!(Self, message)
     }
 
-    /// Returns the offset of the input, which the x86-64 tail-call handlers read.
+    /// Offset of the bytecode view, which the x86-64 tail-call handlers read.
     #[cfg(tco_asm)]
-    pub(in crate::interpreter) const fn input_offset() -> usize {
-        core::mem::offset_of!(Self, input)
-    }
-
-    /// Returns the offset of the bytecode view, which the x86-64 tail-call handlers read.
-    #[cfg(tco_asm)]
-    pub(in crate::interpreter) const fn bytecode_ref_offset() -> usize {
-        core::mem::offset_of!(Self, bytecode_ref)
-            + core::mem::offset_of!(Option<BytecodeRef<'static>>, Some.0)
-    }
+    pub(in crate::interpreter) const BYTECODE_REF_OFFSET: usize =
+        core::mem::offset_of!(Self, bytecode_ref.Some.0);
 
     /// Returns return data from the last call-like operation.
     #[inline]

@@ -1,6 +1,4 @@
 use super::{InspectMode, run_state};
-#[cfg(tco_asm)]
-use crate::{BaseEvmConfigSelector, evm::config::SelectorOpcodeConfig, interpreter::op};
 use crate::{
     EvmConfig, EvmTypesHost,
     interpreter::{
@@ -10,6 +8,14 @@ use crate::{
     },
 };
 use core::hint::cold_path;
+
+#[cfg(tco_asm)]
+use x86_64::TailInstrTable;
+
+#[cfg(tco_asm)]
+mod x86_64;
+#[cfg(tco_asm)]
+pub(in crate::interpreter) use x86_64::{copy_entry, new_table, set_entry};
 
 /// Tail instruction function pointer.
 type TailInstrFn<T> = extern_table!(
@@ -21,29 +27,6 @@ type TailInstrFn<T> = extern_table!(
         instructions: *const (),
     )
 );
-
-#[cfg(tco_asm)]
-mod x86_64;
-
-/// Tail instruction dispatch table: the Rust handlers, then the entries of the two states of the
-/// hand-written handlers described in [`x86_64`]. Handlers receive a pointer to `s0`.
-#[cfg(tco_asm)]
-#[repr(C)]
-pub(crate) struct TailInstrTable<T: EvmTypesHost> {
-    rust: [TailInstrFn<T>; 256],
-    s0: [TailInstrFn<T>; 256],
-    s1: [TailInstrFn<T>; 256],
-}
-
-#[cfg(tco_asm)]
-impl<T: EvmTypesHost> Clone for TailInstrTable<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-#[cfg(tco_asm)]
-impl<T: EvmTypesHost> Copy for TailInstrTable<T> {}
 
 /// Tail instruction dispatch table.
 #[cfg(not(tco_asm))]
@@ -62,9 +45,11 @@ pub(in crate::interpreter) fn run<T: EvmTypesHost>(
     let remaining_gas = RemainingGas::new(interpreter.gas.remaining());
     let (state, pc, stack) = run_state(interpreter);
     #[cfg(tco_asm)]
-    let instructions = &instructions.s0;
-    let instr = instructions[pc.op() as usize];
-    instr(pc, stack, remaining_gas, state, (instructions as *const [TailInstrFn<T>; 256]).cast());
+    let (instr, instructions) = instructions.entry(pc.op());
+    #[cfg(not(tco_asm))]
+    let (instr, instructions) =
+        (instructions[pc.op() as usize], (instructions as *const TailInstrTable<T>).cast());
+    instr(pc, stack, remaining_gas, state, instructions);
     state.result().unwrap_err()
 }
 
@@ -181,52 +166,4 @@ const fn pre_step<T: EvmTypesHost, C: EvmConfig<T>>(
     opcode: u8,
 ) -> Result {
     remaining_gas.spend(C::OPCODE_CONFIG.static_gas(opcode) as _)
-}
-
-/// Returns a table that runs every opcode as `INVALID`.
-#[cfg(tco_asm)]
-pub(super) const fn new_table<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>>()
--> TailInstrTable<T> {
-    let invalid = dispatch::<T, C, M, { op::INVALID }> as TailInstrFn<T>;
-    TailInstrTable {
-        rust: [invalid; 256],
-        s0: [invalid; 256],
-        s1: [x86_64::spill::<T, { op::INVALID }>; 256],
-    }
-}
-
-/// Sets the entries of `OP` to its instruction in `C`. The hand-written handlers run it when `C`
-/// has the base instruction and static gas for it, and nothing inspects it.
-#[cfg(tco_asm)]
-pub(super) const fn set_entry<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, const OP: u8>(
-    table: &mut TailInstrTable<T>,
-) {
-    let config = C::OPCODE_CONFIG;
-    let base = SelectorOpcodeConfig::<T, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG
-        [config.origin_spec() as usize];
-    let rust = dispatch::<T, C, M, OP> as TailInstrFn<T>;
-    let (s0, s1) = match x86_64::handlers::<T>(OP) {
-        Some((s0, s1, gas))
-            if !M::INSPECT && !config.is_overridden(base, OP) && config.static_gas(OP) == gas =>
-        {
-            (s0, s1)
-        }
-        _ => (rust, x86_64::spill::<T, OP> as TailInstrFn<T>),
-    };
-    table.rust[OP as usize] = rust;
-    table.s0[OP as usize] = s0;
-    table.s1[OP as usize] = s1;
-}
-
-/// Copies the entries of `op` from `src` to `dst`.
-#[cfg(tco_asm)]
-pub(crate) const fn copy_entry<T: EvmTypesHost>(
-    dst: &mut TailInstrTable<T>,
-    src: &TailInstrTable<T>,
-    op: u8,
-) {
-    let op = op as usize;
-    dst.rust[op] = src.rust[op];
-    dst.s0[op] = src.s0[op];
-    dst.s1[op] = src.s1[op];
 }

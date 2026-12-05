@@ -14,87 +14,148 @@
 //! which repeats the instruction with the exact error or behavior. The handlers never call or
 //! touch `rsp`, so the frames stay those of the Rust handlers for unwinding.
 
-use super::TailInstrFn;
+use super::{TailInstrFn, dispatch};
 use crate::{
-    EvmTypesHost,
+    BaseEvmConfigSelector, EvmConfig, EvmTypesHost,
     bytecode::JumpTableRef,
     constants::STACK_LIMIT,
+    evm::config::SelectorOpcodeConfig,
     interpreter::{
-        BytecodeRef, Gas, Interpreter, InterpreterState, Memory, Pc, RawStack, gas::RemainingGas,
+        BytecodeRef, Gas, Interpreter, InterpreterState, Memory, Pc, RawStack,
+        dispatch::InspectMode,
+        gas::{self, RemainingGas},
         op,
     },
 };
 use alloc::vec::Vec;
 use core::{arch::naked_asm, marker::PhantomData, mem::offset_of, ptr};
 
+/// Tail instruction dispatch table: the Rust handlers, then the entries of states s0 and s1.
+#[repr(C)]
+pub(crate) struct TailInstrTable<T: EvmTypesHost> {
+    rust: [TailInstrFn<T>; 256],
+    s0: [TailInstrFn<T>; 256],
+    s1: [TailInstrFn<T>; 256],
+}
+
+impl<T: EvmTypesHost> Clone for TailInstrTable<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: EvmTypesHost> Copy for TailInstrTable<T> {}
+
+impl<T: EvmTypesHost> TailInstrTable<T> {
+    /// Returns the s0 entry of `opcode` and the table pointer the handlers take, which points to
+    /// s0 and may reach the whole table.
+    #[inline(always)]
+    pub(super) fn entry(&self, opcode: u8) -> (TailInstrFn<T>, *const ()) {
+        let s0 = ptr::from_ref(self).cast::<u8>().wrapping_add(offset_of!(Self, s0));
+        (self.s0[opcode as usize], s0.cast())
+    }
+}
+
 /// Size of a table section in bytes.
 const SECTION: usize = 256 * size_of::<usize>();
 
-/// Returns the s0 and s1 handlers of `opcode` and their static gas, if it has hand-written ones.
-pub(super) const fn handlers<T: EvmTypesHost>(
-    opcode: u8,
-) -> Option<(TailInstrFn<T>, TailInstrFn<T>, u16)> {
-    macro_rules! family {
-        ($s0:ident, $s1:ident, $first:expr, $($n:literal)*) => {
-            match opcode - $first + 1 {
-                $($n => Some(($s0::<T, $n>, $s1::<T, $n>)),)*
-                _ => unreachable!(),
-            }
-        };
-    }
+// `next_s1!` and `spill_any` hard-code the section size.
+const _: () = assert!(SECTION == 2048);
 
-    let handlers: Option<(TailInstrFn<T>, TailInstrFn<T>)> = match opcode {
-        op::ADD => Some((add_s0::<T>, add_s1::<T>)),
-        op::SUB => Some((sub_s0::<T>, sub_s1::<T>)),
-        op::LT => Some((lt_s0::<T>, lt_s1::<T>)),
-        op::GT => Some((gt_s0::<T>, gt_s1::<T>)),
-        op::SLT => Some((slt_s0::<T>, slt_s1::<T>)),
-        op::SGT => Some((sgt_s0::<T>, sgt_s1::<T>)),
-        op::EQ => Some((eq_s0::<T>, eq_s1::<T>)),
-        op::ISZERO => Some((iszero_s0::<T>, iszero_s1::<T>)),
-        op::AND => Some((and_s0::<T>, and_s1::<T>)),
-        op::OR => Some((or_s0::<T>, or_s1::<T>)),
-        op::XOR => Some((xor_s0::<T>, xor_s1::<T>)),
-        op::NOT => Some((not_s0::<T>, not_s1::<T>)),
-        op::SHL => Some((shl_s0::<T>, shl_s1::<T>)),
-        op::SHR => Some((shr_s0::<T>, shr_s1::<T>)),
-        op::CALLDATALOAD => Some((calldataload_s0::<T>, calldataload_s1::<T>)),
-        op::CALLDATASIZE => Some((calldatasize_s0::<T>, calldatasize_s1::<T>)),
-        op::POP => Some((pop_s0::<T>, pop_s1::<T>)),
-        op::MLOAD => Some((mload_s0::<T>, mload_s1::<T>)),
-        op::MSTORE => Some((mstore_s0::<T>, mstore_s1::<T>)),
-        op::JUMP => Some((jump_s0::<T>, jump_s1::<T>)),
-        op::JUMPI => Some((jumpi_s0::<T>, jumpi_s1::<T>)),
-        op::GAS => Some((gas_s0::<T>, gas_s1::<T>)),
-        op::JUMPDEST => Some((jumpdest_s0::<T>, jumpdest_s1::<T>)),
-        op::PUSH0 => Some((push0_s0::<T>, push0_s1::<T>)),
-        op::PUSH1..=op::PUSH32 => family!(
-            push_s0, push_s1, op::PUSH1,
-            1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
-        ),
-        op::DUP1..=op::DUP16 => {
-            family!(dup_s0, dup_s1, op::DUP1, 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+/// Returns a table that runs every opcode as `INVALID`.
+pub(in crate::interpreter) const fn new_table<
+    T: EvmTypesHost,
+    C: EvmConfig<T>,
+    M: InspectMode<T>,
+>() -> TailInstrTable<T> {
+    let invalid = dispatch::<T, C, M, { op::INVALID }> as TailInstrFn<T>;
+    TailInstrTable { rust: [invalid; 256], s0: [invalid; 256], s1: [spill_any::<T>; 256] }
+}
+
+/// Sets the entries of `OP` to its instruction in `C`. The hand-written handlers run it when `C`
+/// has the base instruction and static gas for it, and nothing inspects it.
+pub(in crate::interpreter) const fn set_entry<
+    T: EvmTypesHost,
+    C: EvmConfig<T>,
+    M: InspectMode<T>,
+    const OP: u8,
+>(
+    table: &mut TailInstrTable<T>,
+) {
+    let config = C::OPCODE_CONFIG;
+    let base = SelectorOpcodeConfig::<T, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG
+        [config.origin_spec() as usize];
+    let rust = dispatch::<T, C, M, OP> as TailInstrFn<T>;
+    let (s0, s1) = match handlers::<T, OP>() {
+        Some(handlers)
+            if !M::INSPECT
+                && !config.is_overridden(base, OP)
+                && config.static_gas(OP) == static_gas(OP) =>
+        {
+            handlers
         }
-        op::SWAP1..=op::SWAP16 => {
-            family!(swap_s0, swap_s1, op::SWAP1, 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
-        }
-        _ => None,
+        _ => (rust, spill::<T, OP> as TailInstrFn<T>),
     };
-    match handlers {
-        Some((s0, s1)) => Some((s0, s1, static_gas(opcode))),
-        None => None,
-    }
+    table.rust[OP as usize] = rust;
+    table.s0[OP as usize] = s0;
+    table.s1[OP as usize] = s1;
+}
+
+/// Copies the entries of `op` from `src` to `dst`.
+pub(in crate::interpreter) const fn copy_entry<T: EvmTypesHost>(
+    dst: &mut TailInstrTable<T>,
+    src: &TailInstrTable<T>,
+    op: u8,
+) {
+    let op = op as usize;
+    dst.rust[op] = src.rust[op];
+    dst.s0[op] = src.s0[op];
+    dst.s1[op] = src.s1[op];
+}
+
+/// Returns the s0 and s1 handlers of `OP`, if it has hand-written ones.
+const fn handlers<T: EvmTypesHost, const OP: u8>() -> Option<(TailInstrFn<T>, TailInstrFn<T>)> {
+    Some(match OP {
+        op::ADD => (add_s0::<T, OP>, add_s1::<T, OP>),
+        op::SUB => (sub_s0::<T, OP>, sub_s1::<T, OP>),
+        op::LT => (lt_s0::<T, OP>, lt_s1::<T, OP>),
+        op::GT => (gt_s0::<T, OP>, gt_s1::<T, OP>),
+        op::SLT => (slt_s0::<T, OP>, slt_s1::<T, OP>),
+        op::SGT => (sgt_s0::<T, OP>, sgt_s1::<T, OP>),
+        op::EQ => (eq_s0::<T, OP>, eq_s1::<T, OP>),
+        op::ISZERO => (iszero_s0::<T, OP>, iszero_s1::<T, OP>),
+        op::AND => (and_s0::<T, OP>, and_s1::<T, OP>),
+        op::OR => (or_s0::<T, OP>, or_s1::<T, OP>),
+        op::XOR => (xor_s0::<T, OP>, xor_s1::<T, OP>),
+        op::NOT => (not_s0::<T, OP>, not_s1::<T, OP>),
+        op::SHL => (shl_s0::<T, OP>, shl_s1::<T, OP>),
+        op::SHR => (shr_s0::<T, OP>, shr_s1::<T, OP>),
+        op::CALLDATALOAD => (calldataload_s0::<T, OP>, calldataload_s1::<T, OP>),
+        op::CALLDATASIZE => (calldatasize_s0::<T, OP>, calldatasize_s1::<T, OP>),
+        op::POP => (pop_s0::<T, OP>, pop_s1::<T, OP>),
+        op::MLOAD => (mload_s0::<T, OP>, mload_s1::<T, OP>),
+        op::MSTORE => (mstore_s0::<T, OP>, mstore_s1::<T, OP>),
+        op::JUMP => (jump_s0::<T, OP>, jump_s1::<T, OP>),
+        op::JUMPI => (jumpi_s0::<T, OP>, jumpi_s1::<T, OP>),
+        op::GAS => (gas_s0::<T, OP>, gas_s1::<T, OP>),
+        op::JUMPDEST => (jumpdest_s0::<T, OP>, jumpdest_s1::<T, OP>),
+        op::PUSH0 => (push0_s0::<T, OP>, push0_s1::<T, OP>),
+        op::PUSH1..=op::PUSH32 => (push_s0::<T, OP>, push_s1::<T, OP>),
+        op::DUP1..=op::DUP16 => (dup_s0::<T, OP>, dup_s1::<T, OP>),
+        op::SWAP1..=op::SWAP16 => (swap_s0::<T, OP>, swap_s1::<T, OP>),
+        _ => return None,
+    })
 }
 
 /// Returns the static gas the handler of `opcode` charges.
 const fn static_gas(opcode: u8) -> u16 {
-    match opcode {
-        op::JUMPDEST => 1,
-        op::CALLDATASIZE | op::POP | op::GAS | op::PUSH0 => 2,
-        op::JUMP => 8,
-        op::JUMPI => 10,
-        _ => 3,
-    }
+    (match opcode {
+        op::JUMPDEST => gas::JUMPDEST,
+        op::CALLDATASIZE | op::POP | op::GAS | op::PUSH0 => gas::BASE,
+        op::JUMP => gas::MID,
+        op::JUMPI => gas::HIGH,
+        _ => gas::VERYLOW,
+    }) as u16
 }
 
 /// Returns the distance from the s0 section back to the Rust handler of `opcode`.
@@ -102,17 +163,14 @@ const fn rust(opcode: u8) -> usize {
     SECTION - opcode as usize * size_of::<usize>()
 }
 
-/// Returns the offset of the word that holds `value` in `words`, a value's layout. Fails to compile
-/// unless exactly one word holds it and the others hold zero or `other`.
-const fn word_offset<const N: usize>(words: [usize; N], value: usize, other: usize) -> usize {
+/// Returns the offset of the only word of `words`, a value's layout, that holds `value`.
+const fn word_offset<const N: usize>(words: [usize; N], value: usize) -> usize {
     let mut found = None;
     let mut i = 0;
     while i < N {
         if words[i] == value {
             assert!(found.is_none());
             found = Some(i);
-        } else {
-            assert!(words[i] == 0 || words[i] == other);
         }
         i += 1;
     }
@@ -121,25 +179,21 @@ const fn word_offset<const N: usize>(words: [usize; N], value: usize, other: usi
 
 /// Offset of the pointer in a `Vec<u8>`, whose layout std does not specify. An empty vector holds
 /// a dangling pointer of address 1 and zero capacity and length.
-const VEC_PTR: usize = word_offset::<3>(
+const VEC_PTR: usize = word_offset(
     // SAFETY: A vector is three words, which hold no pointer with provenance when it is empty.
     unsafe { core::mem::transmute::<Vec<u8>, [usize; 3]>(Vec::new()) },
     1,
-    0,
 );
 
-/// A slice of length 7 at a dangling address of 1.
-const SLICE: *const [u8] = ptr::slice_from_raw_parts(ptr::dangling::<u8>(), 7);
-
-/// Offset of the pointer in a `&[u8]`, whose layout Rust does not specify.
+/// The layout of a slice of length 7 at a dangling address of 1, whose order Rust does not
+/// specify.
 // SAFETY: A slice pointer is two words, and this one has no provenance.
-const SLICE_PTR: usize =
-    word_offset::<2>(unsafe { core::mem::transmute::<*const [u8], [usize; 2]>(SLICE) }, 1, 7);
-
-/// Offset of the length in a `&[u8]`.
-// SAFETY: As above.
-const SLICE_LEN: usize =
-    word_offset::<2>(unsafe { core::mem::transmute::<*const [u8], [usize; 2]>(SLICE) }, 7, 1);
+const SLICE: [usize; 2] = unsafe {
+    core::mem::transmute::<*const [u8], [usize; 2]>(ptr::slice_from_raw_parts(
+        ptr::dangling::<u8>(),
+        7,
+    ))
+};
 
 /// Offsets of the interpreter fields that the handlers read.
 struct Offsets<T>(PhantomData<T>);
@@ -149,9 +203,11 @@ impl<T: EvmTypesHost> Offsets<T> {
         offset_of!(Interpreter<'static, 'static, T>, memory) + Memory::DATA_OFFSET + VEC_PTR;
     const MEMORY_WORDS: usize =
         offset_of!(Interpreter<'static, 'static, T>, gas) + Gas::MEMORY_WORDS_OFFSET;
-    const INPUT: usize = Interpreter::<'static, 'static, T>::input_offset() + SLICE_PTR;
-    const INPUT_LEN: usize = Interpreter::<'static, 'static, T>::input_offset() + SLICE_LEN;
-    const VIEW: usize = Interpreter::<'static, 'static, T>::bytecode_ref_offset();
+    const INPUT: usize =
+        offset_of!(Interpreter<'static, 'static, T>, input) + word_offset(SLICE, 1);
+    const INPUT_LEN: usize =
+        offset_of!(Interpreter<'static, 'static, T>, input) + word_offset(SLICE, 7);
+    const VIEW: usize = Interpreter::<'static, 'static, T>::BYTECODE_REF_OFFSET;
     const CODE: usize = Self::VIEW + BytecodeRef::BASE_OFFSET;
     const JUMP_TABLE: usize =
         Self::VIEW + BytecodeRef::JUMP_TABLE_OFFSET + JumpTableRef::BASE_OFFSET;
@@ -159,24 +215,26 @@ impl<T: EvmTypesHost> Offsets<T> {
         Self::VIEW + BytecodeRef::JUMP_TABLE_OFFSET + JumpTableRef::BIT_LEN_OFFSET;
 }
 
-/// Defines a handler with the signature of the Rust handlers.
+/// Defines a handler of `OP` with the signature of the Rust handlers.
 macro_rules! handler {
-    (
-        $(#[$attr:meta])*
-        $name:ident $(<const $c:ident: $ct:ty>)? [$align:literal] { $($asm:expr),* $(,)? }
-        $(, $k:ident = $v:expr)* $(,)?
-    ) => {
-        $(#[$attr])*
+    ($name:ident { $($asm:expr),* $(,)? } $(, $k:ident = $v:expr)* $(,)?) => {
         #[unsafe(naked)]
-        #[rustc_align($align)]
-        pub(super) extern "rust-preserve-none" fn $name<T: EvmTypesHost $(, const $c: $ct)?>(
+        #[rustc_align(64)]
+        extern "rust-preserve-none" fn $name<T: EvmTypesHost, const OP: u8>(
             _pc: Pc,
             _stack: RawStack<'_>,
             _remaining_gas: RemainingGas,
             _state: &mut InterpreterState<'_, '_, T>,
             _instructions: *const (),
         ) {
-            naked_asm!(".cfi_startproc", $($asm,)* ".cfi_endproc", $($k = const $v,)*)
+            naked_asm!(
+                ".cfi_startproc",
+                $($asm,)*
+                ".cfi_endproc",
+                gas = const static_gas(OP),
+                rust = const rust(OP),
+                $($k = const $v,)*
+            )
         }
     };
 }
@@ -206,8 +264,16 @@ macro_rules! next_s1 {
             "add r12, ",
             $k,
             "\n",
-            "jmp qword ptr [rsi + 8 * rax + {section}]",
+            "jmp qword ptr [rsi + 8 * rax + 2048]",
         )
+    };
+}
+
+/// Dispatches the instruction at the program counter, in s0.
+macro_rules! dispatch_s0 {
+    () => {
+        "movzx eax, byte ptr [r12]
+        jmp qword ptr [rsi + 8 * rax]"
     };
 }
 
@@ -231,13 +297,19 @@ macro_rules! fill {
     };
 }
 
+/// Sets the high limbs of the top word to zero.
+macro_rules! zero_high {
+    () => {
+        "xor r9d, r9d
+        xor r10d, r10d
+        xor r11d, r11d"
+    };
+}
+
 /// Sets the top word to zero.
 macro_rules! zero {
     () => {
-        "xor r8d, r8d
-        xor r9d, r9d
-        xor r10d, r10d
-        xor r11d, r11d"
+        concat!("xor r8d, r8d\n", zero_high!())
     };
 }
 
@@ -266,86 +338,88 @@ macro_rules! charge {
     };
 }
 
-/// Defines the s0 and s1 handlers of a binary operation that combines the top word with the next
-/// limb by limb, the top word being the left operand.
-macro_rules! binary {
-    ($s0:ident, $s1:ident, $op:expr, $i0:literal, $i1:literal, $i2:literal, $i3:literal) => {
-        handler!($s0 [64] {
+/// Defines the s0 and s1 handlers of an instruction that reads the top `$depth` words. Both check
+/// that the stack holds them, s0 loads the top word into registers, and both run `$body`, which
+/// ends in a dispatch.
+macro_rules! consume {
+    ($s0:ident, $s1:ident, $depth:literal, [$($k:ident = $v:expr),*], $($body:expr),+ $(,)?) => {
+        handler!($s0 {
             charge!(),
-            "cmp r14, 64",
+            "cmp r14, 32 * {depth}",
             "jb 2f",
             fill!(),
-            binary!(@body $i0, $i1, $i2, $i3),
-            next_s1!(1),
+            $($body,)+
             slow_s0!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION);
+        }, depth = $depth $(, $k = $v)*);
 
-        handler!($s1 [64] {
+        handler!($s1 {
             charge!(),
-            "cmp r14, 64",
+            ".if {depth} > 1",
+            "cmp r14, 32 * {depth}",
             "jb 2f",
-            binary!(@body $i0, $i1, $i2, $i3),
-            next_s1!(1),
+            ".endif",
+            $($body,)+
             slow_s1!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION);
+        }, depth = $depth $(, $k = $v)*);
     };
-    (@body $i0:literal, $i1:literal, $i2:literal, $i3:literal) => {
+}
+
+/// Defines the s0 and s1 handlers of an instruction that pushes a word: `$value` sets the new top
+/// word, and the handlers dispatch the instruction `$next` bytes on in s1. s1 writes the old top
+/// word back first.
+macro_rules! produce {
+    ($s0:ident, $s1:ident, $next:expr, [$($k:ident = $v:expr),*], $($value:expr),+ $(,)?) => {
+        handler!($s0 {
+            charge!(),
+            "cmp r14, {limit}",
+            "jae 2f",
+            $($value,)+
+            "add r14, 32",
+            next_s1!($next),
+            slow_s0!(),
+        }, limit = STACK_LIMIT * 32 $(, $k = $v)*);
+
+        handler!($s1 {
+            charge!(),
+            "cmp r14, {limit}",
+            "jae 2f",
+            spill!(),
+            $($value,)+
+            "add r14, 32",
+            next_s1!($next),
+            slow_s1!(),
+        }, limit = STACK_LIMIT * 32 $(, $k = $v)*);
+    };
+}
+
+/// Combines the top word with the next limb by limb, the top word being the left operand, and
+/// pops the next word.
+macro_rules! limbs {
+    ($i0:literal, $i1:literal, $i2:literal, $i3:literal) => {
         concat!(
-            $i0, " r8, qword ptr [r13 + r14 - 64]\n",
-            $i1, " r9, qword ptr [r13 + r14 - 56]\n",
-            $i2, " r10, qword ptr [r13 + r14 - 48]\n",
-            $i3, " r11, qword ptr [r13 + r14 - 40]\n",
+            $i0,
+            " r8, qword ptr [r13 + r14 - 64]\n",
+            $i1,
+            " r9, qword ptr [r13 + r14 - 56]\n",
+            $i2,
+            " r10, qword ptr [r13 + r14 - 48]\n",
+            $i3,
+            " r11, qword ptr [r13 + r14 - 40]\n",
             "sub r14, 32",
         )
     };
 }
 
-binary!(add_s0, add_s1, op::ADD, "add", "adc", "adc", "adc");
-binary!(sub_s0, sub_s1, op::SUB, "sub", "sbb", "sbb", "sbb");
-binary!(and_s0, and_s1, op::AND, "and", "and", "and", "and");
-binary!(or_s0, or_s1, op::OR, "or", "or", "or", "or");
-binary!(xor_s0, xor_s1, op::XOR, "xor", "xor", "xor", "xor");
+consume!(add_s0, add_s1, 2, [], limbs!("add", "adc", "adc", "adc"), next_s1!(1));
+consume!(sub_s0, sub_s1, 2, [], limbs!("sub", "sbb", "sbb", "sbb"), next_s1!(1));
+consume!(and_s0, and_s1, 2, [], limbs!("and", "and", "and", "and"), next_s1!(1));
+consume!(or_s0, or_s1, 2, [], limbs!("or", "or", "or", "or"), next_s1!(1));
+consume!(xor_s0, xor_s1, 2, [], limbs!("xor", "xor", "xor", "xor"), next_s1!(1));
 
-/// Sets the top word to the flag condition `$cc` and pops the next word.
+/// Sets the top word to the flag condition `$cc`.
 macro_rules! set_bool {
     ($cc:literal) => {
-        concat!(
-            "set",
-            $cc,
-            " al\n",
-            "movzx r8d, al\n",
-            "xor r9d, r9d\n",
-            "xor r10d, r10d\n",
-            "xor r11d, r11d\n",
-            "sub r14, 32",
-        )
-    };
-}
-
-/// Defines the s0 and s1 handlers of a comparison: `$body` sets the flags from the top word and
-/// the next one, and `$cc` is the condition that makes the result 1.
-macro_rules! compare {
-    ($s0:ident, $s1:ident, $op:expr, $cc:literal, $body:expr) => {
-        handler!($s0 [64] {
-            charge!(),
-            "cmp r14, 64",
-            "jb 2f",
-            fill!(),
-            $body,
-            set_bool!($cc),
-            next_s1!(1),
-            slow_s0!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION);
-
-        handler!($s1 [64] {
-            charge!(),
-            "cmp r14, 64",
-            "jb 2f",
-            $body,
-            set_bool!($cc),
-            next_s1!(1),
-            slow_s1!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION);
+        concat!("set", $cc, " al\n", "movzx r8d, al\n", zero_high!())
     };
 }
 
@@ -373,14 +447,21 @@ macro_rules! next_minus_top {
     };
 }
 
-compare!(lt_s0, lt_s1, op::LT, "b", top_minus_next!());
-compare!(gt_s0, gt_s1, op::GT, "b", next_minus_top!());
-compare!(slt_s0, slt_s1, op::SLT, "l", top_minus_next!());
-compare!(sgt_s0, sgt_s1, op::SGT, "l", next_minus_top!());
+/// Compares the next word with the top word, the comparison being true when it leaves `$cc` set,
+/// and replaces both with the result.
+macro_rules! compare {
+    ($s0:ident, $s1:ident, $cc:literal, $flags:expr) => {
+        consume!($s0, $s1, 2, [], $flags, set_bool!($cc), "sub r14, 32", next_s1!(1));
+    };
+}
+
+compare!(lt_s0, lt_s1, "b", top_minus_next!());
+compare!(gt_s0, gt_s1, "b", next_minus_top!());
+compare!(slt_s0, slt_s1, "l", top_minus_next!());
+compare!(sgt_s0, sgt_s1, "l", next_minus_top!());
 compare!(
     eq_s0,
     eq_s1,
-    op::EQ,
     "e",
     "xor r8, qword ptr [r13 + r14 - 64]
     xor r9, qword ptr [r13 + r14 - 56]
@@ -391,97 +472,56 @@ compare!(
     or r8, r10"
 );
 
-/// Sets the top word to whether it is zero.
-macro_rules! iszero {
-    () => {
-        "or r8, r9
-        or r10, r11
-        or r8, r10
-        sete al
-        movzx r8d, al
-        xor r9d, r9d
-        xor r10d, r10d
-        xor r11d, r11d"
-    };
-}
-
-handler!(iszero_s0 [64] {
-    charge!(),
-    "test r14, r14",
-    "jz 2f",
-    fill!(),
-    iszero!(),
+consume!(
+    iszero_s0,
+    iszero_s1,
+    1,
+    [],
+    "or r8, r9
+    or r10, r11
+    or r8, r10",
+    set_bool!("e"),
     next_s1!(1),
-    slow_s0!(),
-}, gas = static_gas(op::ISZERO), rust = rust(op::ISZERO), section = SECTION);
+);
 
-handler!(iszero_s1 [64] {
-    charge!(),
-    iszero!(),
-    next_s1!(1),
-    slow_s1!(),
-}, gas = static_gas(op::ISZERO), rust = rust(op::ISZERO), section = SECTION);
-
-/// Defines the s0 and s1 handlers of a shift of the next word by the top word: `$words` moves the
-/// limbs in `r8` to `r11` by 128 bits when `ZF` is clear and then by 64 bits, with `rdx` zero, and
-/// `$bits` shifts them by `cl`.
+/// Shifts the next word by the top word and pops the top word: `$words` moves the limbs in `r8`
+/// to `r11` by 128 bits when `ZF` is clear and then by 64 bits, with `rdx` zero, and `$bits`
+/// shifts them by `cl`. A shift of 256 or more sets the result to zero at label 3.
 macro_rules! shift {
-    ($s0:ident, $s1:ident, $op:expr, $words:expr, $bits:expr) => {
-        handler!($s0 [64] {
-            charge!(),
-            "cmp r14, 64",
-            "jb 2f",
-            "mov rax, qword ptr [r13 + r14 - 24]",
-            "or rax, qword ptr [r13 + r14 - 16]",
-            "or rax, qword ptr [r13 + r14 - 8]",
-            "jnz 3f",
-            "mov rcx, qword ptr [r13 + r14 - 32]",
-            "cmp rcx, 256",
-            "jae 3f",
-            shift!(@body $words, $bits),
-            slow_s0!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION);
-
-        handler!($s1 [64] {
-            charge!(),
-            "cmp r14, 64",
-            "jb 2f",
-            "mov rax, r9",
-            "or rax, r10",
-            "or rax, r11",
-            "jnz 3f",
-            "mov rcx, r8",
-            "cmp rcx, 256",
-            "jae 3f",
-            shift!(@body $words, $bits),
-            slow_s1!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION);
-    };
-    // Shifts by `rcx` below 256, or sets the result to zero at label 3.
-    (@body $words:expr, $bits:expr) => {
-        concat!(
-            "mov r8, qword ptr [r13 + r14 - 64]
+    ($s0:ident, $s1:ident, $words:expr, $bits:expr) => {
+        consume!(
+            $s0,
+            $s1,
+            2,
+            [],
+            "mov rax, r9
+            or rax, r10
+            or rax, r11
+            jnz 3f
+            mov rcx, r8
+            cmp rcx, 256
+            jae 3f
+            mov r8, qword ptr [r13 + r14 - 64]
             mov r9, qword ptr [r13 + r14 - 56]
             mov r10, qword ptr [r13 + r14 - 48]
             mov r11, qword ptr [r13 + r14 - 40]
             xor edx, edx
-            test cl, 128\n",
-            $words, "\n",
-            $bits, "\n",
-            "sub r14, 32\n",
-            next_s1!(1), "\n",
-            "3:\n",
-            zero!(), "\n",
-            "sub r14, 32\n",
+            test cl, 128",
+            $words,
+            $bits,
+            "sub r14, 32",
             next_s1!(1),
-        )
+            "3:",
+            zero!(),
+            "sub r14, 32",
+            next_s1!(1),
+        );
     };
 }
 
 shift!(
     shl_s0,
     shl_s1,
-    op::SHL,
     "cmovnz r11, r9
     cmovnz r10, r8
     cmovnz r9, rdx
@@ -500,7 +540,6 @@ shift!(
 shift!(
     shr_s0,
     shr_s1,
-    op::SHR,
     "cmovnz r8, r10
     cmovnz r9, r11
     cmovnz r10, rdx
@@ -516,60 +555,55 @@ shift!(
     shr r11, cl"
 );
 
-/// Inverts the top word.
-macro_rules! not {
+consume!(
+    not_s0,
+    not_s1,
+    1,
+    [],
+    "not r8
+    not r9
+    not r10
+    not r11",
+    next_s1!(1),
+);
+
+handler!(pop_s0 {
+    charge!(),
+    "test r14, r14",
+    "jz 2f",
+    "sub r14, 32",
+    next_s0!(1),
+    slow_s0!(),
+});
+
+handler!(pop_s1 {
+    charge!(),
+    "sub r14, 32",
+    next_s0!(1),
+    slow_s1!(),
+});
+
+handler!(jumpdest_s0 {
+    charge!(),
+    next_s0!(1),
+    slow_s0!(),
+});
+
+handler!(jumpdest_s1 {
+    charge!(),
+    next_s1!(1),
+    slow_s1!(),
+});
+
+/// Checks that the high limbs of the top word are zero.
+macro_rules! check_low {
     () => {
-        "not r8
-        not r9
-        not r10
-        not r11"
+        "mov rax, r9
+        or rax, r10
+        or rax, r11
+        jnz 2f"
     };
 }
-
-handler!(not_s0 [64] {
-    charge!(),
-    "test r14, r14",
-    "jz 2f",
-    fill!(),
-    not!(),
-    next_s1!(1),
-    slow_s0!(),
-}, gas = static_gas(op::NOT), rust = rust(op::NOT), section = SECTION);
-
-handler!(not_s1 [64] {
-    charge!(),
-    not!(),
-    next_s1!(1),
-    slow_s1!(),
-}, gas = static_gas(op::NOT), rust = rust(op::NOT), section = SECTION);
-
-handler!(pop_s0 [64] {
-    charge!(),
-    "test r14, r14",
-    "jz 2f",
-    "sub r14, 32",
-    next_s0!(1),
-    slow_s0!(),
-}, gas = static_gas(op::POP), rust = rust(op::POP));
-
-handler!(pop_s1 [64] {
-    charge!(),
-    "sub r14, 32",
-    next_s0!(1),
-    slow_s1!(),
-}, gas = static_gas(op::POP), rust = rust(op::POP));
-
-handler!(jumpdest_s0 [64] {
-    charge!(),
-    next_s0!(1),
-    slow_s0!(),
-}, gas = static_gas(op::JUMPDEST), rust = rust(op::JUMPDEST));
-
-handler!(jumpdest_s1 [64] {
-    charge!(),
-    next_s1!(1),
-    slow_s1!(),
-}, gas = static_gas(op::JUMPDEST), rust = rust(op::JUMPDEST), section = SECTION);
 
 /// Checks that the low limb of the jump target in `r8` is a jump destination, and points the
 /// program counter at it. The caller checks the other limbs.
@@ -590,101 +624,44 @@ macro_rules! jump_to_r8 {
     };
 }
 
-/// Checks that the high limbs of the top word in memory are zero, and loads its low limb into
-/// `r8`.
-macro_rules! load_target {
-    () => {
-        "mov rax, qword ptr [r13 + r14 - 24]
-        or rax, qword ptr [r13 + r14 - 16]
-        or rax, qword ptr [r13 + r14 - 8]
-        jnz 2f
-        mov r8, qword ptr [r13 + r14 - 32]"
-    };
-}
-
-/// Checks that the high limbs of the top word in registers are zero.
-macro_rules! check_target {
-    () => {
-        "mov rax, r9
-        or rax, r10
-        or rax, r11
-        jnz 2f"
-    };
-}
-
-/// Sets the flags from whether the second word is zero.
-macro_rules! test_cond {
-    () => {
-        "mov rax, qword ptr [r13 + r14 - 64]
-        or rax, qword ptr [r13 + r14 - 56]
-        or rax, qword ptr [r13 + r14 - 48]
-        or rax, qword ptr [r13 + r14 - 40]"
-    };
-}
-
-/// Dispatches the instruction at the program counter, in s0.
-macro_rules! jump_s0 {
-    () => {
-        "movzx eax, byte ptr [r12]
-        jmp qword ptr [rsi + 8 * rax]"
-    };
-}
-
-handler!(jump_s0 [64] {
-    charge!(),
-    "test r14, r14",
-    "jz 2f",
-    load_target!(),
+consume!(
+    jump_s0,
+    jump_s1,
+    1,
+    [
+        code = Offsets::<T>::CODE,
+        jump_table = Offsets::<T>::JUMP_TABLE,
+        bit_len = Offsets::<T>::BIT_LEN
+    ],
+    check_low!(),
     jump_to_r8!(),
     "sub r14, 32",
-    jump_s0!(),
-    slow_s0!(),
-}, gas = static_gas(op::JUMP), rust = rust(op::JUMP), code = Offsets::<T>::CODE,
-    jump_table = Offsets::<T>::JUMP_TABLE, bit_len = Offsets::<T>::BIT_LEN);
+    dispatch_s0!(),
+);
 
-handler!(jump_s1 [64] {
-    charge!(),
-    check_target!(),
-    jump_to_r8!(),
-    "sub r14, 32",
-    jump_s0!(),
-    slow_s1!(),
-}, gas = static_gas(op::JUMP), rust = rust(op::JUMP), code = Offsets::<T>::CODE,
-    jump_table = Offsets::<T>::JUMP_TABLE, bit_len = Offsets::<T>::BIT_LEN);
-
-handler!(jumpi_s0 [64] {
-    charge!(),
-    "cmp r14, 64",
-    "jb 2f",
-    test_cond!(),
-    "jz 3f",
-    load_target!(),
+consume!(
+    jumpi_s0,
+    jumpi_s1,
+    2,
+    [
+        code = Offsets::<T>::CODE,
+        jump_table = Offsets::<T>::JUMP_TABLE,
+        bit_len = Offsets::<T>::BIT_LEN
+    ],
+    // Whether the condition is zero.
+    "mov rax, qword ptr [r13 + r14 - 64]
+    or rax, qword ptr [r13 + r14 - 56]
+    or rax, qword ptr [r13 + r14 - 48]
+    or rax, qword ptr [r13 + r14 - 40]
+    jz 3f",
+    check_low!(),
     jump_to_r8!(),
     "sub r14, 64",
-    jump_s0!(),
+    dispatch_s0!(),
     "3:",
     "sub r14, 64",
     next_s0!(1),
-    slow_s0!(),
-}, gas = static_gas(op::JUMPI), rust = rust(op::JUMPI), code = Offsets::<T>::CODE,
-    jump_table = Offsets::<T>::JUMP_TABLE, bit_len = Offsets::<T>::BIT_LEN);
-
-handler!(jumpi_s1 [64] {
-    charge!(),
-    "cmp r14, 64",
-    "jb 2f",
-    test_cond!(),
-    "jz 3f",
-    check_target!(),
-    jump_to_r8!(),
-    "sub r14, 64",
-    jump_s0!(),
-    "3:",
-    "sub r14, 64",
-    next_s0!(1),
-    slow_s1!(),
-}, gas = static_gas(op::JUMPI), rust = rust(op::JUMPI), code = Offsets::<T>::CODE,
-    jump_table = Offsets::<T>::JUMP_TABLE, bit_len = Offsets::<T>::BIT_LEN);
+);
 
 /// Checks that `r8` to `r8 + 32` is in the memory the frame paid for, and loads the memory
 /// pointer into `rcx`.
@@ -715,171 +692,68 @@ macro_rules! load_be_word {
     };
 }
 
-/// Stores the second word big-endian at `rcx + r8` and pops both words.
-macro_rules! store_be_word {
-    () => {
-        "mov rax, qword ptr [r13 + r14 - 40]
-        bswap rax
-        mov qword ptr [rcx + r8], rax
-        mov rax, qword ptr [r13 + r14 - 48]
-        bswap rax
-        mov qword ptr [rcx + r8 + 8], rax
-        mov rax, qword ptr [r13 + r14 - 56]
-        bswap rax
-        mov qword ptr [rcx + r8 + 16], rax
-        mov rax, qword ptr [r13 + r14 - 64]
-        bswap rax
-        mov qword ptr [rcx + r8 + 24], rax
-        sub r14, 64"
-    };
-}
-
-handler!(mload_s0 [64] {
-    charge!(),
-    "test r14, r14",
-    "jz 2f",
-    load_target!(),
+consume!(
+    mload_s0,
+    mload_s1,
+    1,
+    [memory = Offsets::<T>::MEMORY, memory_words = Offsets::<T>::MEMORY_WORDS],
+    check_low!(),
     memory_word!(),
     load_be_word!(),
     next_s1!(1),
-    slow_s0!(),
-}, gas = static_gas(op::MLOAD), rust = rust(op::MLOAD), section = SECTION,
-    memory = Offsets::<T>::MEMORY, memory_words = Offsets::<T>::MEMORY_WORDS);
+);
 
-handler!(mload_s1 [64] {
-    charge!(),
-    check_target!(),
+consume!(
+    mstore_s0,
+    mstore_s1,
+    2,
+    [memory = Offsets::<T>::MEMORY, memory_words = Offsets::<T>::MEMORY_WORDS],
+    check_low!(),
     memory_word!(),
-    load_be_word!(),
-    next_s1!(1),
-    slow_s1!(),
-}, gas = static_gas(op::MLOAD), rust = rust(op::MLOAD), section = SECTION,
-    memory = Offsets::<T>::MEMORY, memory_words = Offsets::<T>::MEMORY_WORDS);
-
-handler!(mstore_s0 [64] {
-    charge!(),
-    "cmp r14, 64",
-    "jb 2f",
-    load_target!(),
-    memory_word!(),
-    store_be_word!(),
+    // Stores the second word big-endian at `rcx + r8` and pops both words.
+    "mov rax, qword ptr [r13 + r14 - 40]
+    bswap rax
+    mov qword ptr [rcx + r8], rax
+    mov rax, qword ptr [r13 + r14 - 48]
+    bswap rax
+    mov qword ptr [rcx + r8 + 8], rax
+    mov rax, qword ptr [r13 + r14 - 56]
+    bswap rax
+    mov qword ptr [rcx + r8 + 16], rax
+    mov rax, qword ptr [r13 + r14 - 64]
+    bswap rax
+    mov qword ptr [rcx + r8 + 24], rax
+    sub r14, 64",
     next_s0!(1),
-    slow_s0!(),
-}, gas = static_gas(op::MSTORE), rust = rust(op::MSTORE),
-    memory = Offsets::<T>::MEMORY, memory_words = Offsets::<T>::MEMORY_WORDS);
+);
 
-handler!(mstore_s1 [64] {
-    charge!(),
-    "cmp r14, 64",
-    "jb 2f",
-    check_target!(),
-    memory_word!(),
-    store_be_word!(),
-    next_s0!(1),
-    slow_s1!(),
-}, gas = static_gas(op::MSTORE), rust = rust(op::MSTORE),
-    memory = Offsets::<T>::MEMORY, memory_words = Offsets::<T>::MEMORY_WORDS);
-
-/// Checks that `r8` to `r8 + 32` is in the input, and loads the input pointer into `rcx`.
-macro_rules! input_word {
-    () => {
-        "mov rax, r8
-        add rax, 32
-        jc 2f
-        cmp rax, qword ptr [rdi + {input_len}]
-        ja 2f
-        mov rcx, qword ptr [rdi + {input}]"
-    };
-}
-
-handler!(calldataload_s0 [64] {
-    charge!(),
-    "test r14, r14",
-    "jz 2f",
-    load_target!(),
-    input_word!(),
+consume!(
+    calldataload_s0,
+    calldataload_s1,
+    1,
+    [input = Offsets::<T>::INPUT, input_len = Offsets::<T>::INPUT_LEN],
+    check_low!(),
+    // Checks that `r8` to `r8 + 32` is in the input.
+    "mov rax, r8
+    add rax, 32
+    jc 2f
+    cmp rax, qword ptr [rdi + {input_len}]
+    ja 2f
+    mov rcx, qword ptr [rdi + {input}]",
     load_be_word!(),
     next_s1!(1),
-    slow_s0!(),
-}, gas = static_gas(op::CALLDATALOAD), rust = rust(op::CALLDATALOAD), section = SECTION,
-    input = Offsets::<T>::INPUT, input_len = Offsets::<T>::INPUT_LEN);
+);
 
-handler!(calldataload_s1 [64] {
-    charge!(),
-    check_target!(),
-    input_word!(),
-    load_be_word!(),
-    next_s1!(1),
-    slow_s1!(),
-}, gas = static_gas(op::CALLDATALOAD), rust = rust(op::CALLDATALOAD), section = SECTION,
-    input = Offsets::<T>::INPUT, input_len = Offsets::<T>::INPUT_LEN);
-
-/// Defines the s0 and s1 handlers of an instruction that pushes `$value`, which sets the low
-/// limb `r8`.
-macro_rules! push_value {
-    ($s0:ident, $s1:ident, $op:expr, $value:expr $(, $k:ident = $v:expr)*) => {
-        handler!($s0 [64] {
-            charge!(),
-            "cmp r14, {limit}",
-            "jae 2f",
-            $value,
-            "xor r9d, r9d",
-            "xor r10d, r10d",
-            "xor r11d, r11d",
-            "add r14, 32",
-            next_s1!(1),
-            slow_s0!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION, limit = STACK_LIMIT * 32
-            $(, $k = $v)*);
-
-        handler!($s1 [64] {
-            charge!(),
-            "cmp r14, {limit}",
-            "jae 2f",
-            spill!(),
-            $value,
-            "xor r9d, r9d",
-            "xor r10d, r10d",
-            "xor r11d, r11d",
-            "add r14, 32",
-            next_s1!(1),
-            slow_s1!(),
-        }, gas = static_gas($op), rust = rust($op), section = SECTION, limit = STACK_LIMIT * 32
-            $(, $k = $v)*);
-    };
-}
-
-push_value!(
+produce!(
     calldatasize_s0,
     calldatasize_s1,
-    op::CALLDATASIZE,
+    1,
+    [input_len = Offsets::<T>::INPUT_LEN],
     "mov r8, qword ptr [rdi + {input_len}]",
-    input_len = Offsets::<T>::INPUT_LEN
+    zero_high!(),
 );
-push_value!(gas_s0, gas_s1, op::GAS, "mov r8, r15");
-
-handler!(push0_s0 [64] {
-    charge!(),
-    "cmp r14, {limit}",
-    "jae 2f",
-    zero!(),
-    "add r14, 32",
-    next_s1!(1),
-    slow_s0!(),
-}, gas = static_gas(op::PUSH0), rust = rust(op::PUSH0), section = SECTION,
-    limit = STACK_LIMIT * 32);
-
-handler!(push0_s1 [64] {
-    charge!(),
-    "cmp r14, {limit}",
-    "jae 2f",
-    spill!(),
-    zero!(),
-    "add r14, 32",
-    next_s1!(1),
-    slow_s1!(),
-}, gas = static_gas(op::PUSH0), rust = rust(op::PUSH0), section = SECTION,
-    limit = STACK_LIMIT * 32);
+produce!(gas_s0, gas_s1, 1, [], "mov r8, r15", zero_high!());
+produce!(push0_s0, push0_s1, 1, [], zero!());
 
 /// Loads the `{n}`-byte big-endian immediate into the top word. Reads only the immediate.
 macro_rules! load_immediate {
@@ -935,28 +809,7 @@ macro_rules! load_immediate {
     };
 }
 
-handler!(push_s0<const N: usize> [64] {
-    charge!(),
-    "cmp r14, {limit}",
-    "jae 2f",
-    load_immediate!(),
-    "add r14, 32",
-    next_s1!("{n} + 1"),
-    slow_s0!(),
-}, gas = static_gas(op::PUSH1), rust = rust(op::PUSH1 + N as u8 - 1), section = SECTION,
-    limit = STACK_LIMIT * 32, n = N);
-
-handler!(push_s1<const N: usize> [64] {
-    charge!(),
-    "cmp r14, {limit}",
-    "jae 2f",
-    spill!(),
-    load_immediate!(),
-    "add r14, 32",
-    next_s1!("{n} + 1"),
-    slow_s1!(),
-}, gas = static_gas(op::PUSH1), rust = rust(op::PUSH1 + N as u8 - 1), section = SECTION,
-    limit = STACK_LIMIT * 32, n = N);
+produce!(push_s0, push_s1, "{n} + 1", [n = OP - op::PUSH1 + 1], load_immediate!());
 
 /// Loads the `{n}`th word from the top, counting the top word as the first, into the top word.
 macro_rules! load_nth {
@@ -968,7 +821,7 @@ macro_rules! load_nth {
     };
 }
 
-handler!(dup_s0<const N: usize> [64] {
+handler!(dup_s0 {
     charge!(),
     "cmp r14, 32 * {n}",
     "jb 2f",
@@ -978,10 +831,9 @@ handler!(dup_s0<const N: usize> [64] {
     "add r14, 32",
     next_s1!(1),
     slow_s0!(),
-}, gas = static_gas(op::DUP1), rust = rust(op::DUP1 + N as u8 - 1), section = SECTION,
-    limit = STACK_LIMIT * 32, n = N);
+}, limit = STACK_LIMIT * 32, n = OP - op::DUP1 + 1);
 
-handler!(dup_s1<const N: usize> [64] {
+handler!(dup_s1 {
     charge!(),
     ".if {n} > 1",
     "cmp r14, 32 * {n}",
@@ -997,10 +849,9 @@ handler!(dup_s1<const N: usize> [64] {
     "add r14, 32",
     next_s1!(1),
     slow_s1!(),
-}, gas = static_gas(op::DUP1), rust = rust(op::DUP1 + N as u8 - 1), section = SECTION,
-    limit = STACK_LIMIT * 32, n = N);
+}, limit = STACK_LIMIT * 32, n = OP - op::DUP1 + 1);
 
-handler!(swap_s0<const N: usize> [64] {
+handler!(swap_s0 {
     charge!(),
     "cmp r14, 32 * {n} + 32",
     "jb 2f",
@@ -1018,9 +869,9 @@ handler!(swap_s0<const N: usize> [64] {
     "mov qword ptr [r13 + r14 - 32 * {n} - 8], rax",
     next_s1!(1),
     slow_s0!(),
-}, gas = static_gas(op::SWAP1), rust = rust(op::SWAP1 + N as u8 - 1), section = SECTION, n = N);
+}, n = OP - op::SWAP1 + 1);
 
-handler!(swap_s1<const N: usize> [64] {
+handler!(swap_s1 {
     charge!(),
     "cmp r14, 32 * {n} + 32",
     "jb 2f",
@@ -1038,13 +889,44 @@ handler!(swap_s1<const N: usize> [64] {
     "mov r11, rax",
     next_s1!(1),
     slow_s1!(),
-}, gas = static_gas(op::SWAP1), rust = rust(op::SWAP1 + N as u8 - 1), section = SECTION, n = N);
+}, n = OP - op::SWAP1 + 1);
 
-handler!(
-    /// The s1 entry of an opcode without hand-written handlers: writes the top word back and runs
-    /// the Rust handler.
-    spill<const OP: u8> [16] {
+/// The s1 entry of a defined opcode without hand-written handlers: writes the top word back and
+/// runs the Rust handler. One copy per opcode gives each indirect jump a single target.
+#[unsafe(naked)]
+#[rustc_align(16)]
+extern "rust-preserve-none" fn spill<T: EvmTypesHost, const OP: u8>(
+    _pc: Pc,
+    _stack: RawStack<'_>,
+    _remaining_gas: RemainingGas,
+    _state: &mut InterpreterState<'_, '_, T>,
+    _instructions: *const (),
+) {
+    naked_asm!(
+        ".cfi_startproc",
         spill!(),
         "jmp qword ptr [rsi - {rust}]",
-    }, rust = rust(OP)
-);
+        ".cfi_endproc",
+        rust = const rust(OP),
+    )
+}
+
+/// The s1 entry of an undefined opcode: writes the top word back and runs the Rust handler of the
+/// opcode at the program counter.
+#[unsafe(naked)]
+#[rustc_align(16)]
+extern "rust-preserve-none" fn spill_any<T: EvmTypesHost>(
+    _pc: Pc,
+    _stack: RawStack<'_>,
+    _remaining_gas: RemainingGas,
+    _state: &mut InterpreterState<'_, '_, T>,
+    _instructions: *const (),
+) {
+    naked_asm!(
+        ".cfi_startproc",
+        spill!(),
+        "movzx eax, byte ptr [r12]",
+        "jmp qword ptr [rsi + 8 * rax - 2048]",
+        ".cfi_endproc",
+    )
+}

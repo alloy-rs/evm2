@@ -943,44 +943,51 @@ mod tests {
     #[test]
     fn sparse_steps_match_full_inspector_at_those_opcodes() {
         let (db, code) = config_test_code();
-        let (expected, expected_logs) = run_evm_uninspected(db.clone(), code.clone(), 1_000_000);
-        let (result, full, _) = run_evm_with_inspector_db(
-            db.clone(),
-            code.clone(),
-            &MessageExt::default(),
-            1_000_000,
-            ConfigInspector::new(OpcodeSet::ALL),
-        );
-        assert_eq!(result, expected);
-        assert_eq!(full.logs, expected_logs);
-
-        for opcodes in [
+        let config_sets = vec![
             vec![op::SLOAD, op::SSTORE, op::CALL, op::CREATE],
             vec![op::SLOAD],
             vec![op::CALL, op::CREATE, op::CREATE2],
             vec![op::POP, op::STOP, op::LOG0],
             vec![op::INVALID],
-        ] {
-            let steps = opcode_set(opcodes);
-            let (result, sparse, _) = run_evm_with_inspector_db(
+        ];
+        // An undefined opcode after a push.
+        let undefined = vec![op::PUSH1, 0, 0x0C];
+        let undefined_sets = vec![vec![0x0C], vec![op::INVALID]];
+        for (code, sets) in [(code, config_sets), (undefined, undefined_sets)] {
+            let (expected, expected_logs) =
+                run_evm_uninspected(db.clone(), code.clone(), 1_000_000);
+            let (result, full, _) = run_evm_with_inspector_db(
                 db.clone(),
                 code.clone(),
                 &MessageExt::default(),
                 1_000_000,
-                ConfigInspector::new(steps),
+                ConfigInspector::new(OpcodeSet::ALL),
             );
-            let filter = |records: &[(u8, u64, Vec<Word>)]| {
-                records
-                    .iter()
-                    .filter(|record| steps.contains(record.0))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(result, expected, "{steps:?}");
-            assert_eq!(sparse.logs, expected_logs);
-            assert_eq!(sparse.steps, filter(&full.steps));
-            assert_eq!(sparse.step_ends, filter(&full.step_ends));
-            assert_eq!((sparse.calls, sparse.creates), (full.calls, full.creates));
+            assert_eq!(result, expected);
+            assert_eq!(full.logs, expected_logs);
+
+            for opcodes in sets {
+                let steps = opcode_set(opcodes);
+                let (result, sparse, _) = run_evm_with_inspector_db(
+                    db.clone(),
+                    code.clone(),
+                    &MessageExt::default(),
+                    1_000_000,
+                    ConfigInspector::new(steps),
+                );
+                let filter = |records: &[(u8, u64, Vec<Word>)]| {
+                    records
+                        .iter()
+                        .filter(|record| steps.contains(record.0))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(result, expected, "{steps:?}");
+                assert_eq!(sparse.logs, expected_logs);
+                assert_eq!(sparse.steps, filter(&full.steps));
+                assert_eq!(sparse.step_ends, filter(&full.step_ends));
+                assert_eq!((sparse.calls, sparse.creates), (full.calls, full.creates));
+            }
         }
     }
 

@@ -60,13 +60,15 @@ core::cfg_select! {
     }
 }
 
+#[cfg(tco_asm)]
+use imp::{new_table, set_entry};
+
+pub(in crate::interpreter) use imp::run;
+
 #[cfg(dispatch_match)]
 pub(crate) use imp::MatchLoop;
 #[cfg(tco_asm)]
 pub(in crate::interpreter) use imp::copy_entry;
-pub(in crate::interpreter) use imp::run;
-#[cfg(tco_asm)]
-use imp::{new_table, set_entry};
 
 #[inline(always)]
 fn run_state<'a, 'frame, 'host, T: EvmTypesHost>(

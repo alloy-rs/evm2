@@ -38,7 +38,10 @@ pub struct Stack<'a> {
 }
 
 /// Raw mutable EVM operand stack.
+///
+/// `repr(C)` keeps the field order, in which the x86-64 tail-call handlers take the fields.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct RawStack<'a> {
     stack: *mut StackBacking,
     /// Length in units of [`RAW_LEN_SCALE`] per word.

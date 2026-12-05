@@ -27,9 +27,11 @@ fn main() {
         DispatchBackend::Auto => unreachable!("auto backend must resolve to a concrete backend"),
         DispatchBackend::Tco => {
             println!("cargo:rustc-cfg=tco");
-            // Hand-written handlers that keep the top stack word in registers.
+            // Hand-written handlers that keep the top stack word in registers. They assume the
+            // argument registers `rust-preserve-none` uses on System V targets.
             if env("CARGO_CFG_TARGET_ARCH").is_some_and(|arch| arch == "x86_64")
                 && env("CARGO_CFG_WINDOWS").is_none()
+                && !clif
             {
                 println!("cargo:rustc-cfg=tco_asm");
             }
