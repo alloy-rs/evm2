@@ -2167,31 +2167,33 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         load_code: bool,
         skip_cold_load: bool,
     ) -> Result<AccountLoad, HostError> {
+        // A warm read that needs no database read records nothing, so it skips the journaled
+        // handle.
+        if let Some(account) = self.state.warm_account(address)
+            && let Some(code) =
+                if load_code { account.cached_code() } else { Some(Bytecode::default()) }
+        {
+            return Ok(AccountLoad::new(
+                account.present.as_ref(),
+                code,
+                account.is_empty_for_new_account_gas(self.features),
+                false,
+            ));
+        }
+
         let mut account = match self.state.account_with_skip(address, skip_cold_load) {
             Ok(account) => account,
             Err(LoadError::ColdLoadSkipped) => return Err(InstrStop::OutOfGas.into()),
             Err(code) => return Err(code.into()),
         };
         let is_cold = account.warm();
-
-        let is_empty_for_new_account_gas = account.is_empty_for_new_account_gas(self.features);
-        let (balance, nonce, code_hash, is_empty) = match account.get() {
-            Some(info) => (info.balance, info.nonce, info.code_hash, info.is_empty()),
-            None => (Word::ZERO, 0, B256::ZERO, true),
-        };
-
-        // load code
         let code = if load_code { account.load_code()? } else { Bytecode::default() };
-        Ok(AccountLoad {
-            balance,
-            nonce,
-            code_hash,
+        Ok(AccountLoad::new(
+            account.get(),
             code,
-            is_empty,
-            is_empty_for_new_account_gas,
+            account.is_empty_for_new_account_gas(self.features),
             is_cold,
-            _non_exhaustive: (),
-        })
+        ))
     }
 
     fn block_hash(&mut self, number: &Word) -> Result<B256, DatabaseError> {
@@ -2357,6 +2359,32 @@ pub struct AccountLoad {
     pub is_cold: bool,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
     pub _non_exhaustive: (),
+}
+
+impl AccountLoad {
+    /// Creates an account load from the present account info, which is `None` when the account
+    /// is absent.
+    fn new(
+        info: Option<&AccountInfo>,
+        code: Bytecode,
+        is_empty_for_new_account_gas: bool,
+        is_cold: bool,
+    ) -> Self {
+        let (balance, nonce, code_hash, is_empty) = match info {
+            Some(info) => (info.balance, info.nonce, info.code_hash, info.is_empty()),
+            None => (Word::ZERO, 0, B256::ZERO, true),
+        };
+        Self {
+            balance,
+            nonce,
+            code_hash,
+            code,
+            is_empty,
+            is_empty_for_new_account_gas,
+            is_cold,
+            _non_exhaustive: (),
+        }
+    }
 }
 
 /// Result of an `SLOAD` host operation.
