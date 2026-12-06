@@ -436,16 +436,17 @@ def print_diff(
 ):
     """Print a summary of changed rows with TOTAL and GEOMEAN, then every value in ``<details>``.
 
+    Comparison rows and aggregates use benchmarks with results on both sides.
     ``changed`` gets ``{column: (base, current)}`` and decides whether a row goes in the summary.
     """
     summary_columns = summary_columns or columns
-    cur_totals = column_totals(cur_rows, columns)
-    base_totals = column_totals(base_rows, columns)
-    empty = dict.fromkeys(columns, 0)
     pairs = {
-        name: {c: (base_rows.get(name, empty)[c], r[c]) for c in columns}
+        name: {c: (base_rows[name][c], r[c]) for c in columns}
         for name, r in cur_rows.items()
+        if name in base_rows
     }
+    cur_totals = column_totals({name: cur_rows[name] for name in pairs}, columns)
+    base_totals = column_totals({name: base_rows[name] for name in pairs}, columns)
 
     table = [
         [name, *(fmt_pct(*ps[c]) for c in summary_columns)]
@@ -465,16 +466,31 @@ def print_diff(
         ]
     )
     print_table(["benchmark", *summary_columns], table)
+    if len(pairs) != len(cur_rows) or len(pairs) != len(base_rows):
+        print(f"Totals use {len(pairs)} benchmarks with results on both sides.\n")
 
     def cell(c, b, v, detail=fmt_detail):
         return detail(fmt(c, v), fmt(c, b), fmt_pct(b, v))
 
     print(f"<details><summary>{details}</summary>\n")
     detail_table = [[name, *(cell(c, *ps[c]) for c in columns)] for name, ps in pairs.items()]
+    detail_table.extend(
+        [f"{name} (head only)", *(fmt_detail(fmt(c, r[c]), "-", "-") for c in columns)]
+        for name, r in cur_rows.items()
+        if name not in base_rows
+    )
+    detail_table.extend(
+        [f"{name} (base only)", *(fmt_detail("-", fmt(c, r[c]), "-") for c in columns)]
+        for name, r in base_rows.items()
+        if name not in cur_rows
+    )
     detail_table.append(
         [
             "**TOTAL**",
-            *(cell(c, base_totals[c], cur_totals[c], fmt_detail_bold) for c in columns),
+            *(
+                cell(c, base_totals[c], cur_totals[c], fmt_detail_bold) if pairs else "**-**"
+                for c in columns
+            ),
         ]
     )
     print_table(["benchmark", *columns], detail_table)
