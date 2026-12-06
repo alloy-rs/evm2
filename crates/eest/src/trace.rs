@@ -200,11 +200,10 @@ mod tests {
         let child_code = vec![op::PUSH1, 1, op::PUSH1, 0, op::SSTORE, op::STOP];
 
         let mut db = InMemoryDB::default();
-        db.insert_account_info(&caller, AccountInfo::default().with_balance(U256::from(u64::MAX)));
         for (address, code) in [(parent, parent_code), (child, child_code)] {
             db.insert_account_info(
                 &address,
-                AccountInfo::default().with_nonce(1).with_code(Bytecode::new_legacy(code.into())),
+                AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
             );
         }
         db.insert_account_storage(&parent, &U256::ZERO, &U256::ONE);
@@ -233,7 +232,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .filter(|step| step["depth"] == 2)
-            .map(|step| (step["opName"].clone(), step["refund"].clone()))
+            .map(|mut step| (step["opName"].take(), step["refund"].take()))
             .collect::<Vec<_>>();
         assert_eq!(
             child_refunds,
