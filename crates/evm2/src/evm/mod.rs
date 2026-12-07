@@ -248,9 +248,6 @@ pub struct Evm<'a, T: EvmTypesHost> {
     /// This is passed to the inspector call and create hooks as the parent frame.
     #[derive_where(skip)]
     current_frame: Option<NonNull<Interpreter<'static, 'static, T>>>,
-    /// The number of frames suspended below a transaction dispatched from inside a running one.
-    #[derive_where(skip)]
-    suspended_frames: u32,
     /// The number of frames this EVM has entered, which numbers the frame it enters next.
     #[derive_where(skip)]
     frames_entered: u64,
@@ -390,7 +387,6 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             interpreter_runner: None,
             runner_supported: Some(false),
             current_frame: None,
-            suspended_frames: 0,
             frames_entered: 0,
             frame_checkpoint: None,
             enclosing_refund: 0,
@@ -453,6 +449,11 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     }
 
     #[inline]
+    fn assert_dispatch_allowed(&self) {
+        assert!(!self.running, "transactions cannot be dispatched during EVM execution");
+    }
+
+    #[inline]
     fn refresh_runner_support(&mut self) {
         self.runner_supported = None;
         self.runner_supported = Some(
@@ -466,13 +467,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     const fn enter_execution(&mut self) -> ExecutionGuard<'_, 'a, T> {
         let was_running = self.running;
         self.running = true;
-        ExecutionGuard {
-            evm: self,
-            was_running,
-            refund_on_exit: None,
-            frame_on_exit: None,
-            suspends_frame: false,
-        }
+        ExecutionGuard { evm: self, was_running, refund_on_exit: None, frame_on_exit: None }
     }
 
     /// Returns the transaction handler registry.
@@ -1131,8 +1126,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
 
     /// Sets [`Self::initial_call_depth`] for top-level messages started afterwards.
     ///
-    /// A caller can set it before running a nested transaction, such as an isolated call of a
-    /// test framework that keeps its outer depth, and a transaction handler can set it around the
+    /// A caller can set it between transactions to continue an outer depth, such as for an
+    /// isolated call of a test framework, and a transaction handler can set it around the
     /// messages it runs below an implicit parent, such as the calls of a batch transaction. The
     /// value stays until it is set again, so a handler that changes it should restore it before
     /// returning.
@@ -1149,7 +1144,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn set_initial_call_depth(&mut self, depth: u16) {
         assert!(
-            self.current_frame.is_none() && self.suspended_frames == 0,
+            self.current_frame.is_none(),
             "initial call depth cannot be modified while a frame is running"
         );
         assert!(
@@ -1204,11 +1199,11 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     ///
     /// # Panics
     ///
-    /// Panics if an interpreter frame is active or suspended.
+    /// Panics if an interpreter frame is active.
     #[inline]
     pub fn gas_params_mut(&mut self) -> &mut GasParams {
         assert!(
-            self.current_frame.is_none() && self.suspended_frames == 0,
+            self.current_frame.is_none(),
             "gas parameters cannot be modified while a frame is running"
         );
         self.runner_supported = None;
@@ -1333,8 +1328,6 @@ struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     refund_on_exit: Option<i64>,
     /// The frame to make current again when the guard ends, also by unwinding.
     frame_on_exit: Option<Option<NonNull<Interpreter<'static, 'static, T>>>>,
-    /// Whether the guard's transaction suspended a frame, see [`Evm::suspended_frames`].
-    suspends_frame: bool,
 }
 
 impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
@@ -1347,7 +1340,6 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
         if let Some(frame) = self.frame_on_exit {
             self.evm.current_frame = frame;
         }
-        self.evm.suspended_frames -= u32::from(self.suspends_frame);
     }
 }
 
@@ -1396,6 +1388,11 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     /// Transaction handlers cannot modify the inspector, precompile provider, interpreter runner,
     /// or execution configuration while the transaction is being executed, except for gas
     /// parameters between messages through [`Self::gas_params_mut`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the EVM is executing, such as from a transaction handler, an
+    /// inspector, or a precompile.
     pub fn transact(&mut self, tx: &Recovered<T::Tx>) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
         let result = self.execute_tx(tx)?;
         self.finish_executed_tx(result)
@@ -1409,7 +1406,7 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     /// the borrow of `inspector` ends with the call even while the returned [`ExecutedTx`] is
     /// alive. During the call, [`Self::inspector`] and [`Self::inspector_mut`] return `None`, and
     /// the inspector setters panic like they do during any execution. If the call unwinds, the
-    /// transaction state is discarded. System calls are not inspected.
+    /// transaction state is discarded.
     pub fn transact_with_inspector(
         &mut self,
         tx: &Recovered<T::Tx>,
@@ -1425,19 +1422,13 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
 
     #[inline]
     fn execute_tx(&mut self, tx: &Recovered<T::Tx>) -> HandlerResult<TxResult<T>> {
+        self.assert_dispatch_allowed();
         let handler = self.registry.try_get_by_type(tx.ty())?;
-        // A transaction dispatched from inside a running one, such as from an inspector hook,
-        // starts with its own refund counter and no enclosing frame, and gives both back.
-        let nested = self.running;
-        let outer_refund = self.enclosing_refund;
-        let outer_frame = self.current_frame.take();
-        let suspends_frame = nested && outer_frame.is_some();
-        self.suspended_frames += u32::from(suspends_frame);
+        // A panic that unwound out of an earlier frame can leave its pointer behind.
+        self.current_frame = None;
         self.enclosing_refund = 0;
         let mut guard = self.enter_execution();
-        guard.refund_on_exit = Some(if nested { outer_refund } else { 0 });
-        guard.frame_on_exit = nested.then_some(outer_frame);
-        guard.suspends_frame = suspends_frame;
+        guard.refund_on_exit = Some(0);
         let result = handler.execute(tx.as_recovered_ref(), guard.evm);
         drop(guard);
         if result.is_err() {
@@ -1451,6 +1442,10 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     /// This is the cheapest convenience entrypoint for `eth_call`-style simulations: execution
     /// output and logs are returned, but transaction writes are not accepted and the transaction
     /// overlay is not detached.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the EVM is executing, like [`Self::transact`].
     pub fn call_tx(&mut self, tx: &Recovered<T::Tx>) -> HandlerResult<TxResult<T>> {
         self.transact(tx).map(ExecutedTx::discard)
     }
@@ -1463,11 +1458,16 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     /// responsibility.
     ///
     /// Uses the active validation rules; callers must configure any pool-specific relaxations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the EVM is executing, like [`Self::transact`].
     pub fn validate_tx(&mut self, tx: &Recovered<T::Tx>) -> HandlerResult<()> {
-        let result = self
-            .registry
-            .try_get_by_type(tx.ty())
-            .and_then(|handler| handler.validate(tx.as_recovered_ref(), self));
+        self.assert_dispatch_allowed();
+        let result = self.registry.try_get_by_type(tx.ty()).and_then(|handler| {
+            let guard = self.enter_execution();
+            handler.validate(tx.as_recovered_ref(), guard.evm)
+        });
         self.state.clear_transaction_state();
         result
     }
@@ -3390,39 +3390,25 @@ mod tests {
 
     #[test]
     #[cfg(feature = "std")]
-    fn panic_in_nested_system_call_unwinds_out_of_borrowed_inspector_call() {
-        let registry = TxRegistry::new().with_handler(
-            TEST_TX_TYPE,
-            TxEnvelope::as_legacy,
-            handler(
-                |_| Ok(()),
-                |req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
-                    let _ = req
-                        .host
-                        .system_call(super::system::SystemTx::new(TEST_PRECOMPILE, Bytes::new()));
-                    Ok(TxResultExt { status: true, ..TxResultExt::default() })
-                },
-            ),
-        );
+    fn panic_in_system_call_restores_the_inspector() {
         let precompiles = precompiles_with([test_precompile(TEST_PRECOMPILE, |_, _, _| {
             panic!("system call panicked")
         })]);
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::OSAKA,
             BlockEnvExt::default(),
-            registry,
+            TxRegistry::new(),
             InMemoryDB::default(),
             precompiles,
         );
-        let tx = test_tx(0);
-        let mut inspector = NoopInspector::default();
+        evm.set_inspector(NoopInspector::default());
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = evm.transact_with_inspector(&tx, &mut inspector);
+            let _ = evm.system_call(super::system::SystemTx::new(TEST_PRECOMPILE, Bytes::new()));
         }));
 
         assert!(result.is_err());
-        assert!(evm.inspector().is_none());
+        assert!(evm.inspector().is_some());
     }
 
     #[derive(Clone, Copy)]
@@ -4004,14 +3990,6 @@ mod tests {
         evm.set_inspector(GasEditingInspector);
         let message = MessageExt { code: legacy_bytecode(vec![op::STOP]), ..Default::default() };
         evm.run_interpreter(&message).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "gas parameters cannot be modified while a frame is running")]
-    fn gas_params_mut_rejects_suspended_frame() {
-        let mut evm = read_only_evm();
-        evm.suspended_frames = 1;
-        evm.gas_params_mut()[GasId::ColdStorageAdditionalCost] = 1000;
     }
 
     #[test]
@@ -5258,8 +5236,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "inspector cannot be modified during EVM execution")]
-    fn nested_transact_preserves_inspector_guard() {
+    #[should_panic(expected = "transactions cannot be dispatched during EVM execution")]
+    fn nested_transact_is_rejected() {
         let mut evm = lifecycle_evm();
         evm.registry.register(
             TEST_TX_TYPE,
@@ -5267,16 +5245,34 @@ mod tests {
             handler(
                 |_| Ok(()),
                 |req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
-                    if req.tx.nonce == 0 {
-                        let _ = req.host.call_tx(&test_tx(1))?;
-                        req.host.set_inspector(NoopInspector::default());
-                    }
+                    let _ = req.host.call_tx(&test_tx(1))?;
                     Ok(TxResultExt::default())
                 },
             ),
         );
 
         let _ = evm.transact(&test_tx(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "transactions cannot be dispatched during EVM execution")]
+    fn transact_during_validate_tx_is_rejected() {
+        let mut evm = lifecycle_evm();
+        evm.registry.register(
+            TEST_TX_TYPE,
+            TxEnvelope::as_legacy,
+            handler(
+                |req: &mut TxRequest<'_, '_, BaseEvmTypes, TxLegacy>| {
+                    if req.tx.nonce == 0 {
+                        let _ = req.host.call_tx(&test_tx(1))?;
+                    }
+                    Ok(())
+                },
+                |_, ()| Ok(TxResultExt::default()),
+            ),
+        );
+
+        let _ = evm.validate_tx(&test_tx(0));
     }
 
     #[rstest::rstest]
@@ -5553,63 +5549,90 @@ mod tests {
         assert_eq!(panicking.calls, 1);
     }
 
-    #[test]
-    fn nested_dispatch_keeps_the_outer_pre_execution_refund() {
-        let mut evm = scoped_inspector_evm();
-        evm.running = true;
-        evm.set_pre_execution_refund(5);
-
-        let _ = evm.call_tx(&test_tx(0));
-
-        assert_eq!(evm.tx_refunded(0), 5);
-    }
-
     #[cfg(feature = "std")]
     #[test]
-    fn nested_transaction_cannot_change_the_initial_call_depth_below_a_frame() {
-        struct NestingInspector;
+    fn nested_dispatch_is_rejected_and_keeps_the_outer_transaction() {
+        struct NestingInspector {
+            nested: Recovered<TxEnvelope>,
+            done: bool,
+        }
 
         impl Inspector<BaseEvmTypes> for NestingInspector {
             fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                if core::mem::replace(&mut self.done, true) {
+                    return;
+                }
                 let host = interp.host();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = host.call_tx(&test_tx(1));
+                let nested = &self.nested;
+                let call_tx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = host.call_tx(nested);
                 }));
-                assert!(result.is_err());
+                let validate_tx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = host.validate_tx(nested);
+                }));
+                let system_call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = host
+                        .system_call(super::system::SystemTx::new(TEST_PRECOMPILE, Bytes::new()));
+                }));
+                for result in [call_tx, validate_tx, system_call] {
+                    assert_eq!(
+                        *result.unwrap_err().downcast::<&str>().unwrap(),
+                        "transactions cannot be dispatched during EVM execution"
+                    );
+                }
             }
         }
 
-        let registry = TxRegistry::new().with_handler(
-            TEST_TX_TYPE,
-            TxEnvelope::as_legacy,
-            handler(
-                |_| Ok(()),
-                |req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
-                    if req.tx.nonce == 1 {
-                        req.host.set_initial_call_depth(1);
-                        return Ok(TxResultExt::default());
-                    }
-                    let mut message = MessageExt {
-                        code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
-                        ..MessageExt::default()
-                    };
-                    Host::execute_message(req.host, &mut message)?;
-                    Ok(TxResultExt::default())
-                },
-            ),
+        let signer = Address::with_last_byte(0x51);
+        let callee = Address::with_last_byte(0xca);
+        let balance = U256::from(1_000_000_000u64);
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(
+            &signer,
+            AccountInfo::default().with_nonce(7).with_balance(balance),
+        );
+        database.insert_account_info(
+            &callee,
+            AccountInfo::default().with_nonce(1).with_code(legacy_bytecode([
+                op::PUSH1,
+                0x2a,
+                op::PUSH0,
+                op::SSTORE,
+                op::STOP,
+            ])),
         );
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::OSAKA,
             BlockEnvExt::default(),
-            registry,
-            InMemoryDB::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            database,
             Precompiles::base(SpecId::OSAKA),
         );
-        evm.set_inspector(NestingInspector);
+        let legacy_tx = |nonce| {
+            Recovered::new_unchecked(
+                TxEnvelope::Legacy(TxLegacy {
+                    nonce,
+                    gas_price: 1,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(callee),
+                    ..Default::default()
+                }),
+                signer,
+            )
+        };
+        let mut inspector = NestingInspector { nested: legacy_tx(8), done: false };
 
-        let _ = evm.call_tx(&test_tx(0)).unwrap();
+        let executed = evm.transact_with_inspector(&legacy_tx(7), &mut inspector).unwrap();
+        assert!(inspector.done);
+        assert!(executed.commit().is_success());
 
-        assert_eq!(evm.initial_call_depth(), 0);
+        let account = evm.read_account_info(&signer).unwrap().unwrap();
+        assert_eq!(account.nonce, 8);
+        assert!(account.balance < balance);
+        assert_eq!(
+            evm.state.storage_slot_untracked(&callee, &Word::ZERO).unwrap(),
+            Word::from(0x2a)
+        );
     }
 
     #[cfg(feature = "std")]
