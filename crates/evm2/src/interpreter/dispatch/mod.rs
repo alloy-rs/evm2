@@ -98,6 +98,20 @@ pub(crate) const fn instruction_len(op: u8) -> usize {
 /// Instruction dispatch table.
 pub(crate) type InstrTable<T> = imp::RawInstrTable<T>;
 
+/// Returns the handler of opcode `OP`. Only the tail-call handlers run the step hooks, so only
+/// they depend on the inspect mode.
+const fn handler<T, C, M, const OP: u8>() -> imp::RawInstrFn<T>
+where
+    T: EvmTypesHost,
+    C: EvmConfig<T>,
+    M: InspectMode<T>,
+{
+    core::cfg_select! {
+        tco => imp::dispatch::<T, C, M, OP> as imp::RawInstrFn<T>,
+        _ => imp::dispatch::<T, C, OP> as imp::RawInstrFn<T>,
+    }
+}
+
 const fn make_table<T, C, M>(
     previous: Option<&InstrTable<T>>,
     previous_opcode_config: Option<&OpcodeConfig<T>>,
@@ -109,7 +123,7 @@ where
 {
     let mut table = match previous {
         Some(previous) => *previous,
-        None => [imp::dispatch::<T, C, M, { op::INVALID }> as imp::RawInstrFn<T>; 256],
+        None => [handler::<T, C, M, { op::INVALID }>(); 256],
     };
     let vt = C::OPCODE_CONFIG;
 
@@ -117,7 +131,7 @@ where
         ($($op:literal,)*) => {
             $(
                 if instruction_changed(vt, previous_opcode_config, $op) && !vt.is_unknown_opcode($op) {
-                    table[$op] = imp::dispatch::<T, C, M, $op> as imp::RawInstrFn<T>;
+                    table[$op] = handler::<T, C, M, $op>();
                 }
             )*
         };
@@ -138,6 +152,7 @@ struct SelectorSpecTables<T, F, M, const CUSTOM_SPEC_ID: u32>(
 
 macro_rules! selector_spec_tables {
     ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
+        #[allow(non_upper_case_globals)]
         impl<T, F, M, const CUSTOM_SPEC_ID: u32> SelectorSpecTables<T, F, M, CUSTOM_SPEC_ID>
         where
             T: EvmTypesHost,
@@ -150,7 +165,6 @@ macro_rules! selector_spec_tables {
         }
     };
     (@first $spec:ident $name:ident, $($rest:ident $rest_name:ident,)*) => {
-        #[allow(non_upper_case_globals)]
         const $name: &'static InstrTable<T> = &make_table::<
             T,
             F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>,
@@ -160,7 +174,6 @@ macro_rules! selector_spec_tables {
     };
     (@next $previous:ident;) => {};
     (@next $previous:ident; $spec:ident $name:ident, $($rest:ident $rest_name:ident,)*) => {
-        #[allow(non_upper_case_globals)]
         const $name: &'static InstrTable<T> = {
             let configs = SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG;
             let (config, previous_config) = (
@@ -402,8 +415,7 @@ impl<T: EvmTypesHost> InspectMode<T> for NoInspector {
 }
 
 /// Mode of the inspect table's handlers on the tail-call backend, and of the loop of an inspector
-/// that steps some opcodes on the others. `ALL` is the loop mode of an inspector that steps every
-/// opcode.
+/// that steps some opcodes on the others. `ALL` is the loop mode of one that steps every opcode.
 struct DynInspector<const ALL: bool = false>;
 
 impl<T: EvmTypesHost, const ALL: bool> InspectMode<T> for DynInspector<ALL> {
