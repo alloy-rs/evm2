@@ -3,7 +3,8 @@ use crate::{
     EvmFeatures, EvmTypesHost,
     evm::SStore,
     interpreter::{
-        Gas, Host, InstrStop, InterpreterState, Result, StackMut, Word, private::GasInstructionCx,
+        Gas, Host, InstrStop, InterpreterState, Result, StackMut, Word,
+        private::{GasInstructionCx, TopSlot},
     },
     utils::WordExt,
     version::GasId,
@@ -123,9 +124,9 @@ pub fn log<const N: usize>(cx: _) -> Result {
 }
 
 #[inline(never)]
-fn log_common<T: EvmTypesHost>(
+fn log_common<T: EvmTypesHost, S: TopSlot>(
     cx: GasInstructionCx<'_, '_, '_, T>,
-    mut stack: StackMut<'_>,
+    mut stack: StackMut<'_, S>,
     n: usize,
 ) -> Result {
     require_non_staticcall(cx.state)?;
