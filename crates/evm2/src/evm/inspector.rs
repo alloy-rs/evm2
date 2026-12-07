@@ -2332,6 +2332,51 @@ mod tests {
     }
 
     #[test]
+    fn step_end_sees_the_pc_and_stack_of_the_failing_opcode() {
+        #[derive(Default)]
+        struct FailingPcInspector {
+            steps: OpcodeSet,
+            step_ends: Vec<(usize, u8, usize)>,
+        }
+
+        impl Inspector<BaseEvmTypes> for FailingPcInspector {
+            fn inspector_config(&self) -> InspectorConfig {
+                InspectorConfig::new().with_steps(self.steps)
+            }
+
+            fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                self.step_ends.push((interp.pc(), interp.opcode(), interp.stack().len()));
+            }
+        }
+
+        // The last step of each program fails: an invalid jump after the jump moved nothing, a
+        // stack underflow after a push, an invalid opcode, and out of gas on the second push.
+        for (code, gas_limit, stop, failed) in [
+            (vec![op::PUSH1, 0xff, op::JUMP], 10_000, InstrStop::InvalidJump, (2, op::JUMP, 0)),
+            (vec![op::PUSH1, 1, op::ADD], 10_000, InstrStop::StackUnderflow, (2, op::ADD, 1)),
+            (
+                vec![op::JUMPDEST, op::INVALID],
+                10_000,
+                InstrStop::InvalidFEOpcode,
+                (1, op::INVALID, 0),
+            ),
+            (vec![op::PUSH1, 1, op::PUSH1, 2], 5, InstrStop::OutOfGas, (2, op::PUSH1, 1)),
+        ] {
+            let opcode = failed.1;
+            for steps in [OpcodeSet::ALL, opcode_set([opcode]), opcode_set([op::PUSH1, opcode])] {
+                let (result, inspector, _) = run_evm_with_inspector(
+                    code.clone(),
+                    &MessageExt::default(),
+                    gas_limit,
+                    FailingPcInspector { steps, ..Default::default() },
+                );
+                assert_eq!(result.stop, stop, "{code:?} {steps:?}");
+                assert_eq!(inspector.step_ends.last(), Some(&failed), "{code:?} {steps:?}");
+            }
+        }
+    }
+
+    #[test]
     fn selfdestruct_is_inspected_from_opcode() {
         let contract = Address::repeat_byte(0x11);
         let target = Address::repeat_byte(0x99);

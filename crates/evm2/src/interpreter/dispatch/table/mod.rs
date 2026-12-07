@@ -189,8 +189,6 @@ fn run_inner<T: EvmTypesHost, M: InspectMode<T>>(
     }
     loop {
         let op = cursor.pc().op();
-        // A sparse set's table holds inspect handlers at the stepped opcodes and plain handlers
-        // elsewhere, so each path calls the handlers it matches.
         if M::INSPECT && (M::ALL_STEPS || steps.contains(op)) {
             let stepped = if M::ALL_STEPS {
                 run_stepped::<T, M>(state, cursor, stack, instructions[op as usize], loop_state)
@@ -245,11 +243,25 @@ fn run_stepped<T: EvmTypesHost, M: InspectMode<T>>(
         return Err(finish_run(state, cursor, loop_state));
     }
 
+    let step_pc = cursor.pc();
     cursor = {
         // SAFETY: This is the only stack borrow outside inspector callbacks.
         let stack_view = unsafe { stack.borrow() };
         imp::dispatch_loop_call(instr, cursor, stack_view.stack, state, &mut loop_state)
     };
+    if cursor.pc().as_ptr().is_null() {
+        cold_path();
+        // A plain handler stops the frame with a null `pc`. `step_end` sees the pc of the failed
+        // instruction, or after a reload the pc past the instruction with an `Ok` result, which
+        // `inspect_step_end` turns back into the reload.
+        let pc = if state.result() == Err(InstrStop::Reload) {
+            state.set_result(Ok(()));
+            Pc::new(state.0.pc)
+        } else {
+            step_pc
+        };
+        cursor = imp::Cursor::new(pc, cursor.stack_len());
+    }
 
     imp::sync_loop_state(state, loop_state);
     M::step_end(state, cursor.pc(), cursor.stack_len());
