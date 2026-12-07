@@ -141,6 +141,8 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
     if let Err(e) = r {
         state.set_result(Err(e));
         cold_path();
+        // The inspector's `step_end` hook reads the pc the instruction left.
+        state.set_pc_stack_len(pc.as_ptr(), *stack.len);
         return (Pc::new(core::ptr::null()), gas);
     } else if hooked && state.reload_requested() {
         // The frame continues after the instruction on the table for the new config.
@@ -241,7 +243,6 @@ fn run_stepped<T: EvmTypesHost, M: InspectMode<T>>(
         return Err(finish_run(state, cursor, loop_state));
     }
 
-    let step_pc = cursor.pc();
     cursor = {
         // SAFETY: This is the only stack borrow outside inspector callbacks.
         let stack_view = unsafe { stack.borrow() };
@@ -249,16 +250,13 @@ fn run_stepped<T: EvmTypesHost, M: InspectMode<T>>(
     };
     if cursor.pc().as_ptr().is_null() {
         cold_path();
-        // A plain handler stops the frame with a null `pc`. `step_end` sees the pc of the failed
-        // instruction, or after a reload the pc past the instruction with an `Ok` result, which
-        // `inspect_step_end` turns back into the reload.
-        let pc = if state.result() == Err(InstrStop::Reload) {
+        // A plain handler stops the frame with a null `pc` and publishes the pc it left.
+        // `step_end` sees an `Ok` result after a reload, which `inspect_step_end` turns back into
+        // the reload.
+        if state.result() == Err(InstrStop::Reload) {
             state.set_result(Ok(()));
-            Pc::new(state.0.pc)
-        } else {
-            step_pc
-        };
-        cursor = imp::Cursor::new(pc, cursor.stack_len());
+        }
+        cursor = imp::Cursor::new(Pc::new(state.0.pc), cursor.stack_len());
     }
 
     imp::sync_loop_state(state, loop_state);

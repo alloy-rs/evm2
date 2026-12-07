@@ -2331,24 +2331,24 @@ mod tests {
         assert_eq!(inspector.step_ends, 1);
     }
 
+    #[derive(Default)]
+    struct FailingPcInspector {
+        steps: OpcodeSet,
+        step_ends: Vec<(usize, u8, usize)>,
+    }
+
+    impl Inspector<BaseEvmTypes> for FailingPcInspector {
+        fn inspector_config(&self) -> InspectorConfig {
+            InspectorConfig::new().with_steps(self.steps)
+        }
+
+        fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.step_ends.push((interp.pc(), interp.opcode(), interp.stack().len()));
+        }
+    }
+
     #[test]
     fn step_end_sees_the_pc_and_stack_of_the_failing_opcode() {
-        #[derive(Default)]
-        struct FailingPcInspector {
-            steps: OpcodeSet,
-            step_ends: Vec<(usize, u8, usize)>,
-        }
-
-        impl Inspector<BaseEvmTypes> for FailingPcInspector {
-            fn inspector_config(&self) -> InspectorConfig {
-                InspectorConfig::new().with_steps(self.steps)
-            }
-
-            fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
-                self.step_ends.push((interp.pc(), interp.opcode(), interp.stack().len()));
-            }
-        }
-
         // The last step of each program fails: an invalid jump after the jump moved nothing, a
         // stack underflow after a push, an invalid opcode, and out of gas on the second push.
         for (code, gas_limit, stop, failed) in [
@@ -2373,6 +2373,50 @@ mod tests {
                 assert_eq!(result.stop, stop, "{code:?} {steps:?}");
                 assert_eq!(inspector.step_ends.last(), Some(&failed), "{code:?} {steps:?}");
             }
+        }
+    }
+
+    /// Moves the pc past itself and fails.
+    #[instruction(EvmTypes = BaseEvmTypes)]
+    fn move_pc_then_fail(cx: _) -> Result {
+        unsafe { cx.pc.advance_unchecked(1) };
+        Err(InstrStop::InvalidFEOpcode)
+    }
+
+    /// The base config with [`move_pc_then_fail`] installed at [`CUSTOM_CALL`].
+    struct MovePcThenFailConfig;
+
+    impl EvmConfig<BaseEvmTypes> for MovePcThenFailConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<move_pc_then_fail>(CUSTOM_CALL, 0);
+            config
+        };
+    }
+
+    #[test]
+    fn step_end_sees_the_pc_an_opcode_left_when_it_fails() {
+        for steps in [OpcodeSet::ALL, opcode_set([CUSTOM_CALL])] {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                ExecutionConfig::for_config::<MovePcThenFailConfig>(),
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            evm.set_inspector(FailingPcInspector { steps, ..Default::default() });
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode(vec![op::JUMPDEST, CUSTOM_CALL]),
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            let inspector = evm.clear_inspector_as::<FailingPcInspector>().unwrap();
+            assert_eq!(result.stop, InstrStop::InvalidFEOpcode, "{steps:?}");
+            assert_eq!(inspector.step_ends.last(), Some(&(2, op::STOP, 0)), "{steps:?}");
         }
     }
 
