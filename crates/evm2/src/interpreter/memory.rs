@@ -103,9 +103,9 @@ impl Memory {
             let new_capacity = new_size.max(capacity + capacity / 4);
             self.data.reserve_exact(new_capacity - len);
         }
-        // SAFETY: The capacity covers `new_size`, and the new bytes are zeroed before the length
-        // grows over them. `Vec::resize` would check the capacity again, on a path that memory
-        // expansion takes often.
+        // `Vec::resize` would check the capacity again, on a path that memory expansion takes
+        // often. SAFETY: `reserve_exact` guarantees `capacity >= len + additional >= new_size`, and
+        // the new bytes are zeroed before the length grows over them.
         unsafe {
             self.data.as_mut_ptr().add(len).write_bytes(0, new_size - len);
             self.data.set_len(new_size);
@@ -316,6 +316,16 @@ mod tests {
         assert_eq!(memory.capacity(), 10_000);
         memory.resize(0, 10_001).unwrap();
         assert_eq!(memory.capacity(), 12_500);
+    }
+
+    #[test]
+    fn resize_zeroes_reused_capacity() {
+        let mut memory = Memory::new();
+        memory.resize(0, 64).unwrap();
+        memory.set(0, &[0xff; 64]);
+        memory.clear();
+        memory.resize(0, 96).unwrap();
+        assert_eq!(memory.as_slice(), [0; 96]);
     }
 
     #[test]
