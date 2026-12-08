@@ -160,6 +160,22 @@ impl<'a> TxStateChanges<'a> {
         self.accounts?.get(address).and_then(|account| account.present.as_ref())
     }
 
+    /// Returns the slot value this transaction would install in the accepted cache. A missing
+    /// value means that committing the transaction leaves the backing slot unchanged.
+    pub fn storage_after_commit(&self, address: &Address, key: &Word) -> Option<Word> {
+        let account = self.accounts?.get(address)?;
+        // CacheDB::commit applies account deletion after slot writes. A cached miss is a read.
+        if account.present.is_none() && account.is_changed() {
+            return Some(Word::ZERO);
+        }
+        if let Some(slot) = account.storage.slots.get(key)
+            && slot.is_changed(account.storage.wiped)
+        {
+            return Some(slot.value.current);
+        }
+        (account.storage.wiped || account.discards_storage()).then_some(Word::ZERO)
+    }
+
     /// Returns each loaded account's changes, in an unspecified account order.
     #[inline]
     pub fn account_changes(self) -> impl Iterator<Item = AccountChanges<'a>> {

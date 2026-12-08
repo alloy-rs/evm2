@@ -729,20 +729,24 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             gas: interp.gas().remaining(),
         };
         pending.active = true;
+        pending.pre_op = match pending.instruction.op {
+            op::SSTORE => interp.stack().as_slice().last().copied().map(|key| {
+                let address = interp.message().destination;
+                bindings::PreOp::store(interp.host().state_mut(), address, key)
+            }),
+            op::SELFDESTRUCT if self.step_fn.is_some() => {
+                interp.stack().as_slice().last().copied().map(|word| {
+                    let address = interp.message().destination;
+                    bindings::PreOp::destruct(
+                        interp.host().state_mut(),
+                        address,
+                        Address::from_word(word.into()),
+                    )
+                })
+            }
+            _ => None,
+        };
         if self.step_fn.is_some() {
-            let address = interp.message().destination;
-            let top = interp.stack().as_slice().last().copied();
-            pending.pre_op = match (pending.instruction.op, top) {
-                (op::SSTORE, Some(key)) => {
-                    bindings::PreOp::store(interp.host().state_mut(), address, key)
-                }
-                (op::SELFDESTRUCT, Some(word)) => Some(bindings::PreOp::destruct(
-                    interp.host().state_mut(),
-                    address,
-                    Address::from_word(word.into()),
-                )),
-                _ => None,
-            };
             pending.snapshot.record(PreStep {
                 pc: pending.instruction.pc,
                 op: pending.instruction.op,
