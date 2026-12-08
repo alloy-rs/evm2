@@ -339,6 +339,7 @@ mod tests {
         );
         assert_eq!(memory.len(), 0);
     }
+
     #[test]
     fn set_data_copies_and_zero_pads() {
         let mut memory = Memory::new();
