@@ -4,6 +4,7 @@
 set -euo pipefail
 
 output=$(realpath -m "${1:?usage: scripts/profile_tracing.sh NEW_OUTPUT_DIR}")
+mkdir -p "$(dirname "$output")"
 mkdir "$output"
 export CARGO_TARGET_DIR="$output/target"
 export TRACE_PROFILE_DIR="$output/profile"
