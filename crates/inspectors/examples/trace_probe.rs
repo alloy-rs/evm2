@@ -100,8 +100,9 @@ struct Case {
 
 impl Case {
     fn new(name: &str, case_name: Option<&str>) -> Self {
-        let suite: Value =
-            serde_json::from_slice(&std::fs::read(format!("data/{name}.json")).unwrap()).unwrap();
+        let suite =
+            serde_json::from_slice::<Value>(&std::fs::read(format!("data/{name}.json")).unwrap())
+                .unwrap();
         let cases = suite.as_object().expect("fixture must contain named test cases");
         let unit = match case_name {
             Some(key) => cases.get(key).unwrap_or_else(|| panic!("no case {key:?} in {name}")),
@@ -218,7 +219,7 @@ fn run(
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
     assert!((3..=4).contains(&args.len()), "usage: trace_probe FIXTURE MODE ITERATIONS [OUTPUT]");
     assert!(
         matches!(
