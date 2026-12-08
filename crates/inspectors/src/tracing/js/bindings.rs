@@ -750,14 +750,14 @@ impl OpcodeNames {
     }
 
     fn get(&self, op: u8) -> JsString {
-        OP_NAMES.with(|names| {
-            names[usize::from(op)]
-                .get_or_init(|| match OpCode::new(op) {
-                    Some(known) => JsString::from(known.as_str()),
-                    None => JsString::from(format!("opcode {op:#x} not defined").as_str()),
-                })
-                .clone()
-        })
+        let name = || match OpCode::new(op) {
+            Some(known) => JsString::from(known.as_str()),
+            None => JsString::from(format!("opcode {op:#x} not defined").as_str()),
+        };
+        // An embedder can still request a name after this thread's cache was destroyed.
+        OP_NAMES
+            .try_with(|names| names[usize::from(op)].get_or_init(name).clone())
+            .unwrap_or_else(|_| name())
     }
 }
 
