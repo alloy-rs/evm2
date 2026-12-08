@@ -536,14 +536,17 @@ pub(crate) struct BeforeStore {
 /// The two accounts as observed before SELFDESTRUCT transfers the balance.
 #[derive(Debug)]
 pub(crate) struct BeforeDestruct {
-    accounts: [(Address, Option<Option<AccountInfo>>); 2],
+    accounts: [(Address, DbResult<Option<AccountInfo>>); 2],
 }
 
 impl BeforeDestruct {
     pub(crate) fn capture(state: &mut State<'_>, source: Address, target: Address) -> Self {
-        let source_info = state.account_info_untracked(&source).ok();
-        let target_info =
-            if source == target { None } else { state.account_info_untracked(&target).ok() };
+        let source_info = state.account_info_untracked(&source);
+        let target_info = if source == target {
+            source_info.clone()
+        } else {
+            state.account_info_untracked(&target)
+        };
         Self { accounts: [(source, source_info), (target, target_info)] }
     }
 }
@@ -557,10 +560,9 @@ struct StateDbReader<'a, 'db> {
 impl EvmDbReader for StateDbReader<'_, '_> {
     fn read_basic(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
         if let Some(snapshot) = self.before_destruct
-            && let Some((_, Some(info))) =
-                snapshot.accounts.iter().find(|(addr, _)| addr == address)
+            && let Some((_, info)) = snapshot.accounts.iter().find(|(addr, _)| addr == address)
         {
-            return Ok(info.clone());
+            return info.clone();
         }
         self.state.account_info_untracked(address)
     }

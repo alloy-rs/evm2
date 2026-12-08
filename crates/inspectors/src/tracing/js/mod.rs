@@ -737,7 +737,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             gas: interp.gas().remaining(),
         };
         pending.before_store = if pending.instruction.op == op::SSTORE && self.step_fn.is_some() {
-            interp.stack().as_slice().last().map(|&key| {
+            interp.stack().as_slice().last().copied().map(|key| {
                 let address = interp.message().destination;
                 bindings::BeforeStore {
                     address,
