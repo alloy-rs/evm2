@@ -64,8 +64,7 @@ struct PendingStep {
     gas_spent_before: u64,
     frame_refund: i64,
     instruction: FaultStep,
-    before_store: Option<bindings::BeforeStore>,
-    before_destruct: Option<alloc::boxed::Box<bindings::BeforeDestruct>>,
+    pre_op: Option<bindings::PreOp>,
     active: bool,
 }
 
@@ -73,7 +72,6 @@ struct PendingStep {
 ///
 /// See also <https://geth.ethereum.org/docs/developers/evm-tracing/custom-tracer#custom-javascript-tracing>
 pub struct JsInspector {
-    deferred_destruct: Option<(Address, Address, U256)>,
     ctx: Context,
     /// The original javascript code used to create this inspector.
     code: String,
@@ -121,6 +119,9 @@ pub struct JsInspector {
     precompiles: PrecompileList,
     /// Pre-execution states captured in `step()` to be processed in `step_end()`.
     pending_steps: Vec<PendingStep>,
+    /// A SELFDESTRUCT whose enter and exit events wait for its `step` hook, as `(source, target,
+    /// value)`.
+    deferred_destruct: Option<(Address, Address, U256)>,
     /// Depth of the root frame, which can be non-zero for a nested transaction root.
     ///
     /// Pending steps are indexed relative to it.
@@ -207,7 +208,6 @@ impl JsInspector {
         let reusable_db = ReusableEvmDb::new(&mut ctx).map_err(JsInspectorError::EvalCode)?;
 
         Ok(Self {
-            deferred_destruct: None,
             ctx,
             code,
             script,
@@ -228,6 +228,7 @@ impl JsInspector {
             next_call_id: 1,
             precompiles,
             pending_steps: Vec::new(),
+            deferred_destruct: None,
             root_depth: 0,
             hook_error: None,
             interrupt: None,
@@ -650,11 +651,8 @@ impl JsInspector {
             info
         };
         let (stack, memory, host) = interp.stack_memory_host();
-        let res = self.reusable_db.with_state_scope(
-            host.state_mut(),
-            pending.before_store.as_ref(),
-            pending.before_destruct.as_deref(),
-            || {
+        let res =
+            self.reusable_db.with_state_scope(host.state_mut(), pending.pre_op.as_ref(), || {
                 self.reusable_step_log.with_scope(
                     &mut pending.snapshot,
                     stack.as_slice(),
@@ -669,8 +667,7 @@ impl JsInspector {
                         )
                     },
                 )
-            },
-        );
+            });
         if let Err(err) = res {
             self.record_hook_error(if fault { "fault" } else { "step" }, err);
         }
@@ -731,34 +728,21 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             op: interp.opcode(),
             gas: interp.gas().remaining(),
         };
-        pending.before_store = if pending.instruction.op == op::SSTORE && self.step_fn.is_some() {
-            interp.stack().as_slice().last().copied().map(|key| {
-                let address = interp.message().destination;
-                bindings::BeforeStore {
-                    address,
-                    key,
-                    value: interp.host().state().get_storage(&address, &key),
-                }
-            })
-        } else {
-            None
-        };
-        pending.before_destruct =
-            if pending.instruction.op == op::SELFDESTRUCT && self.step_fn.is_some() {
-                interp.stack().as_slice().last().copied().map(|word| {
-                    let source = interp.message().destination;
-                    let target = Address::from_word(word.into());
-                    alloc::boxed::Box::new(bindings::BeforeDestruct::capture(
-                        interp.host().state_mut(),
-                        source,
-                        target,
-                    ))
-                })
-            } else {
-                None
-            };
         pending.active = true;
         if self.step_fn.is_some() {
+            let address = interp.message().destination;
+            let top = interp.stack().as_slice().last().copied();
+            pending.pre_op = match (pending.instruction.op, top) {
+                (op::SSTORE, Some(key)) => {
+                    bindings::PreOp::store(interp.host().state_mut(), address, key)
+                }
+                (op::SELFDESTRUCT, Some(word)) => Some(bindings::PreOp::destruct(
+                    interp.host().state_mut(),
+                    address,
+                    Address::from_word(word.into()),
+                )),
+                _ => None,
+            };
             pending.snapshot.record(PreStep {
                 pc: pending.instruction.pc,
                 op: pending.instruction.op,
@@ -950,11 +934,9 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
         if self.is_interrupted() || self.hook_errored() {
             return;
         }
-        if self.step_fn.is_some()
-            && let Some(pending) =
-                self.call_stack.len().checked_sub(1).and_then(|i| self.pending_steps.get(i))
-            && pending.active
-            && pending.instruction.op == op::SELFDESTRUCT
+        if let Some(pending) =
+            self.call_stack.len().checked_sub(1).and_then(|i| self.pending_steps.get(i))
+            && matches!(pending.pre_op, Some(bindings::PreOp::Destruct(_)))
         {
             self.deferred_destruct = Some((*contract, *target, *value));
         } else {
