@@ -247,3 +247,27 @@ fn js_selfdestruct_balances_and_events_follow_geth_order() {
     let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(source), ..Default::default() };
     assert_eq!(trace_tx(tracer, db, tx), json!([[["5", "0"], "SELFDESTRUCT", "exit"], ["0", "5"]]));
 }
+
+#[test]
+fn js_db_queries_leave_access_warmth_unchanged() {
+    let contract = Address::with_last_byte(0x42);
+    let mut db = funded_db();
+    // SLOAD of slot 5 and BALANCE of 0x44, each queried by an earlier step.
+    db.insert_account_info(
+        &contract,
+        AccountInfo {
+            code: Some(Bytecode::new_legacy(bytes!("6005545060443150"))),
+            ..Default::default()
+        },
+    );
+    let tracer = r#"{
+        costs: [],
+        step(l, db) {
+            db.getState(l.contract.getAddress(), toWord('0x05')); db.getBalance(toAddress('44'));
+            if (['SLOAD', 'BALANCE'].includes(l.op.toString())) this.costs.push(l.getCost())
+        },
+        fault() {}, result() { return this.costs }
+    }"#;
+    let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(contract), ..Default::default() };
+    assert_eq!(trace_tx(tracer, db, tx), json!([2100, 2600]));
+}
