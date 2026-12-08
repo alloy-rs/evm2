@@ -166,10 +166,11 @@ fn encode(nodes: &[CallTraceNode], root_gas: u64, parity: bool) -> Option<Vec<u8
 }
 
 impl TracingInspector {
-    /// Serializes the recorded Geth call trace with transaction gas accounting.
+    /// Serializes the recorded Geth call trace, taking the root frame's gas used from the
+    /// transaction result.
     ///
-    /// As for the typed builder, set the root caller and gas limit from the transaction if
-    /// they differ from the root message.
+    /// The bytes equal the serialized output of
+    /// [`GethTraceBuilder::geth_call_traces_with_result_gas`](super::GethTraceBuilder::geth_call_traces_with_result_gas).
     pub fn geth_call_trace_json<E>(&self, config: CallConfig, result: &TxResultExt<E>) -> Vec<u8> {
         if !config.only_top_call.unwrap_or_default()
             && !config.with_log.unwrap_or_default()
