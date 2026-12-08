@@ -132,11 +132,17 @@ impl RawStructLogInspector {
         self.logs = buffer;
         self.whole_frame = true;
         let mut guard = DropGuard::new(self, |this| {
-            this.whole_frame = false;
-            this.logs.clear();
+            if this.whole_frame {
+                // Execution or finalization failed. Drop deferred patches and frame state along
+                // with the partial bytes before this recorder can be used as an inspector again.
+                this.whole_frame = false;
+                this.fuse();
+            }
         });
         let result = evm.transact_with_inspector(tx, &mut **guard)?.discard();
-        Ok(guard.take_json_frame(&result))
+        let bytes = guard.take_json_frame(&result);
+        guard.whole_frame = false;
+        Ok(bytes)
     }
 
     fn take_json_frame<E>(&mut self, result: &TxResultExt<E>) -> Vec<u8> {
