@@ -178,9 +178,10 @@ impl RawStructLogInspector {
         }
         logs.extend_from_slice(br#","returnValue":"0x"#);
         let start = logs.len();
-        logs.resize(start + result.output.len() * 2, 0);
-        hex::encode_to_slice(&result.output, &mut logs[start..]).expect("exactly sized output");
-        logs.extend_from_slice(br#""}"#);
+        let end = start + result.output.len() * 2;
+        logs.resize(end + 2, 0);
+        hex::encode_to_slice(&result.output, &mut logs[start..end]).expect("exactly sized output");
+        logs[end..].copy_from_slice(br#""}"#);
         logs
     }
 
