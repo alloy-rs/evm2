@@ -3656,6 +3656,20 @@ fn test_geth_prestate_diff_code_hash_matches_geth() {
             (vec![], vec![(Address::repeat_byte(0x22), zero), (authority, delegation_hash)]),
         ),
         (
+            "a delegation moved to another contract reports both hashes",
+            SpecId::PRAGUE,
+            vec![(
+                authority,
+                contract_info([&hex!("ef0100")[..], &[0xbb; 20]].concat().into())
+                    .with_balance(U256::ONE),
+            )],
+            delegation_tx(),
+            (
+                vec![(authority, keccak256([&hex!("ef0100")[..], &[0xbb; 20]].concat()))],
+                vec![(Address::repeat_byte(0x22), zero), (authority, delegation_hash)],
+            ),
+        ),
+        (
             "a delegation set again keeps its hash in pre only",
             SpecId::PRAGUE,
             vec![(
