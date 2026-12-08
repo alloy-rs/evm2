@@ -8,7 +8,9 @@ use evm2::{
     interpreter::{GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult},
     precompiles::{Precompile, PrecompileId},
 };
-use evm2_inspectors::tracing::{DebugInspectorError, DebugTrace, RawDefaultFrame, StructLogMode};
+use evm2_inspectors::tracing::{
+    DebugInspectorError, DebugTrace, RawDefaultFrame, RawStructLogInspector, StructLogMode,
+};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const CALLER: Address = address!("1000000000000000000000000000000000000001");
@@ -1219,4 +1221,32 @@ fn raw_struct_logs_count_steps_while_a_pending_create_can_clear_the_budget() {
     let forced = run(&roots, config, limits, OpcodeSet::ALL);
     assert_eq!(forced["structLogs"], json!([]));
     assert_eq!(run(&roots, config, limits, OpcodeSet::EMPTY), forced);
+}
+
+#[test]
+fn standalone_json_matches_the_typed_frame_on_reuse() {
+    let tx = call_contract();
+    for spec in [SpecId::CANCUN, SpecId::AMSTERDAM] {
+        let config = GethDefaultTracingOptions {
+            enable_memory: Some(true),
+            enable_return_data: Some(true),
+            ..Default::default()
+        };
+        let mut recorder = RawStructLogInspector::new(config);
+        let mut buffer = Vec::new();
+        for code in [busy_code(), vec![], vec![op::INVALID], busy_code()] {
+            let db = db_with(code);
+            let expected: Value =
+                serde_json::from_str(&trace(&db, spec, &tx, config, StructLogMode::Typed)).unwrap();
+            let mut evm = Evm::<BaseEvmTypes>::new(
+                spec,
+                *Context::mainnet().block(),
+                ethereum_tx_registry(spec),
+                db,
+                Precompiles::base(spec),
+            );
+            buffer = recorder.trace_transaction_json(&mut evm, &tx.envelope(), buffer).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&buffer).unwrap(), expected);
+        }
+    }
 }
