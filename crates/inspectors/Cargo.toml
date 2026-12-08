@@ -47,6 +47,10 @@ rand = { workspace = true, features = ["std"] }
 rmp-serde.workspace = true
 snapbox = { workspace = true, features = ["term-svg"] }
 
+[[example]]
+name = "trace_probe"
+required-features = ["serde", "js-tracer"]
+
 [features]
 default = ["std"]
 std = [

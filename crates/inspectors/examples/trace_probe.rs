@@ -1,0 +1,264 @@
+//! Measures warm EVM execution, tracing and response serialization on legacy transaction fixtures.
+//!
+//! Run from the workspace root with a fixture name, tracer and iterations per batch. For example,
+//! `cargo run --release -p evm2-inspectors --features serde,js-tracer --example trace_probe -- usdt
+//! geth 20`. The CSV row gives fixture, tracer, median/min/max microseconds, allocation calls,
+//! total requested bytes (including reallocations), and response bytes. Timings are the median of
+//! seven batches. A fourth argument writes the complete JSON response. `probe` reads options from
+//! TRACE_OPTIONS.
+
+use alloy_consensus::{TxLegacy, transaction::Recovered};
+use alloy_primitives::{Address, TxKind, U256};
+use alloy_rpc_types_trace::geth::{GethDebugTracerType, GethDebugTracingOptions};
+use evm2::{
+    BaseEvmTypes, Evm, Precompiles, SpecId,
+    bytecode::Bytecode,
+    env::BlockEnv,
+    ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
+    evm::{AccountInfo, InMemoryDB},
+};
+use evm2_inspectors::tracing::{
+    DebugInspector, StructLogMode, TracingInspector, TracingInspectorConfig,
+};
+use serde_json::Value;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    hint::black_box,
+    time::Instant,
+};
+
+thread_local! { static COUNTS: Cell<Option<(usize, usize)>> = const { Cell::new(None) }; }
+thread_local! { static OUTPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+fn take_buffer() -> Vec<u8> {
+    OUTPUT.with(|buf| std::mem::take(&mut *buf.borrow_mut()))
+}
+fn release_output(bytes: Vec<u8>, mode: &str) {
+    if mode == "raw-pooled" && bytes.capacity() <= 8 * 1024 * 1024 {
+        OUTPUT.with(|buf| *buf.borrow_mut() = bytes);
+    }
+}
+struct Meter;
+fn count(n: usize) {
+    let _ = COUNTS.try_with(|c| {
+        if let Some((a, b)) = c.get() {
+            c.set(Some((a + 1, b + n)))
+        }
+    });
+}
+unsafe impl GlobalAlloc for Meter {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size());
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        count(l.size());
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        count(n);
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+#[global_allocator]
+static ALLOC: Meter = Meter;
+fn word(v: &Value) -> U256 {
+    v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
+}
+struct Case {
+    block: BlockEnv,
+    tx: RecoveredTxEnvelope,
+    db: InMemoryDB,
+}
+impl Case {
+    fn new(name: &str) -> Self {
+        let suite: Value = serde_json::from_slice(
+            &std::fs::read(if name.ends_with(".json") {
+                name.to_string()
+            } else {
+                format!("data/{name}.json")
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let unit = suite.as_object().unwrap().values().next().unwrap();
+        let t = &unit["transaction"];
+        let e = &unit["env"];
+        let mut db = InMemoryDB::default();
+        for (addr, account) in unit["pre"].as_object().unwrap() {
+            let addr: Address = addr.parse().unwrap();
+            let code = Bytecode::from_stored(account["code"].as_str().unwrap().parse().unwrap());
+            let _ = code.legacy_jump_table();
+            let mut info = AccountInfo::default().with_code(code);
+            info.balance = word(&account["balance"]);
+            info.nonce = word(&account["nonce"]).to();
+            db.insert_account_info(&addr, info);
+            for (key, value) in account["storage"].as_object().unwrap() {
+                db.insert_account_storage(&addr, &key.parse().unwrap(), &word(value));
+            }
+        }
+        let block = evm2::env::BlockEnvExt {
+            number: word(&e["currentNumber"]),
+            timestamp: word(&e["currentTimestamp"]),
+            basefee: word(&e["currentBaseFee"]),
+            beneficiary: e["currentCoinbase"].as_str().unwrap().parse().unwrap(),
+            gas_limit: word(&e["currentGasLimit"]),
+            prevrandao: word(&e["currentRandom"]),
+            difficulty: word(&e["currentDifficulty"]),
+            ..Default::default()
+        };
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                chain_id: None,
+                nonce: word(&t["nonce"]).to(),
+                gas_price: word(&t["gasPrice"]).to(),
+                gas_limit: word(&t["gasLimit"][0]).to(),
+                to: t["to"]
+                    .as_str()
+                    .map(|to| TxKind::Call(to.parse().unwrap()))
+                    .unwrap_or(TxKind::Create),
+                value: word(&t["value"][0]),
+                input: t["data"][0].as_str().unwrap().parse().unwrap(),
+            }),
+            t["sender"].as_str().unwrap().parse().unwrap(),
+        );
+        Self { db, tx, block }
+    }
+}
+fn run(
+    evm: &mut Evm<'_, BaseEvmTypes>,
+    case: &Case,
+    mode: &str,
+    opts: &GethDebugTracingOptions,
+) -> Vec<u8> {
+    if mode == "untraced" {
+        let res = evm.transact(&case.tx).unwrap().discard();
+        assert!(res.is_success());
+        return Vec::new();
+    }
+    if mode == "parity" {
+        let mut ins = TracingInspector::new(TracingInspectorConfig::default_parity());
+        let res = evm.transact_with_inspector(&case.tx, &mut ins).unwrap().detach();
+        assert!(res.result.is_success());
+        let traces = ins
+            .into_parity_builder()
+            .with_transaction_gas_used(res.result.tx_gas_used())
+            .into_transaction_traces();
+        serde_json::to_vec(&traces).unwrap()
+    } else {
+        let mut ins = DebugInspector::new_with_struct_log_mode(
+            opts.clone(),
+            if mode == "typed-probe" { StructLogMode::Typed } else { StructLogMode::Raw },
+        )
+        .unwrap();
+        let res = evm.transact_with_inspector(&case.tx, &mut ins).unwrap().detach();
+        if mode != "probe" && mode != "typed-probe" {
+            assert!(res.result.is_success());
+        }
+        let out = ins
+            .get_trace::<BaseEvmTypes>(None, &case.tx, &case.block, &res, evm.overlay_db_mut())
+            .unwrap();
+        if mode == "raw-pooled" {
+            let mut buf = take_buffer();
+            buf.clear();
+            serde_json::to_writer(&mut buf, &out).unwrap();
+            return buf;
+        }
+        serde_json::to_vec(&out).unwrap()
+    }
+}
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert!((3..=4).contains(&args.len()), "usage: trace_probe FIXTURE MODE ITERATIONS [OUTPUT]");
+    assert!(
+        matches!(
+            args[1].as_str(),
+            "untraced"
+                | "parity"
+                | "geth"
+                | "raw"
+                | "raw-pooled"
+                | "js-step"
+                | "js-call"
+                | "probe"
+                | "typed-probe"
+                | "js-opcount"
+        ),
+        "unknown tracer mode"
+    );
+    let (fixture, mode, n) = (&args[0], args[1].as_str(), args[2].parse::<usize>().unwrap());
+    let case = Case::new(fixture);
+    let spec =
+        std::env::var("TRACE_SPEC").map(|s| s.parse::<SpecId>().unwrap()).unwrap_or(SpecId::OSAKA);
+    let mut evm = Evm::new(
+        spec,
+        case.block,
+        ethereum_tx_registry(spec),
+        case.db.clone(),
+        Precompiles::base(spec),
+    );
+    if let Ok(id) = std::env::var("TRACE_CHAIN_ID") {
+        let mut version = evm2::Version::new(spec);
+        version.chain_id = id.parse().unwrap();
+        evm.set_execution_config(
+            evm2::ExecutionConfig::for_spec_and_version(spec, version),
+            spec,
+            ethereum_tx_registry(spec),
+            Precompiles::base(spec),
+        );
+    }
+    let opts = match mode {
+        "js-opcount" => GethDebugTracingOptions::new_tracer(GethDebugTracerType::JsTracer(
+            std::fs::read_to_string(std::env::var("GETH_OPCOUNT").unwrap()).unwrap(),
+        )),
+        "probe" | "typed-probe" => {
+            serde_json::from_slice(&std::fs::read(std::env::var("TRACE_OPTIONS").unwrap()).unwrap())
+                .unwrap()
+        }
+        "geth" => GethDebugTracingOptions::call_tracer(Default::default()),
+        "js-step" | "js-call" => {
+            let code = if mode == "js-step" {
+                "{n:0,step:function(log){this.n+=log.getDepth()},fault:function(){},result:function(){return this.n}}"
+            } else {
+                "{n:0,enter:function(){this.n++},exit:function(){},fault:function(){},result:function(){return this.n}}"
+            };
+            GethDebugTracingOptions::default()
+                .with_tracer(GethDebugTracerType::JsTracer(code.into()))
+        }
+        _ => Default::default(),
+    };
+    let expected = run(&mut evm, &case, mode, &opts);
+    if let Some(path) = args.get(3) {
+        std::fs::write(path, &expected).unwrap()
+    }
+    if mode == "raw-pooled" {
+        release_output(run(&mut evm, &case, mode, &opts), mode);
+    }
+    COUNTS.with(|c| c.set(Some((0, 0))));
+    let measured = run(&mut evm, &case, mode, &opts);
+    let (allocs, bytes) = COUNTS.with(|c| c.take()).unwrap();
+    assert_eq!(measured, expected);
+    release_output(measured, mode);
+    if n == 0 {
+        return;
+    }
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let start = Instant::now();
+        for _ in 0..n {
+            release_output(black_box(run(&mut evm, &case, mode, &opts)), mode);
+        }
+        samples.push(start.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "{fixture},{mode},{:.3},{:.3},{:.3},{allocs},{bytes},{}",
+        samples[3],
+        samples[0],
+        samples[6],
+        expected.len()
+    );
+}
