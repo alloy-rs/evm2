@@ -271,3 +271,42 @@ fn js_db_queries_leave_access_warmth_unchanged() {
     let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(contract), ..Default::default() };
     assert_eq!(trace_tx(tracer, db, tx), json!([2100, 2600]));
 }
+
+#[test]
+fn legacy_terminal_parent_step_matches_geth() {
+    use evm2::interpreter::opcode::op::{REVERT, SELFDESTRUCT, STOP};
+
+    // Captured from Geth 849a9dfa with debug_traceCall and callTracerLegacy.
+    // The parent calls a child containing STOP, then immediately executes the final opcode.
+    let parent = Address::with_last_byte(0x42);
+    let child = Address::with_last_byte(0x44);
+    for terminal in [SELFDESTRUCT, REVERT, STOP] {
+        let mut code = bytes!("5f5f5f5f5f5f60445af1").to_vec();
+        code.push(terminal);
+        let mut db = funded_db();
+        db.insert_account_info(
+            &parent,
+            AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
+        );
+        db.insert_account_info(
+            &child,
+            AccountInfo::default().with_code(Bytecode::new_legacy(bytes!("00"))),
+        );
+        let tx =
+            TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(parent), ..Default::default() };
+        let result = trace_tx("callTracerLegacy", db, tx);
+        if terminal == STOP {
+            let calls = result["calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["type"], "CALL");
+            assert_eq!(calls[0]["to"], json!(child));
+        } else {
+            assert!(result.get("calls").is_none());
+        }
+        if terminal == REVERT {
+            assert_eq!(result["error"], "execution reverted");
+        } else {
+            assert!(result.get("error").is_none());
+        }
+    }
+}

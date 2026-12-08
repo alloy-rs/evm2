@@ -6,7 +6,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-license.workspace = true
+# The js-tracer feature embeds Geth's LGPL-licensed legacy call tracer.
+license = "(MIT OR Apache-2.0) AND LGPL-3.0-or-later"
 repository.workspace = true
 
 [lints]
