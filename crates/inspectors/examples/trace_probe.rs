@@ -14,7 +14,7 @@ use alloy_rpc_types_trace::geth::{GethDebugTracerType, GethDebugTracingOptions};
 use evm2::{
     BaseEvmTypes, Evm, Precompiles, SpecId,
     bytecode::Bytecode,
-    env::BlockEnv,
+    env::{BlockEnv, BlockEnvExt},
     ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
     evm::{AccountInfo, InMemoryDB},
 };
@@ -24,22 +24,27 @@ use evm2_inspectors::tracing::{
 use serde_json::Value;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
+    cell::{Cell, RefCell},
     hint::black_box,
     time::Instant,
 };
 
 thread_local! { static COUNTS: Cell<Option<(usize, usize)>> = const { Cell::new(None) }; }
-thread_local! { static OUTPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+thread_local! { static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
+
 fn take_buffer() -> Vec<u8> {
     OUTPUT.with(|buf| std::mem::take(&mut *buf.borrow_mut()))
 }
+
 fn release_output(bytes: Vec<u8>, mode: &str) {
     if mode == "raw-pooled" && bytes.capacity() <= 8 * 1024 * 1024 {
         OUTPUT.with(|buf| *buf.borrow_mut() = bytes);
     }
 }
+
 struct Meter;
+
 fn count(n: usize) {
     let _ = COUNTS.try_with(|c| {
         if let Some((a, b)) = c.get() {
@@ -47,6 +52,7 @@ fn count(n: usize) {
         }
     });
 }
+
 unsafe impl GlobalAlloc for Meter {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         count(l.size());
@@ -64,16 +70,20 @@ unsafe impl GlobalAlloc for Meter {
         unsafe { System.realloc(p, l, n) }
     }
 }
+
 #[global_allocator]
 static ALLOC: Meter = Meter;
+
 fn word(v: &Value) -> U256 {
     v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
 }
+
 struct Case {
     block: BlockEnv,
     tx: RecoveredTxEnvelope,
     db: InMemoryDB,
 }
+
 impl Case {
     fn new(name: &str, case_name: Option<&str>) -> Self {
         let suite: Value = serde_json::from_slice(
@@ -110,7 +120,7 @@ impl Case {
                 db.insert_account_storage(&addr, &key.parse().unwrap(), &word(value));
             }
         }
-        let block = evm2::env::BlockEnvExt {
+        let block = BlockEnvExt {
             number: word(&e["currentNumber"]),
             timestamp: word(&e["currentTimestamp"]),
             basefee: word(&e["currentBaseFee"]),
@@ -138,6 +148,7 @@ impl Case {
         Self { db, tx, block }
     }
 }
+
 fn run(
     evm: &mut Evm<'_, BaseEvmTypes>,
     case: &Case,
@@ -180,6 +191,7 @@ fn run(
         serde_json::to_vec(&out).unwrap()
     }
 }
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     assert!((3..=4).contains(&args.len()), "usage: trace_probe FIXTURE MODE ITERATIONS [OUTPUT]");
