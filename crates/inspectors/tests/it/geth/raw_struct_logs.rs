@@ -1238,6 +1238,7 @@ fn standalone_json_matches_the_typed_frame_on_reuse() {
         // The limit cuts the logs to none, to one log, and in the middle of the trace.
         for config in [
             all,
+            GethDefaultTracingOptions { disable_stack: Some(true), ..all },
             GethDefaultTracingOptions { limit: Some(1), ..all },
             GethDefaultTracingOptions { limit: Some(5_000), ..all },
         ] {
