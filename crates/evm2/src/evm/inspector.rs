@@ -1912,6 +1912,27 @@ mod tests {
     }
 
     #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn step_hook_clearing_memory_panics_on_the_next_access() {
+        struct ClearMemory;
+
+        impl Inspector<BaseEvmTypes> for ClearMemory {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                if interp.opcode() == op::MLOAD {
+                    interp.memory_mut().clear();
+                }
+            }
+        }
+
+        run_evm_with_inspector(
+            vec![op::PUSH0, op::PUSH0, op::MSTORE, op::PUSH0, op::MLOAD, op::STOP],
+            &MessageExt::default(),
+            100_000,
+            ClearMemory,
+        );
+    }
+
+    #[test]
     fn call_hook_overwriting_caller_memory_changes_child_input() {
         struct OverwriteCallerMemory;
 

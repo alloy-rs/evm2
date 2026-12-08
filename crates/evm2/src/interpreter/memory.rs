@@ -157,7 +157,7 @@ impl Memory {
     fn slice_range(&self, range: Range<usize>) -> &[u8] {
         match self.data.get(range.clone()) {
             Some(slice) => slice,
-            None => debug_unreachable!("slice OOB: {range:?}; len: {}", self.len()),
+            None => slice_oob(range, self.len()),
         }
     }
 
@@ -167,7 +167,7 @@ impl Memory {
         let len = self.len();
         match self.data.get_mut(range.clone()) {
             Some(slice) => slice,
-            None => debug_unreachable!("slice OOB: {range:?}; len: {len}"),
+            None => slice_oob(range, len),
         }
     }
 
@@ -195,20 +195,6 @@ impl Memory {
         }
     }
 
-    /// Writes bytes into memory without bounds checks.
-    ///
-    /// # Safety
-    ///
-    /// If `value` is non-empty, `offset..offset + value.len()` must be in bounds.
-    #[inline]
-    pub(crate) unsafe fn set_unchecked(&mut self, offset: usize, value: &[u8]) {
-        if !value.is_empty() {
-            unsafe {
-                self.data.get_unchecked_mut(offset..offset + value.len()).copy_from_slice(value);
-            }
-        }
-    }
-
     /// Writes a data slice into memory with zero padding.
     ///
     /// # Panics
@@ -217,7 +203,7 @@ impl Memory {
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn set_data(&mut self, memory_offset: usize, data_offset: usize, len: usize, data: &[u8]) {
-        unsafe { set_data(&mut self.data, data, memory_offset, data_offset, len) };
+        set_data(&mut self.data, data, memory_offset, data_offset, len);
     }
 
     /// Copies bytes within memory.
@@ -246,20 +232,28 @@ impl Memory {
     }
 }
 
-unsafe fn set_data(dst: &mut [u8], src: &[u8], dst_offset: usize, src_offset: usize, len: usize) {
+fn set_data(dst: &mut [u8], src: &[u8], dst_offset: usize, src_offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    if src_offset >= src.len() {
-        dst.get_mut(dst_offset..dst_offset + len).unwrap().fill(0);
-        return;
-    }
-    let src_end = min(src_offset + len, src.len());
-    let src_len = src_end - src_offset;
-    debug_assert!(src_offset < src.len() && src_end <= src.len());
-    let data = unsafe { src.get_unchecked(src_offset..src_end) };
-    unsafe { dst.get_unchecked_mut(dst_offset..dst_offset + src_len).copy_from_slice(data) };
-    unsafe { dst.get_unchecked_mut(dst_offset + src_len..dst_offset + len).fill(0) };
+    let Some(dst_end) = dst_offset.checked_add(len) else {
+        slice_oob(dst_offset..usize::MAX, dst.len())
+    };
+    let dst_len = dst.len();
+    let Some(dst) = dst.get_mut(dst_offset..dst_end) else {
+        slice_oob(dst_offset..dst_end, dst_len)
+    };
+    let src = src.get(src_offset..).unwrap_or_default();
+    let (data, zeros) = dst.split_at_mut(min(len, src.len()));
+    data.copy_from_slice(&src[..data.len()]);
+    zeros.fill(0);
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn slice_oob(range: Range<usize>, len: usize) -> ! {
+    panic!("memory slice out of bounds: {range:?}; len: {len}")
 }
 
 #[cfg(test)]
@@ -344,5 +338,45 @@ mod tests {
             Err(InstrStop::MemoryLimitOOG)
         );
         assert_eq!(memory.len(), 0);
+    }
+    #[test]
+    fn set_data_copies_and_zero_pads() {
+        let mut memory = Memory::new();
+        memory.resize(0, 8).unwrap();
+        memory.set(0, &[0xff; 8]);
+
+        memory.set_data(1, 2, 4, &[1, 2, 3, 4]);
+        assert_eq!(memory.as_slice(), [0xff, 3, 4, 0, 0, 0xff, 0xff, 0xff]);
+
+        memory.set_data(0, usize::MAX, 2, &[1, 2, 3, 4]);
+        assert_eq!(memory.as_slice(), [0, 0, 4, 0, 0, 0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn set_data_panics_out_of_bounds() {
+        let mut memory = Memory::new();
+        memory.resize(0, 4).unwrap();
+        memory.set_data(2, 0, 8, &[0xaa; 8]);
+    }
+
+    #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn set_data_panics_on_offset_overflow() {
+        let mut memory = Memory::new();
+        memory.resize(0, 4).unwrap();
+        memory.set_data(usize::MAX, 0, 2, &[0xaa; 2]);
+    }
+
+    #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn get_word_panics_out_of_bounds() {
+        Memory::new().get_word(0);
+    }
+
+    #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn set_panics_out_of_bounds() {
+        Memory::new().set(0, &[1]);
     }
 }
