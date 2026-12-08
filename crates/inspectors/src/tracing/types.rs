@@ -383,9 +383,23 @@ impl CallTraceNode {
 
     /// Converts this node into a parity `TransactionTrace`
     pub fn parity_transaction_trace(&self, trace_address: Vec<usize>) -> TransactionTrace {
-        self.parity_transaction_trace_with(trace_address, self.trace.data.clone(), || {
-            self.trace.output.clone()
-        })
+        self.transaction_trace_with_error(
+            trace_address,
+            self.trace.as_error_msg(TraceStyle::Parity),
+        )
+    }
+
+    pub(super) fn transaction_trace_with_error(
+        &self,
+        trace_address: Vec<usize>,
+        error: Option<String>,
+    ) -> TransactionTrace {
+        self.parity_transaction_trace_with(
+            trace_address,
+            self.trace.data.clone(),
+            || self.trace.output.clone(),
+            error,
+        )
     }
 
     /// Moves a consumed node's byte buffers into the RPC trace.
@@ -395,7 +409,12 @@ impl CallTraceNode {
     ) -> TransactionTrace {
         let data = core::mem::take(&mut self.trace.data);
         let output = core::mem::take(&mut self.trace.output);
-        self.parity_transaction_trace_with(trace_address, data, || output)
+        self.parity_transaction_trace_with(
+            trace_address,
+            data,
+            || output,
+            self.trace.as_error_msg(TraceStyle::Parity),
+        )
     }
 
     fn parity_transaction_trace_with(
@@ -403,11 +422,11 @@ impl CallTraceNode {
         trace_address: Vec<usize>,
         data: Bytes,
         output: impl FnOnce() -> Bytes,
+        error: Option<String>,
     ) -> TransactionTrace {
         let action = self.parity_action_with(data);
         let result = (!self.trace.is_error() || self.trace.is_revert())
             .then(|| self.parity_trace_output_with(output()));
-        let error = self.trace.as_error_msg(TraceStyle::Parity);
         TransactionTrace { action, error, result, trace_address, subtraces: self.children.len() }
     }
 

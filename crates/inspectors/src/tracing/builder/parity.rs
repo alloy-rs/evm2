@@ -1,8 +1,12 @@
 use crate::tracing::{
+    config::TraceStyle,
     types::{CallKind, CallTraceNode, CallTraceStep, StepDelta, TraceMemberOrder},
     utils::load_account_code,
 };
-use alloc::{string::ToString, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use alloy_primitives::{
     Address, Bytes, U64,
     map::{HashMap, HashSet},
@@ -448,7 +452,14 @@ pub(crate) fn flat_call_traces(
             .iter()
             .copied()
             .filter(move |&i| !filtering || !exclusion.excludes(&nodes[i]));
-        let mut trace = node.parity_transaction_trace(address);
+        let error = node.trace.as_error_msg(TraceStyle::Geth).map(|error| {
+            if config.convert_parity_errors.unwrap_or_default() {
+                convert_flat_error(error)
+            } else {
+                error
+            }
+        });
+        let mut trace = node.transaction_trace_with_error(address, error);
         if filtering {
             trace.subtraces = children.clone().count();
         }
@@ -463,6 +474,26 @@ pub(crate) fn flat_call_traces(
         (trace, children, last)
     });
     collect_traces(iter.map(|trace| localize(trace, info)))
+}
+
+/// Geth's flat tracer preserves native messages outside its explicit conversion table.
+fn convert_flat_error(error: String) -> String {
+    let parity = match error.as_str() {
+        "contract creation code storage out of gas"
+        | "out of gas"
+        | "gas uint64 overflow"
+        | "max code size exceeded" => "Out of gas",
+        "invalid jump destination" => "Bad jump destination",
+        "execution reverted" => "Reverted",
+        "return data out of bounds" => "Out of bounds",
+        "stack limit reached 1024 (1023)" => "Out of stack",
+        "precompiled failed" | "invalid input length" => "Built-in failed",
+        e if e.starts_with("out of gas:") => "Out of gas",
+        e if e.starts_with("invalid opcode:") => "Bad instruction",
+        e if e.starts_with("stack underflow") => "Stack underflow",
+        _ => return error,
+    };
+    parity.into()
 }
 
 fn selfdestruct_child(
@@ -646,6 +677,34 @@ mod tests {
     use crate::tracing::types::{CallTrace, SelfdestructTrace};
     use alloc::{boxed::Box, vec};
     use alloy_primitives::U256;
+
+    #[test]
+    fn flat_error_conversion_is_opt_in() {
+        for (status, native, converted) in [
+            (InstrStop::Revert, "execution reverted", "Reverted"),
+            (InstrStop::InvalidJump, "invalid jump destination", "Bad jump destination"),
+            (
+                InstrStop::OutOfFunds,
+                "insufficient balance for transfer",
+                "insufficient balance for transfer",
+            ),
+        ] {
+            let mut node = CallTraceNode::default();
+            node.trace.status = Some(status);
+            for (option, expected) in
+                [(None, native), (Some(false), native), (Some(true), converted)]
+            {
+                let opts = FlatCallConfig { convert_parity_errors: option, ..Default::default() };
+                let result = flat_call_traces(
+                    core::slice::from_ref(&node),
+                    &opts,
+                    0,
+                    TransactionInfo::default(),
+                );
+                assert_eq!(result[0].trace.error.as_deref(), Some(expected));
+            }
+        }
+    }
 
     #[test]
     fn test_parity_suicide_simple_call() {
