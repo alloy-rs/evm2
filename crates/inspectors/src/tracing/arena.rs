@@ -14,7 +14,7 @@ pub struct CallTraceArena {
 
 impl Default for CallTraceArena {
     fn default() -> Self {
-        let mut this = Self { arena: Vec::with_capacity(8) };
+        let mut this = Self { arena: Vec::with_capacity(1) };
         this.clear();
         this
     }

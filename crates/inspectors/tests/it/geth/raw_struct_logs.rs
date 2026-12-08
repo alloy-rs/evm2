@@ -1220,3 +1220,43 @@ fn raw_struct_logs_count_steps_while_a_pending_create_can_clear_the_budget() {
     assert_eq!(forced["structLogs"], json!([]));
     assert_eq!(run(&roots, config, limits, OpcodeSet::EMPTY), forced);
 }
+
+#[test]
+fn call_trace_json_matches_the_builders() {
+    for spec in [SpecId::CANCUN, SpecId::AMSTERDAM] {
+        for code in [call(op::CALL, RETURNER, ALL_GAS), busy_code(), vec![op::INVALID]] {
+            let inspector = TracingInspector::new(TracingInspectorConfig::default_parity());
+            let mut evm = Context::mainnet()
+                .with_db(db_with(code))
+                .modify_cfg_chained(|cfg| cfg.spec = spec)
+                .build_mainnet_with_inspector(inspector);
+            let result = evm.inspect_tx(call_contract()).unwrap();
+            let inspector = evm.inspector;
+            let tx_result = &result.tx_result.result;
+            for config in [
+                CallConfig::default(),
+                CallConfig::default().with_log(),
+                CallConfig::default().only_top_call(),
+            ] {
+                let expected =
+                    inspector.geth_builder().geth_call_traces_with_result_gas(config, tx_result);
+                let actual = inspector.geth_call_trace_json(config, tx_result);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&actual).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+            }
+            let gas = tx_result.tx_gas_used();
+            let expected = inspector
+                .clone()
+                .into_parity_builder()
+                .with_transaction_gas_used(gas)
+                .into_transaction_traces();
+            let actual = inspector.into_parity_call_trace_json(gas);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+    }
+}

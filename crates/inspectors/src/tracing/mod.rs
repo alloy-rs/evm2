@@ -32,6 +32,9 @@ pub use builder::{
     parity::{self, ParityTraceBuilder, PrecompileExclusion},
 };
 
+#[cfg(feature = "std")]
+mod call_json;
+
 mod config;
 pub use config::{StackSnapshotType, TracingInspectorConfig};
 
