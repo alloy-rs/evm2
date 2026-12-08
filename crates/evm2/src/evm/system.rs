@@ -121,12 +121,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// deploy protocol system contracts or synthesize their bytecode.
     ///
     /// The active inspector observes the call only when [`Evm::set_inspect_system_calls`] is set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the EVM is executing, like [`Evm::transact`].
     pub fn system_call(&mut self, tx: SystemTx) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
+        self.assert_dispatch_allowed();
         let result = if self.inspect_system_calls {
             self.execute_system_call(tx)
         } else {
-            // Restores the inspector also when the call unwinds, so a borrowed inspector's scope
-            // still finds it installed.
+            // Restores the inspector also when the call unwinds.
             let inspector = self.inspector.take();
             let mut guard = DropGuard::new((&mut *self, inspector), |(evm, inspector)| {
                 evm.inspector = inspector
