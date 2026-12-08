@@ -152,23 +152,23 @@ impl Memory {
         new_words.saturating_mul(32) as u64 > self.memory_limit
     }
 
+    /// Returns `offset..offset + len`.
+    ///
+    /// Takes one branch: memory is at most `isize::MAX` bytes long, so if `offset + len` wraps,
+    /// `offset` or `len` is out of bounds. Masking `len` to its sign bit instead of using it
+    /// directly lets the check fold away for constant and slice lengths.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the range is out of bounds.
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
-    fn slice_range(&self, range: Range<usize>) -> &[u8] {
-        match self.data.get(range.clone()) {
-            Some(slice) => slice,
-            None => slice_oob(range, self.len()),
+    fn checked_range(&self, offset: usize, len: usize) -> Range<usize> {
+        let end = offset.wrapping_add(len);
+        if offset.max(end).max(len & !(isize::MAX as usize)) > self.len() {
+            slice_oob(offset, len, self.len());
         }
-    }
-
-    #[inline]
-    #[cfg_attr(debug_assertions, track_caller)]
-    fn slice_range_mut(&mut self, range: Range<usize>) -> &mut [u8] {
-        let len = self.len();
-        match self.data.get_mut(range.clone()) {
-            Some(slice) => slice,
-            None => slice_oob(range, len),
-        }
+        offset..end
     }
 
     /// Reads a word from memory.
@@ -179,7 +179,10 @@ impl Memory {
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn get_word(&self, offset: usize) -> Word {
-        Word::from_be_slice(self.slice_range(offset..offset + 32))
+        let range = self.checked_range(offset, 32);
+        // SAFETY: `checked_range` returns an in-bounds range.
+        let word = unsafe { self.data.get_unchecked(range) };
+        Word::from_be_slice(word)
     }
 
     /// Writes bytes into memory.
@@ -191,7 +194,9 @@ impl Memory {
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn set(&mut self, offset: usize, value: &[u8]) {
         if !value.is_empty() {
-            self.slice_range_mut(offset..offset + value.len()).copy_from_slice(value);
+            let range = self.checked_range(offset, value.len());
+            // SAFETY: `checked_range` returns an in-bounds range.
+            unsafe { self.data.get_unchecked_mut(range) }.copy_from_slice(value);
         }
     }
 
@@ -203,7 +208,16 @@ impl Memory {
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn set_data(&mut self, memory_offset: usize, data_offset: usize, len: usize, data: &[u8]) {
-        set_data(&mut self.data, data, memory_offset, data_offset, len);
+        if len == 0 {
+            return;
+        }
+        let range = self.checked_range(memory_offset, len);
+        // SAFETY: `checked_range` returns an in-bounds range.
+        let dst = unsafe { self.data.get_unchecked_mut(range) };
+        let data = data.get(data_offset..).unwrap_or_default();
+        let (copied, zeroed) = dst.split_at_mut(min(len, data.len()));
+        copied.copy_from_slice(&data[..copied.len()]);
+        zeroed.fill(0);
     }
 
     /// Copies bytes within memory.
@@ -228,32 +242,17 @@ impl Memory {
         if len == 0 {
             return &[];
         }
-        self.slice_range(offset..offset + len)
+        let range = self.checked_range(offset, len);
+        // SAFETY: `checked_range` returns an in-bounds range.
+        unsafe { self.data.get_unchecked(range) }
     }
-}
-
-fn set_data(dst: &mut [u8], src: &[u8], dst_offset: usize, src_offset: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let Some(dst_end) = dst_offset.checked_add(len) else {
-        slice_oob(dst_offset..usize::MAX, dst.len())
-    };
-    let dst_len = dst.len();
-    let Some(dst) = dst.get_mut(dst_offset..dst_end) else {
-        slice_oob(dst_offset..dst_end, dst_len)
-    };
-    let src = src.get(src_offset..).unwrap_or_default();
-    let (data, zeros) = dst.split_at_mut(min(len, src.len()));
-    data.copy_from_slice(&src[..data.len()]);
-    zeros.fill(0);
 }
 
 #[cold]
 #[inline(never)]
 #[track_caller]
-fn slice_oob(range: Range<usize>, len: usize) -> ! {
-    panic!("memory slice out of bounds: {range:?}; len: {len}")
+fn slice_oob(offset: usize, len: usize, memory_len: usize) -> ! {
+    panic!("memory slice out of bounds: offset {offset}, len {len}; memory len: {memory_len}")
 }
 
 #[cfg(test)]
@@ -379,5 +378,29 @@ mod tests {
     #[should_panic = "memory slice out of bounds"]
     fn set_panics_out_of_bounds() {
         Memory::new().set(0, &[1]);
+    }
+
+    #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn get_word_panics_on_offset_overflow() {
+        let mut memory = Memory::new();
+        memory.resize(0, 32).unwrap();
+        memory.get_word(usize::MAX - 31);
+    }
+
+    #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn slice_panics_on_len_overflow() {
+        let mut memory = Memory::new();
+        memory.resize(0, 4).unwrap();
+        memory.slice(1, usize::MAX);
+    }
+
+    #[test]
+    #[should_panic = "memory slice out of bounds"]
+    fn set_data_panics_on_len_overflow() {
+        let mut memory = Memory::new();
+        memory.resize(0, 4).unwrap();
+        memory.set_data(2, 0, usize::MAX - 1, &[]);
     }
 }
