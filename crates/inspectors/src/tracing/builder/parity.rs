@@ -484,6 +484,8 @@ fn convert_flat_error(error: String) -> String {
         | "gas uint64 overflow"
         | "max code size exceeded" => "Out of gas",
         "invalid jump destination" => "Bad jump destination",
+        // evm2 omits the opcode name for undefined, inactive and malformed instructions.
+        "invalid opcode" => "Bad instruction",
         "execution reverted" => "Reverted",
         "return data out of bounds" => "Out of bounds",
         "stack limit reached 1024 (1023)" => "Out of stack",
@@ -683,6 +685,9 @@ mod tests {
         for (status, native, converted) in [
             (InstrStop::Revert, "execution reverted", "Reverted"),
             (InstrStop::InvalidJump, "invalid jump destination", "Bad jump destination"),
+            (InstrStop::OpcodeNotFound, "invalid opcode", "Bad instruction"),
+            (InstrStop::NotActivated, "invalid opcode", "Bad instruction"),
+            (InstrStop::InvalidImmediateEncoding, "invalid opcode", "Bad instruction"),
             (
                 InstrStop::OutOfFunds,
                 "insufficient balance for transfer",
