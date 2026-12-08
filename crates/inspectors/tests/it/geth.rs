@@ -3475,6 +3475,9 @@ const CODE_HASH_SENDER: Address = address!("a94f5374fce5edbc8e2a8697c15331677e6e
 const CODE_HASH_COINBASE: Address = address!("2adc25665018aa1fe0e6bc666dac8fc2697ff9ba");
 const CODE_HASH_CONTRACT: Address = address!("00000000000000000000000000000000000000cc");
 
+/// The `codeHash` of each account by address.
+type CodeHashes = Vec<(Address, B256)>;
+
 fn contract_info(code: Bytes) -> AccountInfo {
     AccountInfo::default().with_code(Bytecode::new_raw(code))
 }
@@ -3520,7 +3523,7 @@ fn trace_code_hashes(
     spec: SpecId,
     accounts: Vec<(Address, AccountInfo)>,
     tx: TxEnv,
-) -> (Vec<(Address, B256)>, Vec<(Address, B256)>) {
+) -> (CodeHashes, CodeHashes) {
     let mut db = InMemoryDB::default();
     db.insert_account_info(
         &CODE_HASH_SENDER,
