@@ -8,7 +8,7 @@ use crate::{
     },
 };
 
-/// Runs a frame without an inspector to its stop.
+/// Runs a frame without opcode step hooks to its stop or config reload.
 ///
 /// # Safety
 ///
@@ -18,9 +18,7 @@ pub(in crate::interpreter) unsafe fn run<T: EvmTypesHost, C: EvmConfig<T>>(
     interpreter: &mut Interpreter<'_, '_, T>,
 ) -> InstrStop {
     let (state, mut pc, mut raw_stack) = run_state(interpreter);
-    // SAFETY: This is the only stack borrow outside inspector callbacks.
-    let backing = unsafe { raw_stack.borrow() };
-    let (backing, mut len) = (backing.stack, backing.len);
+    let mut len = raw_stack.len();
     let mut gas = imp::loop_state(state.gas_mut());
 
     macro_rules! arms {
@@ -35,7 +33,9 @@ pub(in crate::interpreter) unsafe fn run<T: EvmTypesHost, C: EvmConfig<T>>(
                             } else {
                                 $op
                             };
-                            let mut stack = Stack::new(&mut *backing, len);
+                            // SAFETY: Reborrow the prepared stack for this handler, as the table loop does.
+                            let backing = unsafe { raw_stack.borrow() };
+                            let mut stack = Stack::new(backing.stack, len);
                             let (next_pc, next_gas) = dispatch_inner::<T, C, _>(
                                 pc,
                                 stack.as_mut(),

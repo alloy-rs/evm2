@@ -6,12 +6,12 @@
 //! the match, which lets the compiler copy the match's indirect jump into the arms so that each
 //! one gets its own branch prediction history.
 //!
-//! Only frames that run without an inspector use it, on the config its function was
-//! instantiated for. The others keep the table loop.
+//! Frames without opcode step hooks use it on the config its function was instantiated for.
+//! Frames with opcode hooks keep the table loop.
 
 use crate::interpreter::{InstrStop, Interpreter};
 
-/// Runs a frame without an inspector to its stop.
+/// Runs a frame without opcode step hooks to its stop or config reload.
 ///
 /// Calling it requires a prepared interpreter, as for the loops themselves.
 pub(crate) type MatchLoop<T> = unsafe fn(&mut Interpreter<'_, '_, T>) -> InstrStop;

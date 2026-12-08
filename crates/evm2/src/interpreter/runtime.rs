@@ -641,6 +641,15 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             let stop = if self.steps == OpcodeSet::ALL {
                 dispatch::run(self, instructions)
             } else {
+                #[cfg(dispatch_match)]
+                if self.steps == OpcodeSet::EMPTY {
+                    // SAFETY: prepare_run installed this frame and its config. Hooked opcodes
+                    // still request a reload when a callback changes the inspector config.
+                    unsafe { (self.execution_config_detached().match_loop)(self) }
+                } else {
+                    self.run_inspected_table(instructions)
+                }
+                #[cfg(not(dispatch_match))]
                 self.run_inspected_table(instructions)
             };
             if stop != InstrStop::Reload {
