@@ -316,7 +316,8 @@ impl RawStructLogInspector {
             // Every log begins with this literal. Only a log separator can match it.
             const NEXT_LOG: &[u8] = b",{\"pc\":";
             let start = self.logs.windows(NEXT_LOG.len()).rposition(|w| w == NEXT_LOG).unwrap_or(0);
-            let before = self.json_len - (self.logs.len() - start - 1) as u64;
+            let before =
+                if start == 0 { 0 } else { self.json_len - (self.logs.len() - start - 1) as u64 };
             // The geth limit includes the first log that crosses it. The recording budget
             // excludes it.
             if !over_budget && self.opts.limit.is_none_or(|limit| before <= limit) {
