@@ -1912,8 +1912,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic = "memory slice out of bounds"]
-    fn step_hook_clearing_memory_panics_on_the_next_access() {
+    fn step_hook_clearing_memory_zeroes_paid_memory_on_the_next_access() {
         struct ClearMemory;
 
         impl Inspector<BaseEvmTypes> for ClearMemory {
@@ -1924,12 +1923,24 @@ mod tests {
             }
         }
 
-        run_evm_with_inspector(
-            vec![op::PUSH0, op::PUSH0, op::MSTORE, op::PUSH0, op::MLOAD, op::STOP],
-            &MessageExt::default(),
-            100_000,
-            ClearMemory,
-        );
+        let code = vec![
+            op::PUSH1,
+            0xaa,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH0,
+            op::MLOAD,
+            op::PUSH0,
+            op::MSTORE,
+            op::MSIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        let (result, _, _) =
+            run_evm_with_inspector(code, &MessageExt::default(), 100_000, ClearMemory);
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(result.output[..], [0; 32]);
     }
 
     #[test]

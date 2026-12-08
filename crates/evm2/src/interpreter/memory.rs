@@ -103,6 +103,10 @@ impl Memory {
     }
 
     /// Resizes memory to cover `offset..offset + len` and charges EVM expansion gas.
+    ///
+    /// On `Ok`, `offset + len` does not overflow and memory is at least that long, even if
+    /// memory was shrunk below the words that gas has already paid for: those words are zeroed
+    /// back in without charging again. The `*_unchecked` accessors rely on this.
     #[inline]
     pub fn resize_evm(
         &mut self,
@@ -111,9 +115,11 @@ impl Memory {
         offset: usize,
         len: usize,
     ) -> Result {
-        let new_num_words = num_words(offset.saturating_add(len));
-        if new_num_words > gas.memory().words_num {
-            return self.resize_evm_cold(gas, gas_params, new_num_words);
+        let end = offset.saturating_add(len);
+        // `end > words_num * 32` is `num_words(end) > words_num`. Taking the minimum with the
+        // length keeps the expansion and the bounds check in one branch.
+        if end > self.len().min(gas.memory().words_num.wrapping_mul(32)) {
+            return self.resize_evm_cold(gas, gas_params, end);
         }
 
         Ok(())
@@ -121,28 +127,28 @@ impl Memory {
 
     #[cold]
     #[inline(never)]
-    fn resize_evm_cold(
-        &mut self,
-        gas: &mut Gas,
-        gas_params: &GasParams,
-        new_num_words: usize,
-    ) -> Result {
+    fn resize_evm_cold(&mut self, gas: &mut Gas, gas_params: &GasParams, end: usize) -> Result {
+        let new_num_words = num_words(end);
         let Some(new_size) = new_num_words.checked_mul(32) else {
             cold_path();
             return Err(InstrStop::MemoryOOG);
         };
 
-        let cost = gas_params.memory_cost(new_num_words);
-        let cost = gas.memory_mut().set_words_num(new_num_words, cost).unwrap_or_default();
+        if new_num_words > gas.memory().words_num {
+            let cost = gas_params.memory_cost(new_num_words);
+            let cost = gas.memory_mut().set_words_num(new_num_words, cost).unwrap_or_default();
 
-        gas.spend(cost).map_err(|_| InstrStop::MemoryOOG)?;
+            gas.spend(cost).map_err(|_| InstrStop::MemoryOOG)?;
 
-        if self.limit_reached(new_num_words) {
-            cold_path();
-            return Err(InstrStop::MemoryLimitOOG);
+            if self.limit_reached(new_num_words) {
+                cold_path();
+                return Err(InstrStop::MemoryLimitOOG);
+            }
         }
 
-        self.resize_to(new_size);
+        if new_size > self.len() {
+            self.resize_to(new_size);
+        }
         Ok(())
     }
 
@@ -246,6 +252,109 @@ impl Memory {
         // SAFETY: `checked_range` returns an in-bounds range.
         unsafe { self.data.get_unchecked(range) }
     }
+
+    /// Reads a word from memory without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// `offset..offset + 32` must be in bounds, such as after a successful
+    /// [`resize_evm`](Self::resize_evm) of that range with no memory change in between.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub unsafe fn get_word_unchecked(&self, offset: usize) -> Word {
+        // SAFETY: The caller guarantees that the range is in bounds.
+        let word = unsafe { self.unchecked_range(offset, 32) };
+        Word::from_be_slice(word)
+    }
+
+    /// Writes bytes into memory without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// `offset..offset + value.len()` must be in bounds, as for
+    /// [`get_word_unchecked`](Self::get_word_unchecked).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub unsafe fn set_unchecked(&mut self, offset: usize, value: &[u8]) {
+        // SAFETY: The caller guarantees that the range is in bounds.
+        unsafe { self.unchecked_range_mut(offset, value.len()) }.copy_from_slice(value);
+    }
+
+    /// Writes a data slice into memory with zero padding without bounds checks on memory.
+    ///
+    /// `data_offset` and `len` may exceed `data`: the rest is zero-filled.
+    ///
+    /// # Safety
+    ///
+    /// `memory_offset..memory_offset + len` must be in bounds, as for
+    /// [`get_word_unchecked`](Self::get_word_unchecked).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub unsafe fn set_data_unchecked(
+        &mut self,
+        memory_offset: usize,
+        data_offset: usize,
+        len: usize,
+        data: &[u8],
+    ) {
+        // SAFETY: The caller guarantees that the range is in bounds.
+        let dst = unsafe { self.unchecked_range_mut(memory_offset, len) };
+        let data = data.get(data_offset..).unwrap_or_default();
+        let (copied, zeroed) = dst.split_at_mut(min(len, data.len()));
+        copied.copy_from_slice(&data[..copied.len()]);
+        zeroed.fill(0);
+    }
+
+    /// Copies bytes within memory without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// `dst..dst + len` and `src..src + len` must be in bounds, as for
+    /// [`get_word_unchecked`](Self::get_word_unchecked).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub unsafe fn copy_unchecked(&mut self, dst: usize, src: usize, len: usize) {
+        debug_assert!(self.in_bounds(dst, len) && self.in_bounds(src, len));
+        // SAFETY: The caller guarantees that both ranges are in bounds; `ptr::copy` allows overlap.
+        unsafe {
+            let ptr = self.data.as_mut_ptr();
+            core::ptr::copy(ptr.add(src), ptr.add(dst), len);
+        }
+    }
+
+    /// Returns a memory slice without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// `offset..offset + len` must be in bounds, as for
+    /// [`get_word_unchecked`](Self::get_word_unchecked).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub unsafe fn slice_unchecked(&self, offset: usize, len: usize) -> &[u8] {
+        // SAFETY: The caller guarantees that the range is in bounds.
+        unsafe { self.unchecked_range(offset, len) }
+    }
+
+    #[inline]
+    fn in_bounds(&self, offset: usize, len: usize) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.len())
+    }
+
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    unsafe fn unchecked_range(&self, offset: usize, len: usize) -> &[u8] {
+        debug_assert!(self.in_bounds(offset, len), "memory range out of bounds");
+        // SAFETY: The caller guarantees that the range is in bounds.
+        unsafe { self.data.get_unchecked(offset..offset + len) }
+    }
+
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    unsafe fn unchecked_range_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
+        debug_assert!(self.in_bounds(offset, len), "memory range out of bounds");
+        // SAFETY: The caller guarantees that the range is in bounds.
+        unsafe { self.data.get_unchecked_mut(offset..offset + len) }
+    }
 }
 
 #[cold]
@@ -297,6 +406,26 @@ mod tests {
         assert_eq!(gas.remaining(), 94);
         assert_eq!(gas.memory().words_num, 2);
         assert_eq!(memory.len(), 64);
+    }
+
+    #[test]
+    fn resize_evm_restores_paid_memory_without_charging() {
+        let gas_params = Version::new(SpecId::FRONTIER).gas_params;
+        let mut gas = Gas::new(100);
+        let mut memory = Memory::new();
+        memory.resize_evm(&mut gas, &gas_params, 0, 64).unwrap();
+        memory.set(0, &[0xaa; 64]);
+        assert_eq!(gas.remaining(), 94);
+
+        memory.clear();
+        memory.resize_evm(&mut gas, &gas_params, 32, 1).unwrap();
+        assert_eq!(gas.remaining(), 94);
+        assert_eq!(gas.memory().words_num, 2);
+        assert_eq!(memory.as_slice(), [0; 64]);
+
+        memory.resize_evm(&mut gas, &gas_params, 64, 1).unwrap();
+        assert_eq!(gas.remaining(), 91);
+        assert_eq!(memory.len(), 96);
     }
 
     #[test]

@@ -151,7 +151,8 @@ fn log_common<T: EvmTypesHost>(
     host.log(
         destination,
         unsafe { topics.get_unchecked(..n) }.into(),
-        memory.slice(offset, len).into(),
+        // SAFETY: `resize_memory` succeeded for this range, and nothing ran in between.
+        unsafe { memory.slice_unchecked(offset, len) }.into(),
     );
     Ok(())
 }
