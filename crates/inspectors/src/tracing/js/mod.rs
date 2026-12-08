@@ -354,6 +354,9 @@ impl JsInspector {
     pub fn try_clone(&self) -> Result<Self, JsInspectorError> {
         self.ensure_not_interrupted()?;
         let mut inspector = Self::new(self.code.clone(), self.config.clone())?;
+        if self.legacy_hooks.as_ref().is_some_and(|hooks| hooks.all_steps) {
+            inspector.set_runtime_limits(self.ctx.runtime_limits());
+        }
         inspector.interrupt = self.interrupt.clone();
         Ok(inspector)
     }
@@ -2248,14 +2251,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_builtin_uses_complete_callbacks_with_custom_limits_after_reset() {
+    fn legacy_builtin_keeps_explicit_limits_across_clone_and_reset() {
         let contract = Some(bytes!("600160006000f000"));
         let normal = run_trace(&format!("{LEGACY_CALL_SOURCE}\n"), contract.clone(), true);
         let mut named =
             JsInspector::new("callTracerLegacy".into(), serde_json::Value::Null).unwrap();
-        let limits = named.ctx.runtime_limits();
+        let mut limits = named.ctx.runtime_limits();
+        limits.set_recursion_limit(RECURSION_LIMIT - 1);
         named.set_runtime_limits(limits);
+        let mut named = named.try_clone().unwrap();
         named.fuse().unwrap();
+        assert!(named.legacy_hooks.as_ref().unwrap().all_steps);
+        assert_eq!(named.ctx.runtime_limits().recursion_limit(), RECURSION_LIMIT - 1);
         assert_eq!(try_run_tx(named, contract, true, U256::ZERO, legacy_tx(1024)).unwrap(), normal);
     }
 
