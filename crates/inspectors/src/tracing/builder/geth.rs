@@ -5,7 +5,7 @@ use crate::tracing::{
 };
 use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, vec, vec::Vec};
 use alloy_primitives::{
-    Address, B256, Bytes, U256,
+    Address, B256, Bytes, KECCAK256_EMPTY, U256,
     map::{AddressMap, AddressSet, HashMap},
 };
 use alloy_rpc_types_trace::geth::{
@@ -473,6 +473,7 @@ impl<'a> GethTraceBuilder<'a> {
             }
             let code = if code_enabled { load_account_code(db, &db_acc)? } else { None };
             let mut acc_state = account_state(&db_acc, code);
+            acc_state.code_hash = listed_code_hash(db_acc.code_hash);
 
             // insert the original value of all loaded storage slots
             if storage_enabled {
@@ -519,6 +520,20 @@ impl<'a> GethTraceBuilder<'a> {
             );
 
             let mut pre_state = account_state(&db_acc, pre_code);
+
+            // Geth reports the code hash in both modes, whatever `disableCode` says. `post` takes the
+            // hash after the transaction, zero for an account that no longer exists, wherever it
+            // differs from the hash before, which is the empty code's for an account without code.
+            pre_state.code_hash = listed_code_hash(db_acc.code_hash);
+            let post_code_hash = changed_acc.current.map_or(B256::ZERO, |info| {
+                if info.code_hash.is_zero() { KECCAK256_EMPTY } else { info.code_hash }
+            });
+            post_state.code_hash =
+                if post_code_hash == pre_state.code_hash.unwrap_or(KECCAK256_EMPTY) {
+                    pre_state.code_hash
+                } else {
+                    Some(post_code_hash)
+                };
 
             // Geth reports `"code":"0x"` when the transaction clears the code the account had.
             if pre_state.code.is_some() && post_state.code.is_none() {
@@ -615,6 +630,12 @@ fn account_state(info: &AccountInfo, code: Option<Bytes>) -> AccountState {
             .with_extension(AccountExtension::from_shared(info.extension.clone().into_shared()));
     }
     state
+}
+
+/// Returns the code hash geth lists for an account in the prestate: none for an account without
+/// code, whose hash is zero or the empty code's.
+fn listed_code_hash(code_hash: B256) -> Option<B256> {
+    (!code_hash.is_zero() && code_hash != KECCAK256_EMPTY).then_some(code_hash)
 }
 
 #[cfg(test)]
@@ -942,6 +963,7 @@ mod tests {
                             U256::ZERO,
                             code_enabled.then(|| code.original_bytes()),
                         )
+                        .with_code_hash(code.hash_slow())
                     ),
                 ]))),
             );

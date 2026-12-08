@@ -3356,7 +3356,11 @@ fn test_geth_prestate_diff_reports_cleared_code() {
     assert_eq!(diff.post[&authority].nonce, Some(1));
     assert_eq!(
         serde_json::to_value(&diff.post[&authority]).unwrap(),
-        serde_json::json!({ "code": "0x", "nonce": 1 })
+        serde_json::json!({
+            "code": "0x",
+            "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+            "nonce": 1
+        })
     );
 }
 
@@ -3427,6 +3431,7 @@ fn test_geth_prestate_diff_selfdestruct_keeps_read_slots() {
         serde_json::json!({
             "balance": "0x7",
             "code": "0x6001545060025450733333333333333333333333333333333333333333ff",
+            "codeHash": "0xf4f435bc9f31c7781f4bdb407adf3e4d322d2728d5079dca310a0f4a85e117ea",
             "nonce": 1,
             "storage": {
                 "0x0000000000000000000000000000000000000000000000000000000000000001":
@@ -3451,12 +3456,522 @@ fn test_geth_prestate_selfdestruct_reports_slots_before_the_wipe() {
         serde_json::json!({
             "balance": "0x7",
             "code": "0x6001545060025450733333333333333333333333333333333333333333ff",
+            "codeHash": "0xf4f435bc9f31c7781f4bdb407adf3e4d322d2728d5079dca310a0f4a85e117ea",
             "nonce": 1,
             "storage": {
                 "0x0000000000000000000000000000000000000000000000000000000000000001":
                     "0x000000000000000000000000000000000000000000000000000000000000002a",
                 "0x0000000000000000000000000000000000000000000000000000000000000002":
                     "0x0000000000000000000000000000000000000000000000000000000000000000"
+            }
+        })
+    );
+}
+
+/// The sender, coinbase and contract of the `codeHash` tests below, and the block and transaction
+/// geth's `evm t8n` ran them in: base fee 7, gas price 10, gas limit 200,000.
+const CODE_HASH_SENDER: Address = address!("a94f5374fce5edbc8e2a8697c15331677e6ebf0b");
+const CODE_HASH_COINBASE: Address = address!("2adc25665018aa1fe0e6bc666dac8fc2697ff9ba");
+const CODE_HASH_CONTRACT: Address = address!("00000000000000000000000000000000000000cc");
+
+fn contract_info(balance: U256, code: Bytes) -> AccountInfo {
+    AccountInfo::new(balance, 0, keccak256(&code), Some(Bytecode::new_raw(code)))
+}
+
+fn code_hash_tx(kind: TransactTo) -> TxEnv {
+    TxEnv {
+        caller: CODE_HASH_SENDER,
+        gas_limit: 200_000,
+        gas_price: 10,
+        kind,
+        ..Default::default()
+    }
+}
+
+/// Runs `tx` from a sender holding 1 ether with `accounts` in the state, and returns its prestate
+/// trace as JSON, with `disableCode` set so that only `codeHash` tells a change of code.
+fn trace_prestate_code_hash(
+    spec: SpecId,
+    accounts: Vec<(Address, AccountInfo)>,
+    tx: TxEnv,
+    diff_mode: bool,
+) -> Value {
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(
+        &CODE_HASH_SENDER,
+        AccountInfo { balance: U256::from(1_000_000_000_000_000_000u64), ..Default::default() },
+    );
+    for (address, info) in accounts {
+        db.insert_account_info(&address, info);
+    }
+    let evm = Context::mainnet()
+        .with_db(db)
+        .modify_cfg_chained(|cfg| cfg.spec = spec)
+        .modify_block_chained(|block| {
+            block.beneficiary = CODE_HASH_COINBASE;
+            block.basefee = U256::from(7);
+        })
+        .build_mainnet();
+
+    let prestate_config = PreStateConfig {
+        diff_mode: Some(diff_mode),
+        disable_code: Some(true),
+        ..Default::default()
+    };
+    let mut insp =
+        TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(&prestate_config));
+    let mut db = evm.ctx.db.clone();
+    let res = evm.with_inspector(&mut insp).inspect_tx(tx).unwrap();
+    assert!(res.result.is_success(), "{res:#?}");
+
+    let frame = insp
+        .with_transaction_gas_used(res.result.tx_gas_used())
+        .geth_builder()
+        .geth_prestate_traces(&res.tx_result, &prestate_config, &mut db)
+        .unwrap();
+    serde_json::to_value(frame).unwrap()
+}
+
+/// A created contract has its code hash in the post state.
+#[test]
+fn test_geth_prestate_code_hash_created_contract() {
+    let accounts = vec![];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        TxEnv { data: bytes!("600160005360016000f3"), ..code_hash_tx(TransactTo::Create) },
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x27144" },
+                "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f": {
+                    "codeHash": "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2",
+                    "nonce": 1
+                },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a75bdbc8",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// A creation at an address that held a balance keeps the account in the pre state: only its
+/// nonce and code hash change.
+#[test]
+fn test_geth_prestate_code_hash_creation_onto_funded_address() {
+    let accounts = vec![(
+        address!("6295ee1b4f6dd65047762f924ecd367c17eabf8f"),
+        AccountInfo { balance: U256::from(7), ..Default::default() },
+    )];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        TxEnv { data: bytes!("600160005360016000f3"), ..code_hash_tx(TransactTo::Create) },
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x27144" },
+                "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f": {
+                    "codeHash": "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2",
+                    "nonce": 1
+                },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a75bdbc8",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f": { "balance": "0x7" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// A call without value to an account that does not exist leaves no account: geth reads its
+/// code hash as zero, which differs from the empty code hash it compares with.
+#[test]
+fn test_geth_prestate_code_hash_call_to_missing_account() {
+    let accounts = vec![(
+        CODE_HASH_CONTRACT,
+        contract_info(
+            U256::ZERO,
+            bytes!("6000600060006000600073000000000000000000000000000000000000dead5af100"),
+        ),
+    )];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)),
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x000000000000000000000000000000000000dead": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x114cc" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a7606558",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// geth creates an account for a precompile it calls, but the EIP-161 clearing has removed it
+/// again by the time the tracer reads its code hash, which is zero.
+#[test]
+fn test_geth_prestate_code_hash_precompile_without_account() {
+    let accounts = vec![(
+        CODE_HASH_CONTRACT,
+        contract_info(
+            U256::ZERO,
+            bytes!("600060006000600060007300000000000000000000000000000000000000045af100"),
+        ),
+    )];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)),
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x0000000000000000000000000000000000000004": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0xf7ad" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a760c66a",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// `BALANCE` of an account that does not exist: zero, as for a call.
+#[test]
+fn test_geth_prestate_code_hash_balance_of_missing_account() {
+    let accounts = vec![(
+        CODE_HASH_CONTRACT,
+        contract_info(U256::ZERO, bytes!("73000000000000000000000000000000000000dead3100")),
+    )];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)),
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x000000000000000000000000000000000000dead": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x11499" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a7606602",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// An empty account in the state that the transaction touches is removed by the EIP-161
+/// clearing before the tracer reads its code hash, which is then zero.
+#[test]
+fn test_geth_prestate_code_hash_empty_account_cleared() {
+    let accounts = vec![
+        (
+            CODE_HASH_CONTRACT,
+            contract_info(
+                U256::ZERO,
+                bytes!("6000600060006000600073000000000000000000000000000000000000e0e05af100"),
+            ),
+        ),
+        (address!("000000000000000000000000000000000000e0e0"), AccountInfo::default()),
+    ];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)),
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x000000000000000000000000000000000000e0e0": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x114cc" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a7606558",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// A self-destruct whose beneficiary does not exist and receives nothing: zero for the
+/// beneficiary.
+#[test]
+fn test_geth_prestate_code_hash_selfdestruct_to_missing_beneficiary() {
+    let accounts = vec![(
+        CODE_HASH_CONTRACT,
+        contract_info(U256::ZERO, bytes!("73000000000000000000000000000000000000deadff")),
+    )];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)),
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x000000000000000000000000000000000000dead": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x14f31" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a75fa2b2",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// A coinbase that does not exist and receives no fee: zero for the coinbase.
+#[test]
+fn test_geth_prestate_code_hash_coinbase_without_fee() {
+    let accounts = vec![(CODE_HASH_CONTRACT, contract_info(U256::ZERO, bytes!("00")))];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        TxEnv { gas_price: 7, ..code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)) },
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a761c1c8",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// A contract whose code is unchanged has its code hash in the pre state only.
+#[test]
+fn test_geth_prestate_code_hash_contract_unchanged_code() {
+    let accounts = vec![(CODE_HASH_CONTRACT, contract_info(U256::ZERO, bytes!("00")))];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        TxEnv { value: U256::from(5), ..code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)) },
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x00000000000000000000000000000000000000cc": { "balance": "0x5" },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0xf618" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a760cbab",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0x00000000000000000000000000000000000000cc": {
+                    "balance": "0x0",
+                    "codeHash": "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"
+                },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// Outside diff mode, an account with code has its code hash.
+#[test]
+fn test_geth_prestate_code_hash_prestate_mode() {
+    let accounts = vec![(CODE_HASH_CONTRACT, contract_info(U256::ZERO, bytes!("00")))];
+    let frame = trace_prestate_code_hash(
+        SpecId::CANCUN,
+        accounts,
+        TxEnv { value: U256::from(5), ..code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT)) },
+        false,
+    );
+    // Output of geth's `evm t8n --state.fork Cancun` with the prestate tracer and
+    // `{"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "0x00000000000000000000000000000000000000cc": {
+                "balance": "0x0",
+                "codeHash": "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"
+            },
+            "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+        })
+    );
+}
+
+/// An EIP-7702 delegation set on an account without code: the designator's hash in the post
+/// state.
+#[test]
+fn test_geth_prestate_code_hash_delegation_set() {
+    let authority = address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf");
+    let authorization =
+        Authorization { chain_id: U256::ONE, address: Address::repeat_byte(0xaa), nonce: 0 };
+    let signature = sign_message(B256::with_last_byte(1), authorization.signature_hash()).unwrap();
+    let tx = TxEnv {
+        gas_priority_fee: Some(1),
+        authorization_list: vec![authorization.into_signed(signature)],
+        ..code_hash_tx(TransactTo::Call(Address::repeat_byte(0x22)))
+    };
+    let frame = trace_prestate_code_hash(
+        SpecId::PRAGUE,
+        vec![(authority, AccountInfo { balance: U256::ONE, ..Default::default() })],
+        tx,
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Prague` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x2222222222222222222222222222222222222222": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x8fc0" },
+                "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf": {
+                    "codeHash": "0xea318236c8d8c06ac9c6a585a2f4fc2625cc7c748b00a8d7e2c50043571471fe",
+                    "nonce": 1
+                },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a75f8200",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf": { "balance": "0x1" },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
+    );
+}
+
+/// The same EIP-7702 delegation set again: the hash is unchanged, so only the pre state has it.
+#[test]
+fn test_geth_prestate_code_hash_delegation_renewed() {
+    let authority = address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf");
+    let authorization =
+        Authorization { chain_id: U256::ONE, address: Address::repeat_byte(0xaa), nonce: 0 };
+    let signature = sign_message(B256::with_last_byte(1), authorization.signature_hash()).unwrap();
+    let tx = TxEnv {
+        gas_priority_fee: Some(1),
+        authorization_list: vec![authorization.into_signed(signature)],
+        ..code_hash_tx(TransactTo::Call(Address::repeat_byte(0x22)))
+    };
+    let frame = trace_prestate_code_hash(
+        SpecId::PRAGUE,
+        vec![(
+            authority,
+            contract_info(U256::ONE, bytes!("ef0100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+        )],
+        tx,
+        true,
+    );
+    // Output of geth's `evm t8n --state.fork Prague` with the prestate tracer and
+    // `{"diffMode":true,"disableCode":true}`.
+    assert_eq!(
+        frame,
+        json!({
+            "post": {
+                "0x2222222222222222222222222222222222222222": {
+                    "codeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x8fc0" },
+                "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf": { "nonce": 1 },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+                    "balance": "0xde0b6b3a75f8200",
+                    "nonce": 1
+                }
+            },
+            "pre": {
+                "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf": {
+                    "balance": "0x1",
+                    "codeHash": "0xea318236c8d8c06ac9c6a585a2f4fc2625cc7c748b00a8d7e2c50043571471fe"
+                },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": { "balance": "0xde0b6b3a7640000" }
             }
         })
     );
