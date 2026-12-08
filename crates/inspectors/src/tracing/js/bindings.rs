@@ -627,10 +627,13 @@ impl EvmDbReader for ChangesDbReader<'_> {
             if account.current.is_none() {
                 return Ok(Word::ZERO);
             }
-            if let Some(slot) = account.storage.slots.get(slot) {
+            let storage_replaced = account.storage.wiped || account.created;
+            if let Some(slot) = account.storage.slots.get(slot)
+                && (storage_replaced || slot.value.is_changed())
+            {
                 return Ok(slot.value.current);
             }
-            if account.storage.wiped || account.created {
+            if storage_replaced {
                 return Ok(Word::ZERO);
             }
         }
@@ -747,14 +750,14 @@ impl OpcodeNames {
     }
 
     fn get(&self, op: u8) -> JsString {
-        OP_NAMES.with(|names| {
-            names[usize::from(op)]
-                .get_or_init(|| match OpCode::new(op) {
-                    Some(known) => JsString::from(known.as_str()),
-                    None => JsString::from(format!("opcode {op:#x} not defined").as_str()),
-                })
-                .clone()
-        })
+        let name = || match OpCode::new(op) {
+            Some(known) => JsString::from(known.as_str()),
+            None => JsString::from(format!("opcode {op:#x} not defined").as_str()),
+        };
+        // An embedder can still request a name after this thread's cache was destroyed.
+        OP_NAMES
+            .try_with(|names| names[usize::from(op)].get_or_init(name).clone())
+            .unwrap_or_else(|_| name())
     }
 }
 
@@ -1413,6 +1416,29 @@ mod tests {
         fn get_block_hash(&mut self, _number: &Word) -> Result<B256, Self::Error> {
             Ok(B256::ZERO)
         }
+    }
+
+    #[test]
+    fn result_storage_reads_only_pending_writes() {
+        let address = Address::with_last_byte(1);
+        let slot = Word::from(7);
+        let value = Word::from(6);
+        let account = AccountInfo::default().with_balance(Word::ONE);
+        let mut db = Db::new(BackingDb { address, account: account.clone(), slot, value });
+        let mut changes = PendingState::default();
+        changes.insert_account(address, Some(account.clone()), Some(account));
+        // A read cached against a discarded storage baseline is absent from the commit write set.
+        changes.insert_storage(address, slot, Word::ZERO, Word::ZERO);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            value
+        );
+
+        changes.insert_storage(address, slot, value, Word::ZERO);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            Word::ZERO
+        );
     }
 
     #[test]
