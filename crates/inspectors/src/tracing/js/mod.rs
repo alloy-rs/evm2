@@ -2317,7 +2317,7 @@ mod tests {
 
     #[test]
     fn legacy_builtin_traces_from_a_nonzero_initial_call_depth() {
-        // CALL to the 0x42 account, which has no code, then STOP.
+        // CALL with value 0x42 to the code-less account 0xffff, which fails, then STOP.
         let code = bytes!("60006000600060006000604261ffff5af15000");
         let run = |depth: u16| {
             let mut db = InMemoryDB::default();
