@@ -243,7 +243,7 @@ fn interruptible(script: &str) -> JsInspector {
     inspector
 }
 
-fn run(
+pub(super) fn run(
     inspector: JsInspector,
     code: &[u8],
     kind: TxKind,

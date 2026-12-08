@@ -66,6 +66,7 @@ struct LegacyCallHooks {
     installed: bool,
     descended: bool,
     stack_len: usize,
+    deep: bool,
     all_steps: bool,
     parts: [Option<JsObject>; 5],
 }
@@ -76,6 +77,7 @@ impl Default for LegacyCallHooks {
             installed: false,
             descended: false,
             stack_len: 1,
+            deep: false,
             all_steps: false,
             parts: Default::default(),
         }
@@ -83,6 +85,30 @@ impl Default for LegacyCallHooks {
 }
 
 impl LegacyCallHooks {
+    /// The ordinary JSON path nests an object and a calls array per frame. Switch well
+    /// before reaching either the JSON parser's nesting limit or Boa's recursion limit.
+    const DEEP_CALL_STACK: usize = 32;
+
+    /// Replace the child indices emitted by deep_call_result.js with their completed frames.
+    fn expand_json(flat: serde_json::Value) -> JsResult<serde_json::Value> {
+        let invalid = || JsNativeError::typ().with_message("invalid flat legacy call trace");
+        let serde_json::Value::Array(mut frames) = flat else { return Err(invalid().into()) };
+        for i in (0..frames.len()).rev() {
+            let (frame, later) = frames[i..].split_first_mut().unwrap();
+            if let Some(calls) = frame.get_mut("calls").and_then(serde_json::Value::as_array_mut) {
+                for child in calls {
+                    let index = child
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .and_then(|n| n.checked_sub(i + 1))
+                        .ok_or_else(invalid)?;
+                    *child = later.get_mut(index).ok_or_else(invalid)?.take();
+                }
+            }
+        }
+        frames.into_iter().next().ok_or_else(|| invalid().into())
+    }
+
     fn needs_step(&self, opcode: u8, depth: u16) -> bool {
         self.all_steps
             || self.descended
@@ -445,9 +471,13 @@ impl JsInspector {
         block: &BlockEnv<T>,
         db: &mut dyn DynDatabase,
     ) -> Result<serde_json::Value, JsInspectorError> {
-        let result = self.result(res, tx, block, db)?;
+        let flat = self.legacy_hooks.as_ref().is_some_and(|hooks| hooks.deep);
+        let result = self.result_inner(res, tx, block, db, flat)?;
         let result = to_serde_value(result, &mut self.ctx)?;
         self.ensure_not_interrupted()?;
+        if flat {
+            return Ok(LegacyCallHooks::expand_json(result)?);
+        }
         Ok(result)
     }
 
@@ -458,6 +488,17 @@ impl JsInspector {
         tx: &Recovered<T::Tx>,
         block: &BlockEnv<T>,
         db: &mut dyn DynDatabase,
+    ) -> Result<JsValue, JsInspectorError> {
+        self.result_inner(res, tx, block, db, false)
+    }
+
+    fn result_inner<T: EvmTypesHost<Tx: Transaction>>(
+        &mut self,
+        res: &TxResultWithState<T>,
+        tx: &Recovered<T::Tx>,
+        block: &BlockEnv<T>,
+        db: &mut dyn DynDatabase,
+        flat: bool,
     ) -> Result<JsValue, JsInspectorError> {
         if let Some(err) = &self.hook_error {
             return Err(JsInspectorError::JsError(err.clone()));
@@ -508,8 +549,23 @@ impl JsInspector {
             error,
         };
         let ctx = ctx.into_js_object(&mut self.ctx)?;
+        let deep_result = if self.legacy_hooks.as_ref().is_some_and(|hooks| hooks.deep) {
+            Some(
+                self.ctx
+                    .eval(Source::from_bytes(include_str!("deep_call_result.js")))?
+                    .as_callable()
+                    .expect("deep legacy result is a function"),
+            )
+        } else {
+            None
+        };
         let result = self.reusable_db.with_changes_scope(pending_state, db, || {
-            self.result_fn.call(&self.this, &[ctx.into(), self.reusable_db.value()], &mut self.ctx)
+            let db = self.reusable_db.value();
+            if let Some(f) = deep_result {
+                f.call(&self.this, &[ctx.into(), db, flat.into()], &mut self.ctx)
+            } else {
+                self.result_fn.call(&self.this, &[ctx.into(), db], &mut self.ctx)
+            }
         });
         self.ensure_not_interrupted()?;
         Ok(result?)
@@ -748,6 +804,7 @@ impl JsInspector {
             .expect("pinned tracer maintains its own array");
         hooks.stack_len =
             stack.get(js_string!("length"), &mut self.ctx)?.to_length(&mut self.ctx)? as usize;
+        hooks.deep |= hooks.stack_len >= LegacyCallHooks::DEEP_CALL_STACK;
         hooks.descended = self.obj.get(js_string!("descended"), &mut self.ctx)?.to_boolean();
         Ok(())
     }
@@ -2248,6 +2305,51 @@ mod tests {
             assert_eq!(run_trace("callTracerLegacy", code.clone(), success), expected);
             assert_eq!(run_trace(LEGACY_CALL_SOURCE, code, success), expected);
         }
+    }
+
+    #[test]
+    fn legacy_deep_result_preserves_siblings_and_leaf_fields() {
+        let kind = TxKind::Call(Address::with_last_byte(0x42));
+        let inspector = JsInspector::new("callTracerLegacy".into(), json!(null)).unwrap();
+        let (mut inspector, res) = interrupt_tests::run(inspector, &[op::STOP], kind);
+        let res = res.unwrap();
+        let tx = transaction(kind);
+        let block = BlockEnv::<BaseEvmTypes>::default();
+        let mut db = evm2::evm::EmptyDB::default();
+        let stack = inspector.obj.get(js_string!("callstack"), &mut inspector.ctx).unwrap();
+        let stack = stack.as_object().unwrap();
+        // Model the high-water mark and then the completed call tree, as after an unwind.
+        stack.set(js_string!("length"), 192, true, &mut inspector.ctx).unwrap();
+        inspector.sync_legacy_hooks().unwrap();
+        stack.set(js_string!("length"), 1, true, &mut inspector.ctx).unwrap();
+        inspector.sync_legacy_hooks().unwrap();
+        let fixture = r#"(() => {
+            let frame = {type:"STATICCALL", output:"0x42", ignored:true};
+            for (let i = 0; i < 192; ++i)
+                frame = {calls:[frame, {type:"CREATE", calls:[]}], type:"CALL"};
+            return {calls:[frame]};
+        })()"#;
+        let root = inspector.ctx.eval(Source::from_bytes(fixture)).unwrap();
+        stack.set(0, root, true, &mut inspector.ctx).unwrap();
+
+        let js = inspector.result(&res, &tx, &block, &mut db).unwrap();
+        let json = inspector.json_result(&res, &tx, &block, &mut db).unwrap();
+        let mut js_frame = js.as_object().unwrap();
+        let mut json_frame = &json;
+        for level in 0..=192 {
+            let calls =
+                js_frame.get(js_string!("calls"), &mut inspector.ctx).unwrap().as_object().unwrap();
+            js_frame = calls.get(0, &mut inspector.ctx).unwrap().as_object().unwrap();
+            let children = json_frame["calls"].as_array().unwrap();
+            if level > 0 {
+                assert_eq!(children[1], json!({"type":"CREATE","calls":[]}));
+            }
+            json_frame = &children[0];
+        }
+        assert_eq!(json_frame, &json!({"type":"STATICCALL","output":"0x42"}));
+        assert_eq!(to_serde_value(js_frame.into(), &mut inspector.ctx).unwrap(), *json_frame);
+        inspector.fuse().unwrap();
+        assert!(!inspector.legacy_hooks.unwrap().deep);
     }
 
     #[test]
