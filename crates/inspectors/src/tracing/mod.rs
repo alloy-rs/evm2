@@ -361,6 +361,10 @@ impl TracingInspector {
     ///
     /// Unlike [Self::into_parity_builder], this keeps or leaves out calls to precompiles as the
     /// tracer's `includePrecompiles` option says.
+    ///
+    /// The builder always emits Parity error names. Geth's `convertParityErrors` option is applied
+    /// by the flat tracer of [`DebugInspector`] and [`MuxInspector`], which return geth's native
+    /// error text by default.
     #[inline]
     pub fn into_flat_call_builder(self, config: &FlatCallConfig) -> ParityTraceBuilder {
         ParityTraceBuilder::new(self.traces.arena, PrecompileExclusion::for_flat_call(config))
