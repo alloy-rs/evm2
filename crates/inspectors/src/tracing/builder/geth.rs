@@ -521,9 +521,10 @@ impl<'a> GethTraceBuilder<'a> {
 
             let mut pre_state = account_state(&db_acc, pre_code);
 
-            // Geth reports the code hash in both modes, whatever `disableCode` says. `post` takes the
-            // hash after the transaction, zero for an account that no longer exists, wherever it
-            // differs from the hash before, which is the empty code's for an account without code.
+            // Geth reports the code hash in both modes, whatever `disableCode` says. `post` takes
+            // the hash after the transaction, zero for an account that no longer exists, wherever
+            // it differs from the hash before, which is the empty code's for an account without
+            // code.
             pre_state.code_hash = listed_code_hash(db_acc.code_hash);
             let post_code_hash = changed_acc.current.map_or(B256::ZERO, |info| {
                 if info.code_hash.is_zero() { KECCAK256_EMPTY } else { info.code_hash }
