@@ -1227,26 +1227,74 @@ fn raw_struct_logs_count_steps_while_a_pending_create_can_clear_the_budget() {
 fn standalone_json_matches_the_typed_frame_on_reuse() {
     let tx = call_contract();
     for spec in [SpecId::CANCUN, SpecId::AMSTERDAM] {
-        let config = GethDefaultTracingOptions {
+        let all = GethDefaultTracingOptions {
             enable_memory: Some(true),
             enable_return_data: Some(true),
             ..Default::default()
         };
-        let mut recorder = RawStructLogInspector::new(config);
-        let mut buffer = Vec::new();
-        for code in [busy_code(), vec![], vec![op::INVALID], busy_code()] {
-            let db = db_with(code);
-            let expected: Value =
-                serde_json::from_str(&trace(&db, spec, &tx, config, StructLogMode::Typed)).unwrap();
-            let mut evm = Evm::<BaseEvmTypes>::new(
-                spec,
-                *Context::mainnet().block(),
-                ethereum_tx_registry(spec),
-                db,
-                Precompiles::base(spec),
-            );
-            buffer = recorder.trace_transaction_json(&mut evm, &tx.envelope(), buffer).unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&buffer).unwrap(), expected);
+        // The limit cuts the logs to none, to one log, and in the middle of the trace.
+        for config in [
+            all,
+            GethDefaultTracingOptions { limit: Some(1), ..all },
+            GethDefaultTracingOptions { limit: Some(5_000), ..all },
+        ] {
+            let mut recorder = RawStructLogInspector::new(config);
+            let mut buffer = Vec::new();
+            for code in [busy_code(), vec![], vec![op::INVALID], busy_code()] {
+                let db = db_with(code);
+                let expected: Value =
+                    serde_json::from_str(&trace(&db, spec, &tx, config, StructLogMode::Typed))
+                        .unwrap();
+                buffer = recorder
+                    .trace_transaction_json(&mut evm(db, spec), &tx.envelope(), buffer)
+                    .unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&buffer).unwrap(), expected);
+            }
         }
     }
+}
+
+#[test]
+fn standalone_json_follows_the_byte_budget_and_recovers_from_a_halt() {
+    let db = db_with(busy_code());
+    let tx = call_contract();
+    let limits = |bytes, behavior| {
+        TraceLimits::default().set_max_recorded_bytes(Some(bytes)).set_behavior(behavior)
+    };
+    let mut recorder = RawStructLogInspector::new(Default::default());
+    let mut buffer = Vec::new();
+    for bytes in [0, 100, 5_000, 1 << 30] {
+        recorder.set_limits(limits(bytes, TraceLimitBehavior::Skip));
+        buffer = recorder
+            .trace_transaction_json(&mut evm(db.clone(), SpecId::OSAKA), &tx.envelope(), buffer)
+            .unwrap();
+        let expected =
+            format!(r#"{{"structLogs":[{}]"#, raw_logs_within(&db, &tx, bytes).join(","));
+        assert!(String::from_utf8(buffer.clone()).unwrap().starts_with(&expected), "{bytes}");
+    }
+
+    // A halt leaves the recorder usable as an inspector of the next transaction.
+    recorder.set_limits(limits(100, TraceLimitBehavior::Halt));
+    let mut halted = evm(db.clone(), SpecId::OSAKA);
+    assert!(recorder.trace_transaction_json(&mut halted, &tx.envelope(), buffer).is_err());
+    recorder.set_limits(limits(1 << 30, TraceLimitBehavior::Halt));
+    let result = evm(db.clone(), SpecId::OSAKA)
+        .transact_with_inspector(&tx.envelope(), &mut recorder)
+        .unwrap()
+        .discard();
+    let typed = trace(&db, SpecId::OSAKA, &tx, Default::default(), StructLogMode::Typed);
+    assert_eq!(
+        serde_json::to_value(recorder.take_frame(&result)).unwrap(),
+        serde_json::from_str::<Value>(&typed).unwrap()
+    );
+}
+
+fn evm(db: InMemoryDB, spec: SpecId) -> Evm<'static, BaseEvmTypes> {
+    Evm::new(
+        spec,
+        *Context::mainnet().block(),
+        ethereum_tx_registry(spec),
+        db,
+        Precompiles::base(spec),
+    )
 }

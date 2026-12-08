@@ -55,12 +55,15 @@ pub struct RawStructLogInspector {
     budget: TraceBudget,
     /// Cumulative recording bytes charged before the current depth-zero message.
     root_start_bytes: usize,
-    /// The JSON array of the struct logs written so far, without its closing bracket.
+    /// The JSON array of the struct logs written so far, without its closing bracket. While
+    /// [`Self::trace_transaction_json`] runs, it follows the `{"structLogs":` of the frame.
     logs: Vec<u8>,
     /// The capacity to reserve for the struct logs of a transaction, from the size of those of
     /// the previous transactions. Each frame takes its struct logs along, so their buffer would
     /// otherwise grow from nothing for every transaction.
     capacity_hint: usize,
+    /// Whether [`Self::trace_transaction_json`] runs. This recorder is then the only inspector,
+    /// so a step reads its storage access from the stack instead of the database.
     whole_frame: bool,
     /// The bytes of JSON of the struct logs written so far, without the array syntax, which geth
     /// counts against the `limit` option.
@@ -118,6 +121,9 @@ impl RawStructLogInspector {
     ///
     /// The caller can supply a previous response buffer for reuse. Each invocation starts a fresh
     /// recording with the configured limits. Pending state is discarded after execution.
+    ///
+    /// On an error the buffer is dropped and the recorder is reset, including its byte budget
+    /// counters.
     pub fn trace_transaction_json<T: EvmTypes>(
         &mut self,
         evm: &mut Evm<'_, T>,
@@ -302,6 +308,8 @@ impl RawStructLogInspector {
             // Every log begins with this literal. Only a log separator can match it.
             const NEXT_LOG: &[u8] = b",{\"pc\":";
             let start = self.logs.windows(NEXT_LOG.len()).rposition(|w| w == NEXT_LOG).unwrap_or(0);
+            // A lone log has no separator. The frame prefix of the recorded response is not part of
+            // `json_len`.
             let before =
                 if start == 0 { 0 } else { self.json_len - (self.logs.len() - start - 1) as u64 };
             // The geth limit includes the first log that crosses it. The recording budget
