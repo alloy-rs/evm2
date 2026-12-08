@@ -962,19 +962,21 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             op: interp.opcode(),
             gas: interp.gas().remaining(),
         };
-        pending.before_store =
-            if pending.instruction.op == op::SSTORE && self.legacy_hooks.is_none() {
-                interp.stack().as_slice().last().copied().map(|key| {
-                    let address = interp.message().destination;
-                    bindings::BeforeStore {
-                        address,
-                        key,
-                        value: interp.host().state().get_storage(&address, &key),
-                    }
-                })
-            } else {
-                None
-            };
+        pending.before_store = if pending.instruction.op == op::SSTORE
+            && self.step_fn.is_some()
+            && self.legacy_hooks.is_none()
+        {
+            interp.stack().as_slice().last().copied().map(|key| {
+                let address = interp.message().destination;
+                bindings::BeforeStore {
+                    address,
+                    key,
+                    value: interp.host().state().get_storage(&address, &key),
+                }
+            })
+        } else {
+            None
+        };
         pending.before_destruct =
             if pending.instruction.op == op::SELFDESTRUCT && self.step_fn.is_some() {
                 interp.stack().as_slice().last().copied().map(|word| {
@@ -2304,6 +2306,36 @@ mod tests {
             let expected = run_trace(&general, code.clone(), success);
             assert_eq!(run_trace("callTracerLegacy", code.clone(), success), expected);
             assert_eq!(run_trace(LEGACY_CALL_SOURCE, code, success), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_builtin_matches_the_general_js_path_across_nested_frames() {
+        // Calls itself with one more byte of calldata until 40 frames deep, where it reverts.
+        let recurse = |kind: u8| {
+            // Revert when CALLDATASIZE >= 40, else push the out range, the in length, the in
+            // offset.
+            let mut code = bytes!("36602811600c5760006000fd5b60006000600136016000").to_vec();
+            if matches!(kind, op::CALL | op::CALLCODE) {
+                code.extend([0x60, 0x00]);
+            }
+            // ADDRESS, GAS, the call, POP, STOP.
+            code.extend([0x30, 0x5a, kind, 0x50, 0x00]);
+            Bytes::from(code)
+        };
+        let general = format!("{LEGACY_CALL_SOURCE}\n");
+        let mut cases = vec![
+            // CREATE2 whose initcode reverts, and a call to a precompile.
+            (bytes!("60fd6000536000600160006000f55000"), true),
+            (bytes!("6000600060006000600060045af15000"), true),
+        ];
+        cases.extend(
+            [op::CALL, op::CALLCODE, op::DELEGATECALL, op::STATICCALL]
+                .map(|kind| (recurse(kind), true)),
+        );
+        for (code, success) in cases {
+            let expected = run_trace(&general, Some(code.clone()), success);
+            assert_eq!(run_trace("callTracerLegacy", Some(code), success), expected);
         }
     }
 

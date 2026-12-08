@@ -14,12 +14,13 @@
     for (let i = 0; i < frames.length; ++i) {
         const children = frames[i].calls;
         if (children === undefined) continue;
-        for (let j = 0; j < children.length; ++j) {
+        // Not a loop statement: the runtime counts one iteration per frame, not per child.
+        children.forEach((call, j) => {
             const index = frames.length;
-            const child = append(children[j]);
+            const child = append(call);
             // Indices keep JSON.stringify and serde's parser at constant depth.
             children[j] = flat ? index : child;
-        }
+        });
     }
     return flat ? frames : root;
 })
