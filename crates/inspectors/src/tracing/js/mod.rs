@@ -811,7 +811,9 @@ impl JsInspector {
         fault: bool,
         error: Option<String>,
     ) {
-        let depth = interp.message().depth;
+        // The legacy program counts depth from its own root frame, as Geth reports it.
+        let depth =
+            interp.message().depth - if self.legacy_hooks.is_some() { self.root_depth } else { 0 };
         let index = self.pending_step_index(interp);
         let mut legacy_callback = None;
         if let Some(hooks) = &mut self.legacy_hooks {
@@ -2311,6 +2313,45 @@ mod tests {
             let expected = run_trace(&general, Some(code.clone()), success);
             assert_eq!(run_trace("callTracerLegacy", Some(code), success), expected);
         }
+    }
+
+    #[test]
+    fn legacy_builtin_traces_from_a_nonzero_initial_call_depth() {
+        // CALL to the 0x42 account, which has no code, then STOP.
+        let code = bytes!("60006000600060006000604261ffff5af15000");
+        let run = |depth: u16| {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &Address::ZERO,
+                AccountInfo { balance: U256::from(1e18), ..Default::default() },
+            );
+            db.insert_account_info(
+                &Address::repeat_byte(0x01),
+                AccountInfo {
+                    code: Some(Bytecode::new_legacy(code.clone())),
+                    ..Default::default()
+                },
+            );
+            let mut evm = Evm::<BaseEvmTypes>::new(
+                SpecId::CANCUN,
+                evm2::env::BlockEnvExt::default(),
+                ethereum_tx_registry(SpecId::CANCUN),
+                db,
+                Precompiles::base(SpecId::CANCUN),
+            );
+            evm.set_initial_call_depth(depth);
+            let inspector =
+                JsInspector::new("callTracerLegacy".into(), serde_json::Value::Null).unwrap();
+            evm.set_inspector(inspector);
+            let tx = Recovered::new_unchecked(legacy_tx(1024), Address::ZERO);
+            let res = evm.transact(&tx).unwrap().detach();
+            let mut inspector = evm.clear_inspector_as::<JsInspector>().unwrap();
+            let block = *evm.block_env();
+            inspector.json_result(&res, &tx, &block, evm.database_mut()).unwrap()
+        };
+        let expected = run(0);
+        assert_eq!(expected["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(run(7), expected);
     }
 
     #[test]
