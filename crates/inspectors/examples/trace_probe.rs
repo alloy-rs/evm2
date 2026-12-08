@@ -26,6 +26,7 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::{Cell, RefCell},
     hint::black_box,
+    str::FromStr,
     time::Instant,
 };
 
@@ -74,8 +75,21 @@ unsafe impl GlobalAlloc for Meter {
 #[global_allocator]
 static ALLOC: Meter = Meter;
 
-fn word(v: &Value) -> U256 {
-    v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
+/// Parses the string `v`, panicking with `what` if it is missing or malformed.
+fn parse<T: FromStr>(v: &Value, what: &str) -> T {
+    v.as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("fixture field {what} is missing or malformed: {v}"))
+}
+
+/// Parses a required hex quantity.
+fn word(v: &Value, what: &str) -> U256 {
+    parse(v, what)
+}
+
+/// Parses a hex quantity that the fixture format allows to be absent.
+fn optional_word(obj: &Value, key: &str) -> U256 {
+    obj.get(key).map_or(U256::ZERO, |v| word(v, key))
 }
 
 struct Case {
@@ -100,43 +114,61 @@ impl Case {
         };
         let t = &unit["transaction"];
         let e = &unit["env"];
+        let variants = unit["post"]
+            .as_object()
+            .expect("fixture must have a post section")
+            .values()
+            .flat_map(|forks| forks.as_array().expect("post forks must be arrays"))
+            .map(|post| &post["indexes"])
+            .collect::<Vec<_>>();
+        assert!(
+            variants.first().is_some_and(|first| variants.iter().all(|v| v == first)),
+            "{name} must have one transaction variant to measure"
+        );
+        let index = |key: &str| {
+            variants[0][key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("fixture post index {key} is missing"))
+                as usize
+        };
         let mut db = InMemoryDB::default();
         for (addr, account) in unit["pre"].as_object().unwrap() {
             let addr: Address = addr.parse().unwrap();
-            let code = Bytecode::from_stored(account["code"].as_str().unwrap().parse().unwrap());
+            let code = Bytecode::from_stored(parse(&account["code"], "code"));
             let _ = code.legacy_jump_table();
             let mut info = AccountInfo::default().with_code(code);
-            info.balance = word(&account["balance"]);
-            info.nonce = word(&account["nonce"]).to();
+            info.balance = word(&account["balance"], "balance");
+            info.nonce = word(&account["nonce"], "account nonce").to();
             db.insert_account_info(&addr, info);
-            for (key, value) in account["storage"].as_object().unwrap() {
-                db.insert_account_storage(&addr, &key.parse().unwrap(), &word(value));
+            for (key, value) in account["storage"].as_object().expect("account storage is required")
+            {
+                db.insert_account_storage(&addr, &key.parse().unwrap(), &word(value, "storage"));
             }
         }
         let block = BlockEnvExt {
-            number: word(&e["currentNumber"]),
-            timestamp: word(&e["currentTimestamp"]),
-            basefee: word(&e["currentBaseFee"]),
-            beneficiary: e["currentCoinbase"].as_str().unwrap().parse().unwrap(),
-            gas_limit: word(&e["currentGasLimit"]),
-            prevrandao: word(&e["currentRandom"]),
-            difficulty: word(&e["currentDifficulty"]),
+            number: word(&e["currentNumber"], "currentNumber"),
+            timestamp: word(&e["currentTimestamp"], "currentTimestamp"),
+            basefee: optional_word(e, "currentBaseFee"),
+            beneficiary: parse(&e["currentCoinbase"], "currentCoinbase"),
+            gas_limit: word(&e["currentGasLimit"], "currentGasLimit"),
+            prevrandao: optional_word(e, "currentRandom"),
+            difficulty: optional_word(e, "currentDifficulty"),
             ..Default::default()
         };
         let tx = Recovered::new_unchecked(
             TxEnvelope::Legacy(TxLegacy {
                 chain_id: None,
-                nonce: word(&t["nonce"]).to(),
-                gas_price: word(&t["gasPrice"]).to(),
-                gas_limit: word(&t["gasLimit"][0]).to(),
-                to: t["to"]
-                    .as_str()
-                    .map(|to| TxKind::Call(to.parse().unwrap()))
-                    .unwrap_or(TxKind::Create),
-                value: word(&t["value"][0]),
-                input: t["data"][0].as_str().unwrap().parse().unwrap(),
+                nonce: word(&t["nonce"], "nonce").to(),
+                gas_price: optional_word(t, "gasPrice").to(),
+                gas_limit: word(&t["gasLimit"][index("gas")], "gasLimit").to(),
+                to: match t.get("to").expect("fixture field to is required").as_str() {
+                    Some("") | None => TxKind::Create,
+                    Some(to) => TxKind::Call(to.parse().unwrap()),
+                },
+                value: word(&t["value"][index("value")], "value"),
+                input: parse(&t["data"][index("data")], "data"),
             }),
-            t["sender"].as_str().unwrap().parse().unwrap(),
+            parse(&t["sender"], "sender"),
         );
         Self { db, tx, block }
     }
