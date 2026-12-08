@@ -42,84 +42,80 @@ fn value(out: &mut Vec<u8>, v: U256) {
     }
 }
 
-fn encode_node(
+fn geth_node(nodes: &[CallTraceNode], idx: usize, root_gas: u64, out: &mut Vec<u8>) {
+    let n = &nodes[idx];
+    let t = &n.trace;
+    out.extend_from_slice(br#"{"from":"#);
+    append_data(out, t.caller.as_slice());
+    out.extend_from_slice(br#","gas":"#);
+    append_u64(out, t.gas_limit);
+    out.extend_from_slice(br#","gasUsed":"#);
+    append_u64(out, if idx == 0 { root_gas } else { t.gas_used });
+    out.extend_from_slice(br#","to":"#);
+    append_data(out, t.address.as_slice());
+    out.extend_from_slice(br#","input":"#);
+    append_data(out, &t.data);
+    if !t.output.is_empty() {
+        out.extend_from_slice(br#","output":"#);
+        append_data(out, &t.output);
+    }
+    for (i, &j) in n.children.iter().enumerate() {
+        out.extend_from_slice(if i == 0 { br#","calls":["# } else { b"," });
+        geth_node(nodes, j, root_gas, out);
+    }
+    if !n.children.is_empty() {
+        out.push(b']');
+    }
+    if !t.kind.is_static_call() {
+        out.extend_from_slice(br#","value":"#);
+        value(out, t.value);
+    }
+    out.extend_from_slice(br#","type":""#);
+    out.extend_from_slice(t.kind.to_str().as_bytes());
+    out.extend_from_slice(br#""}"#);
+}
+
+fn parity_node(
     nodes: &[CallTraceNode],
     idx: usize,
     root_gas: u64,
-    parity: bool,
     path: &mut Vec<usize>,
     out: &mut Vec<u8>,
 ) {
     let n = &nodes[idx];
     let t = &n.trace;
-    if parity {
-        out.extend_from_slice(br#"{"type":"call","action":{"from":"#);
-    } else {
-        out.extend_from_slice(br#"{"from":"#);
-    }
+    out.extend_from_slice(br#"{"type":"call","action":{"from":"#);
     append_data(out, t.caller.as_slice());
-    if parity {
-        out.extend_from_slice(br#","callType":""#);
-        out.extend_from_slice(match t.kind {
-            CallKind::Call => b"call",
-            CallKind::DelegateCall => b"delegatecall",
-            CallKind::StaticCall => b"staticcall",
-            CallKind::CallCode => b"callcode",
-            _ => unreachable!(),
-        });
-        out.push(b'"');
-    }
-    out.extend_from_slice(br#","gas":"#);
+    out.extend_from_slice(br#","callType":""#);
+    out.extend_from_slice(match t.kind {
+        CallKind::Call => b"call",
+        CallKind::DelegateCall => b"delegatecall",
+        CallKind::StaticCall => b"staticcall",
+        CallKind::CallCode => b"callcode",
+        _ => unreachable!(),
+    });
+    out.extend_from_slice(br#"","gas":"#);
     append_u64(out, t.gas_limit);
     out.extend_from_slice(br#","input":"#);
     append_data(out, &t.data);
     out.extend_from_slice(br#","to":"#);
     append_data(out, t.address.as_slice());
-    if parity || !t.kind.is_static_call() {
-        out.extend_from_slice(br#","value":"#);
-        value(out, t.value);
-    }
-    if parity {
-        out.extend_from_slice(br#"},"result":{"gasUsed":"#)
-    } else {
-        out.extend_from_slice(br#","gasUsed":"#)
-    }
+    out.extend_from_slice(br#","value":"#);
+    value(out, t.value);
+    out.extend_from_slice(br#"},"result":{"gasUsed":"#);
     append_u64(out, if idx == 0 { root_gas } else { t.gas_used });
-    if parity || !t.output.is_empty() {
-        out.extend_from_slice(br#","output":"#);
-        append_data(out, &t.output);
-    }
-    if parity {
-        out.extend_from_slice(br#"},"subtraces":"#);
-        serde_json::to_writer(&mut *out, &n.children.len()).unwrap();
-        out.extend_from_slice(br#","traceAddress":"#);
-        serde_json::to_writer(&mut *out, &path).unwrap();
-        out.push(b'}');
-    } else {
-        out.extend_from_slice(br#","type":""#);
-        out.extend_from_slice(t.kind.to_str().as_bytes());
-        out.push(b'"');
-        if !n.children.is_empty() {
-            out.extend_from_slice(br#","calls":["#)
-        }
-    }
+    out.extend_from_slice(br#","output":"#);
+    append_data(out, &t.output);
+    out.extend_from_slice(br#"},"subtraces":"#);
+    serde_json::to_writer(&mut *out, &n.children.len()).unwrap();
+    out.extend_from_slice(br#","traceAddress":"#);
+    serde_json::to_writer(&mut *out, &path).unwrap();
+    out.push(b'}');
     for (i, &j) in n.children.iter().enumerate() {
-        if parity || i > 0 {
-            out.push(b',')
-        }
-        if parity {
-            path.push(i)
-        }
-        encode_node(nodes, j, root_gas, parity, path, out);
-        if parity {
-            path.pop();
-        }
-    }
-    if !parity {
-        if !n.children.is_empty() {
-            out.push(b']')
-        }
-        out.push(b'}')
+        out.push(b',');
+        path.push(i);
+        parity_node(nodes, j, root_gas, path, out);
+        path.pop();
     }
 }
 
@@ -160,11 +156,11 @@ fn encode(nodes: &[CallTraceNode], root_gas: u64, parity: bool) -> Option<Vec<u8
     }
     let mut out = Vec::with_capacity(nodes.len() * 512);
     if parity {
-        out.push(b'[')
-    }
-    encode_node(nodes, 0, root_gas, parity, &mut Vec::new(), &mut out);
-    if parity {
-        out.push(b']')
+        out.push(b'[');
+        parity_node(nodes, 0, root_gas, &mut Vec::new(), &mut out);
+        out.push(b']');
+    } else {
+        geth_node(nodes, 0, root_gas, &mut out);
     }
     Some(out)
 }
