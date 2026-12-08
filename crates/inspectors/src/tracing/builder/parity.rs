@@ -445,6 +445,7 @@ pub(crate) fn flat_call_traces(
     let filtering =
         exclusion != PrecompileExclusion::None && nodes.iter().any(|n| exclusion.excludes(n));
     let lower_bound = if filtering { 0 } else { nodes.len() };
+    let convert = config.convert_parity_errors.unwrap_or_default();
     let iter = TransactionTraceIter::new(nodes.is_empty(), lower_bound, |idx, address| {
         let node = &nodes[idx];
         let children = node
@@ -452,14 +453,9 @@ pub(crate) fn flat_call_traces(
             .iter()
             .copied()
             .filter(move |&i| !filtering || !exclusion.excludes(&nodes[i]));
-        let error = node.trace.as_error_msg(TraceStyle::Geth).map(|error| {
-            if config.convert_parity_errors.unwrap_or_default() {
-                convert_flat_error(error)
-            } else {
-                error
-            }
-        });
-        let mut trace = node.transaction_trace_with_error(address, error);
+        let mut trace = node.parity_transaction_trace(address);
+        let error = node.trace.as_error_msg(TraceStyle::Geth);
+        trace.error = if convert { error.map(convert_flat_error) } else { error };
         if filtering {
             trace.subtraces = children.clone().count();
         }
@@ -681,37 +677,6 @@ mod tests {
     use alloy_primitives::U256;
 
     #[test]
-    fn flat_error_conversion_is_opt_in() {
-        for (status, native, converted) in [
-            (InstrStop::Revert, "execution reverted", "Reverted"),
-            (InstrStop::InvalidJump, "invalid jump destination", "Bad jump destination"),
-            (InstrStop::OpcodeNotFound, "invalid opcode", "Bad instruction"),
-            (InstrStop::NotActivated, "invalid opcode", "Bad instruction"),
-            (InstrStop::InvalidImmediateEncoding, "invalid opcode", "Bad instruction"),
-            (
-                InstrStop::OutOfFunds,
-                "insufficient balance for transfer",
-                "insufficient balance for transfer",
-            ),
-        ] {
-            let mut node = CallTraceNode::default();
-            node.trace.status = Some(status);
-            for (option, expected) in
-                [(None, native), (Some(false), native), (Some(true), converted)]
-            {
-                let opts = FlatCallConfig { convert_parity_errors: option, ..Default::default() };
-                let result = flat_call_traces(
-                    core::slice::from_ref(&node),
-                    &opts,
-                    0,
-                    TransactionInfo::default(),
-                );
-                assert_eq!(result[0].trace.error.as_deref(), Some(expected));
-            }
-        }
-    }
-
-    #[test]
     fn test_parity_suicide_simple_call() {
         let nodes = vec![CallTraceNode {
             trace: CallTrace {
@@ -904,5 +869,48 @@ mod tests {
         let addresses: Vec<_> = traces.iter().map(|trace| trace.trace_address.clone()).collect();
         assert_eq!(addresses, [vec![], vec![0]]);
         assert_eq!(traces[0].subtraces, 1);
+    }
+
+    #[test]
+    fn flat_error_conversion_is_opt_in() {
+        for (status, native, converted) in [
+            (InstrStop::Revert, "execution reverted", "Reverted"),
+            (InstrStop::InvalidJump, "invalid jump destination", "Bad jump destination"),
+            (InstrStop::OpcodeNotFound, "invalid opcode", "Bad instruction"),
+            (InstrStop::InvalidFEOpcode, "invalid opcode: INVALID", "Bad instruction"),
+            (InstrStop::NotActivated, "invalid opcode", "Bad instruction"),
+            (InstrStop::InvalidImmediateEncoding, "invalid opcode", "Bad instruction"),
+            (InstrStop::OutOfGas, "out of gas", "Out of gas"),
+            (InstrStop::MemoryOOG, "out of gas: out of memory", "Out of gas"),
+            (InstrStop::StackUnderflow, "stack underflow", "Stack underflow"),
+            (InstrStop::OutOfOffset, "return data out of bounds", "Out of bounds"),
+            (InstrStop::PrecompileError, "precompiled failed", "Built-in failed"),
+            (InstrStop::CreateContractSizeLimit, "max code size exceeded", "Out of gas"),
+            (
+                InstrStop::CreateInitCodeSizeLimit,
+                "max initcode size exceeded",
+                "max initcode size exceeded",
+            ),
+            (
+                InstrStop::OutOfFunds,
+                "insufficient balance for transfer",
+                "insufficient balance for transfer",
+            ),
+        ] {
+            let mut node = CallTraceNode::default();
+            node.trace.status = Some(status);
+            for (option, expected) in
+                [(None, native), (Some(false), native), (Some(true), converted)]
+            {
+                let opts = FlatCallConfig { convert_parity_errors: option, ..Default::default() };
+                let result = flat_call_traces(
+                    core::slice::from_ref(&node),
+                    &opts,
+                    0,
+                    TransactionInfo::default(),
+                );
+                assert_eq!(result[0].trace.error.as_deref(), Some(expected));
+            }
+        }
     }
 }
