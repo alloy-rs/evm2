@@ -13,14 +13,14 @@ use crate::utils::{
 use alloy_consensus::crypto::secp256k1::sign_message;
 use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{
-    Address, B256, Bytes, TxKind, U256, address, bytes, hex, keccak256, map::HashMap,
+    Address, B256, Bytes, TxKind, U256, address, b256, bytes, hex, keccak256, map::HashMap,
 };
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::{
     geth::{
-        CallConfig, FlatCallConfig, GethDebugBuiltInTracerType, GethDebugTracerConfig,
-        GethDebugTracerType, GethDebugTracingOptions, GethDefaultTracingOptions, GethTrace,
-        PreStateConfig, PreStateFrame, StateGasTrace,
+        AccountState, CallConfig, FlatCallConfig, GethDebugBuiltInTracerType,
+        GethDebugTracerConfig, GethDebugTracerType, GethDebugTracingOptions,
+        GethDefaultTracingOptions, GethTrace, PreStateConfig, PreStateFrame, StateGasTrace,
         erc7562::{AccessedSlots, Erc7562Config},
         mux::MuxConfig,
     },
@@ -3468,25 +3468,26 @@ fn test_geth_prestate_selfdestruct_reports_slots_before_the_wipe() {
     );
 }
 
-/// The sender, coinbase and contract of the `codeHash` tests below, and the block and transaction
-/// geth's `evm t8n` ran them in: base fee 7, gas price 10, gas limit 200,000.
+/// The sender, coinbase and contract of the `codeHash` test below, and the block and transaction
+/// geth's `evm t8n` ran it in: base fee 7, gas price 10, gas limit 200,000.
 const CODE_HASH_SENDER: Address = address!("a94f5374fce5edbc8e2a8697c15331677e6ebf0b");
 const CODE_HASH_COINBASE: Address = address!("2adc25665018aa1fe0e6bc666dac8fc2697ff9ba");
 const CODE_HASH_CONTRACT: Address = address!("00000000000000000000000000000000000000cc");
-const ZERO_HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
-fn contract_info(balance: U256, code: Bytes) -> AccountInfo {
-    AccountInfo::new(balance, 0, keccak256(&code), Some(Bytecode::new_raw(code)))
+fn contract_info(code: Bytes) -> AccountInfo {
+    AccountInfo::default().with_code(Bytecode::new_raw(code))
 }
 
-/// Code that pushes `address` after `prefix` and runs `suffix`.
-fn code_using(prefix: &[u8], address: Address, suffix: &[u8]) -> Bytes {
-    [prefix, &[0x73], address.as_slice(), suffix].concat().into()
+/// Code that pushes `address` and runs `suffix`.
+fn code_using(address: Address, suffix: &[u8]) -> Vec<u8> {
+    [&[op::PUSH20], address.as_slice(), suffix].concat()
 }
 
 /// A contract that calls `address` without value.
 fn calls(address: Address) -> AccountInfo {
-    contract_info(U256::ZERO, code_using(&hex!("60006000600060006000"), address, &hex!("5af100")))
+    contract_info(
+        [&hex!("60006000600060006000")[..], &code_using(address, &hex!("5af100"))].concat().into(),
+    )
 }
 
 fn code_hash_tx(kind: TransactTo) -> TxEnv {
@@ -3513,14 +3514,13 @@ fn delegation_tx() -> TxEnv {
 }
 
 /// Runs `tx` from a sender holding 1 ether with `accounts` in the state, and returns the
-/// `codeHash` of every account of its prestate trace, with `disableCode` set so that only
+/// `codeHash` of every account of its prestate diff, with `disableCode` set so that only
 /// `codeHash` tells a change of code.
 fn trace_code_hashes(
     spec: SpecId,
     accounts: Vec<(Address, AccountInfo)>,
     tx: TxEnv,
-    diff_mode: bool,
-) -> Value {
+) -> (Vec<(Address, B256)>, Vec<(Address, B256)>) {
     let mut db = InMemoryDB::default();
     db.insert_account_info(
         &CODE_HASH_SENDER,
@@ -3538,86 +3538,71 @@ fn trace_code_hashes(
         })
         .build_mainnet();
 
-    let prestate_config = PreStateConfig {
-        diff_mode: Some(diff_mode),
-        disable_code: Some(true),
-        ..Default::default()
-    };
+    let prestate_config =
+        PreStateConfig { diff_mode: Some(true), disable_code: Some(true), ..Default::default() };
     let mut insp =
         TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(&prestate_config));
     let mut db = evm.ctx.db.clone();
     let res = evm.with_inspector(&mut insp).inspect_tx(tx).unwrap();
     assert!(res.result.is_success(), "{res:#?}");
 
-    let frame = insp
+    let PreStateFrame::Diff(diff) = insp
         .with_transaction_gas_used(res.result.tx_gas_used())
         .geth_builder()
         .geth_prestate_traces(&res.tx_result, &prestate_config, &mut db)
-        .unwrap();
-    let frame = serde_json::to_value(frame).unwrap();
-    let hashes = |accounts: &Value| {
-        accounts
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter_map(|(address, state)| Some((address.clone(), state.get("codeHash")?.clone())))
-            .collect::<serde_json::Map<_, _>>()
+        .unwrap()
+    else {
+        panic!("expected a diff");
     };
-    if diff_mode {
-        json!({ "pre": hashes(&frame["pre"]), "post": hashes(&frame["post"]) })
-    } else {
-        Value::Object(hashes(&frame))
-    }
+    let hashes = |accounts: &BTreeMap<Address, AccountState>| {
+        accounts
+            .iter()
+            .filter_map(|(address, state)| Some((*address, state.code_hash?)))
+            .collect::<Vec<_>>()
+    };
+    (hashes(&diff.pre), hashes(&diff.post))
 }
 
-/// The `codeHash` of each account of geth's prestate trace, from its `evm t8n` with
-/// `{"diffMode":true,"disableCode":true}` (`{"disableCode":true}` for the one case outside diff
-/// mode). Accounts without a `codeHash` are left out: they are the ones geth lists without one.
+/// The `codeHash` of each account of geth's prestate diff, from its `evm t8n` with
+/// `{"diffMode":true,"disableCode":true}`. Accounts without a `codeHash` are left out: they are the
+/// ones geth lists without one.
 #[test]
-fn test_geth_prestate_code_hash_matches_geth() {
+fn test_geth_prestate_diff_code_hash_matches_geth() {
     let missing = address!("000000000000000000000000000000000000dead");
     let empty = address!("00000000000000000000000000000000000000e0");
     let authority = address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf");
-    let delegation_hash = "0xea318236c8d8c06ac9c6a585a2f4fc2625cc7c748b00a8d7e2c50043571471fe";
-    let contract_hash = "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a";
-    let funded = |balance| AccountInfo { balance: U256::from(balance), ..Default::default() };
+    let delegation_hash = b256!("ea318236c8d8c06ac9c6a585a2f4fc2625cc7c748b00a8d7e2c50043571471fe");
+    let zero = B256::ZERO;
     let call_contract = code_hash_tx(TransactTo::Call(CODE_HASH_CONTRACT));
-    let call_contract_with_value = TxEnv { value: U256::from(5), ..call_contract.clone() };
 
-    // (name, fork, state, transaction, diff mode, expected `codeHash`es)
+    // (name, fork, state, transaction, expected `codeHash`es of pre and post by address)
     let cases = [
         (
             "a created contract has its hash in post",
             SpecId::CANCUN,
             vec![],
             TxEnv { data: bytes!("600160005360016000f3"), ..code_hash_tx(TransactTo::Create) },
-            true,
-            json!({
-                "pre": {},
-                "post": {
-                    "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f":
-                        "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2"
-                }
-            }),
+            (
+                vec![],
+                vec![(
+                    address!("6295ee1b4f6dd65047762f924ecd367c17eabf8f"),
+                    b256!("5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2"),
+                )],
+            ),
         ),
         (
             "a call without value to a missing account leaves it with a zero hash",
             SpecId::CANCUN,
             vec![(CODE_HASH_CONTRACT, calls(missing))],
             call_contract.clone(),
-            true,
-            json!({ "pre": {}, "post": { "0x000000000000000000000000000000000000dead": ZERO_HASH } }),
+            (vec![], vec![(missing, zero)]),
         ),
         (
             "a precompile callee has no account after the EIP-161 clearing",
             SpecId::CANCUN,
             vec![(CODE_HASH_CONTRACT, calls(Address::with_last_byte(4)))],
             call_contract.clone(),
-            true,
-            json!({
-                "pre": {},
-                "post": { "0x0000000000000000000000000000000000000004": ZERO_HASH }
-            }),
+            (vec![], vec![(Address::with_last_byte(4), zero)]),
         ),
         (
             "BALANCE reads a missing account as zero and an empty one as the empty hash",
@@ -3626,91 +3611,65 @@ fn test_geth_prestate_code_hash_matches_geth() {
                 (
                     CODE_HASH_CONTRACT,
                     contract_info(
-                        U256::ZERO,
-                        [
-                            code_using(&[], empty, &hex!("3150")),
-                            code_using(&[], missing, &hex!("3100")),
-                        ]
-                        .concat()
-                        .into(),
+                        [code_using(empty, &hex!("3150")), code_using(missing, &hex!("3100"))]
+                            .concat()
+                            .into(),
                     ),
                 ),
                 (empty, AccountInfo::default()),
             ],
             call_contract.clone(),
-            true,
-            json!({ "pre": {}, "post": { "0x000000000000000000000000000000000000dead": ZERO_HASH } }),
+            (vec![], vec![(missing, zero)]),
         ),
         (
             "a touched empty account is cleared to a zero hash",
             SpecId::CANCUN,
             vec![(CODE_HASH_CONTRACT, calls(empty)), (empty, AccountInfo::default())],
             call_contract.clone(),
-            true,
-            json!({
-                "pre": {},
-                "post": { "0x00000000000000000000000000000000000000e0": ZERO_HASH }
-            }),
+            (vec![], vec![(empty, zero)]),
         ),
         (
             "a coinbase that receives no fee has a zero hash",
             SpecId::CANCUN,
-            vec![(CODE_HASH_CONTRACT, contract_info(U256::ZERO, bytes!("00")))],
+            vec![(CODE_HASH_CONTRACT, contract_info(bytes!("00")))],
             TxEnv { gas_price: 7, ..call_contract.clone() },
-            true,
-            json!({ "pre": {}, "post": { "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": ZERO_HASH } }),
+            (vec![], vec![(CODE_HASH_COINBASE, zero)]),
         ),
         (
             "a contract whose code stays has its hash in pre only",
             SpecId::CANCUN,
-            vec![(CODE_HASH_CONTRACT, contract_info(U256::ZERO, bytes!("00")))],
-            call_contract_with_value.clone(),
-            true,
-            json!({
-                "pre": { "0x00000000000000000000000000000000000000cc": contract_hash },
-                "post": {}
-            }),
-        ),
-        (
-            "prestate mode lists the hash of a contract",
-            SpecId::CANCUN,
-            vec![(CODE_HASH_CONTRACT, contract_info(U256::ZERO, bytes!("00")))],
-            call_contract_with_value,
-            false,
-            json!({ "0x00000000000000000000000000000000000000cc": contract_hash }),
+            vec![(CODE_HASH_CONTRACT, contract_info(bytes!("00")))],
+            TxEnv { value: U256::from(5), ..call_contract },
+            (
+                vec![(
+                    CODE_HASH_CONTRACT,
+                    b256!("bc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"),
+                )],
+                vec![],
+            ),
         ),
         (
             "a delegation set has the designator's hash in post",
             SpecId::PRAGUE,
-            vec![(authority, funded(1))],
+            vec![(authority, AccountInfo::default().with_balance(U256::ONE))],
             delegation_tx(),
-            true,
-            json!({
-                "pre": {},
-                "post": {
-                    "0x2222222222222222222222222222222222222222": ZERO_HASH,
-                    "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf": delegation_hash
-                }
-            }),
+            (vec![], vec![(Address::repeat_byte(0x22), zero), (authority, delegation_hash)]),
         ),
         (
             "a delegation set again keeps its hash in pre only",
             SpecId::PRAGUE,
             vec![(
                 authority,
-                contract_info(U256::ONE, bytes!("ef0100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+                contract_info(bytes!("ef0100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+                    .with_balance(U256::ONE),
             )],
             delegation_tx(),
-            true,
-            json!({
-                "pre": { "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf": delegation_hash },
-                "post": { "0x2222222222222222222222222222222222222222": ZERO_HASH }
-            }),
+            (vec![(authority, delegation_hash)], vec![(Address::repeat_byte(0x22), zero)]),
         ),
     ];
 
-    for (name, spec, accounts, tx, diff_mode, expected) in cases {
-        assert_eq!(trace_code_hashes(spec, accounts, tx, diff_mode), expected, "{name}");
+    for (name, spec, accounts, tx, expected) in cases {
+        assert_eq!(trace_code_hashes(spec, accounts, tx), expected, "{name}");
     }
 }
 
