@@ -4,14 +4,14 @@
 set -euo pipefail
 
 output=$(realpath -m "${1:?usage: scripts/profile_tracing.sh NEW_OUTPUT_DIR}")
+libdir=$(rustc --print target-libdir)
+profdata="$(dirname "$libdir")/bin/llvm-profdata"
+[[ -x $profdata ]] || { echo "Install the llvm-tools component for the active Rust toolchain" >&2; exit 1; }
 mkdir -p "$(dirname "$output")"
 mkdir "$output"
 export CARGO_TARGET_DIR="$output/target"
 export TRACE_PROFILE_DIR="$output/profile"
 mkdir "$TRACE_PROFILE_DIR"
-libdir=$(rustc --print target-libdir)
-profdata="$(dirname "$libdir")/bin/llvm-profdata"
-[[ -x $profdata ]] || { echo "Install the llvm-tools component for the active Rust toolchain" >&2; exit 1; }
 export RUSTC_WRAPPER="$output/rustc-wrapper"
 cat > "$RUSTC_WRAPPER" <<'WRAPPER'
 #!/usr/bin/env bash
