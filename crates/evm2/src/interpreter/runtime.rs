@@ -623,8 +623,9 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.finish_run(stop)
     }
 
-    /// Runs the frame on the table for its inspector's config, and again on the table for the new
-    /// config each time a child message changes it.
+    /// Runs the frame for its inspector's config, and again for the new config each time a child
+    /// message changes it. A config without step hooks runs the match loop, if the backend has
+    /// one, and any other config runs a table.
     ///
     /// Only `self` is live across the dispatch call, which recurses once per nested frame.
     #[inline(always)]
@@ -641,16 +642,19 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             let stop = if self.steps == OpcodeSet::ALL {
                 dispatch::run(self, instructions)
             } else {
-                #[cfg(dispatch_match)]
-                if self.steps == OpcodeSet::EMPTY {
-                    // SAFETY: prepare_run installed this frame and its config. Hooked opcodes
-                    // still request a reload when a callback changes the inspector config.
-                    unsafe { (self.execution_config_detached().match_loop)(self) }
-                } else {
-                    self.run_inspected_table(instructions)
+                core::cfg_select! {
+                    dispatch_match => {
+                        if self.steps == OpcodeSet::EMPTY {
+                            // SAFETY: prepare_run installed this frame and its config. Hooked
+                            // opcodes still request a reload when a callback changes the inspector
+                            // config.
+                            unsafe { (self.execution_config_detached().match_loop)(self) }
+                        } else {
+                            self.run_inspected_table(instructions)
+                        }
+                    }
+                    _ => self.run_inspected_table(instructions),
                 }
-                #[cfg(not(dispatch_match))]
-                self.run_inspected_table(instructions)
             };
             if stop != InstrStop::Reload {
                 return stop;
@@ -661,16 +665,17 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         }
     }
 
-    /// Runs a frame that steps some opcodes, or none. Behind a call, so that its loops are not
-    /// copies inlined into `run_inner`, where they compile worse than the loop for no inspector.
+    /// Runs a frame that steps some opcodes, or none unless the match loop runs those. Behind a
+    /// call, so that its loops are not copies inlined into `run_inner`, where they compile worse
+    /// than the loop for no inspector.
     #[inline(never)]
     fn run_inspected_table(&mut self, instructions: &InstrTable<T>) -> InstrStop {
         dispatch::run(self, instructions)
     }
 
-    /// Records the opcodes the inspector steps now and returns the table to run. The dispatch loop
-    /// calls the hooks around the plain handlers. Not inlined, so that its temporaries stay out of
-    /// the frame of `run_inspected`.
+    /// Records the opcodes the inspector steps now and returns the table that the table loop runs.
+    /// The dispatch loop calls the hooks around the plain handlers. Not inlined, so that its
+    /// temporaries stay out of the frame of `run_inspected`.
     #[cfg(not(tco))]
     #[inline(never)]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {

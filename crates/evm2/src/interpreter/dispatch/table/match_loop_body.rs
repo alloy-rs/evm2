@@ -33,7 +33,7 @@ pub(in crate::interpreter) unsafe fn run<T: EvmTypesHost, C: EvmConfig<T>>(
                             } else {
                                 $op
                             };
-                            // SAFETY: Reborrow the prepared stack for this handler, as the table loop does.
+                            // SAFETY: This is the only stack borrow outside inspector callbacks.
                             let backing = unsafe { raw_stack.borrow() };
                             let mut stack = Stack::new(backing.stack, len);
                             let (next_pc, next_gas) = dispatch_inner::<T, C, _>(

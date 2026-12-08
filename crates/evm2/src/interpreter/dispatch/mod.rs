@@ -228,7 +228,7 @@ pub(crate) mod base_match_loops {
     macro_rules! base_match_loops {
         ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
             $(
-                /// Runs a frame without an inspector to its stop.
+                /// Runs a frame without opcode step hooks to its stop or config reload.
                 ///
                 /// # Safety
                 ///
