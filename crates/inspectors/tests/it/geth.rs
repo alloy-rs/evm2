@@ -13,7 +13,8 @@ use crate::utils::{
 use alloy_consensus::crypto::secp256k1::sign_message;
 use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{
-    Address, B256, Bytes, TxKind, U256, address, b256, bytes, hex, keccak256, map::HashMap,
+    Address, B256, Bytes, KECCAK256_EMPTY, TxKind, U256, address, b256, bytes, hex, keccak256,
+    map::HashMap,
 };
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::{
@@ -3500,11 +3501,10 @@ fn code_hash_tx(kind: TransactTo) -> TxEnv {
     }
 }
 
-/// An EIP-7702 transaction from a sender that delegates `authority` to `0xaa..aa` and calls
+/// An EIP-7702 transaction from a sender that delegates `authority` to `delegate` and calls
 /// `0x22..22`.
-fn delegation_tx() -> TxEnv {
-    let authorization =
-        Authorization { chain_id: U256::ONE, address: Address::repeat_byte(0xaa), nonce: 0 };
+fn delegation_tx(delegate: Address) -> TxEnv {
+    let authorization = Authorization { chain_id: U256::ONE, address: delegate, nonce: 0 };
     let signature = sign_message(B256::with_last_byte(1), authorization.signature_hash()).unwrap();
     TxEnv {
         gas_priority_fee: Some(1),
@@ -3652,7 +3652,7 @@ fn test_geth_prestate_diff_code_hash_matches_geth() {
             "a delegation set has the designator's hash in post",
             SpecId::PRAGUE,
             vec![(authority, AccountInfo::default().with_balance(U256::ONE))],
-            delegation_tx(),
+            delegation_tx(Address::repeat_byte(0xaa)),
             (vec![], vec![(Address::repeat_byte(0x22), zero), (authority, delegation_hash)]),
         ),
         (
@@ -3663,7 +3663,7 @@ fn test_geth_prestate_diff_code_hash_matches_geth() {
                 contract_info([&hex!("ef0100")[..], &[0xbb; 20]].concat().into())
                     .with_balance(U256::ONE),
             )],
-            delegation_tx(),
+            delegation_tx(Address::repeat_byte(0xaa)),
             (
                 vec![(authority, keccak256([&hex!("ef0100")[..], &[0xbb; 20]].concat()))],
                 vec![(Address::repeat_byte(0x22), zero), (authority, delegation_hash)],
@@ -3677,8 +3677,22 @@ fn test_geth_prestate_diff_code_hash_matches_geth() {
                 contract_info(bytes!("ef0100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
                     .with_balance(U256::ONE),
             )],
-            delegation_tx(),
+            delegation_tx(Address::repeat_byte(0xaa)),
             (vec![(authority, delegation_hash)], vec![(Address::repeat_byte(0x22), zero)]),
+        ),
+        (
+            "a delegation cleared reports the empty code hash",
+            SpecId::PRAGUE,
+            vec![(
+                authority,
+                contract_info(bytes!("ef0100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+                    .with_balance(U256::ONE),
+            )],
+            delegation_tx(Address::ZERO),
+            (
+                vec![(authority, delegation_hash)],
+                vec![(Address::repeat_byte(0x22), zero), (authority, KECCAK256_EMPTY)],
+            ),
         ),
     ];
 
