@@ -468,8 +468,14 @@ impl ReusableEvmDb {
     }
 
     /// Borrows the in-flight state only for the duration of a callback.
-    pub(crate) fn with_state_scope<R>(&self, state: &mut State<'_>, f: impl FnOnce() -> R) -> R {
-        self.with_scope(&mut StateDbReader { state }, f)
+    pub(crate) fn with_state_scope<R>(
+        &self,
+        state: &mut State<'_>,
+        before_store: Option<&BeforeStore>,
+        before_destruct: Option<&BeforeDestruct>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        self.with_scope(&mut StateDbReader { state, before_store, before_destruct }, f)
     }
 
     /// Borrows a transaction's pending state and backing database during a callback.
@@ -519,12 +525,43 @@ impl core::fmt::Debug for dyn EvmDbReader {
     }
 }
 
+/// Cached pre-op value. An uncached slot gets its original value from the EVM's first load.
+#[derive(Debug)]
+pub(crate) struct BeforeStore {
+    pub(crate) address: Address,
+    pub(crate) key: Word,
+    pub(crate) value: Option<Word>,
+}
+
+/// The two accounts as observed before SELFDESTRUCT transfers the balance.
+#[derive(Debug)]
+pub(crate) struct BeforeDestruct {
+    accounts: [(Address, Option<Option<AccountInfo>>); 2],
+}
+
+impl BeforeDestruct {
+    pub(crate) fn capture(state: &mut State<'_>, source: Address, target: Address) -> Self {
+        let source_info = state.account_info_untracked(&source).ok();
+        let target_info =
+            if source == target { None } else { state.account_info_untracked(&target).ok() };
+        Self { accounts: [(source, source_info), (target, target_info)] }
+    }
+}
+
 struct StateDbReader<'a, 'db> {
+    before_store: Option<&'a BeforeStore>,
+    before_destruct: Option<&'a BeforeDestruct>,
     state: &'a mut State<'db>,
 }
 
 impl EvmDbReader for StateDbReader<'_, '_> {
     fn read_basic(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+        if let Some(snapshot) = self.before_destruct
+            && let Some((_, Some(info))) =
+                snapshot.accounts.iter().find(|(addr, _)| addr == address)
+        {
+            return Ok(info.clone());
+        }
         self.state.account_info_untracked(address)
     }
 
@@ -533,7 +570,15 @@ impl EvmDbReader for StateDbReader<'_, '_> {
     }
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
-        self.state.read_committed_storage(address, slot)
+        if let Some(before) = self.before_store
+            && before.address == *address
+            && before.key == *slot
+            && let Some(value) =
+                before.value.or_else(|| self.state.loaded_original_storage(address, slot))
+        {
+            return Ok(value);
+        }
+        self.state.storage_slot_untracked(address, slot)
     }
 }
 
@@ -576,7 +621,17 @@ impl EvmDbReader for ChangesDbReader<'_> {
     }
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
-        // Storage is always read from the backing database, not the transaction changes.
+        if let Some(account) = self.changes.account_changes_for(address) {
+            if account.current.is_none() {
+                return Ok(Word::ZERO);
+            }
+            if let Some(slot) = account.storage.slots.get(slot) {
+                return Ok(slot.value.current);
+            }
+            if account.storage.wiped || account.created {
+                return Ok(Word::ZERO);
+            }
+        }
         self.db.get_storage(address, slot)
     }
 }

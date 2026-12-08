@@ -65,6 +65,8 @@ struct PendingStep {
     gas_spent_before: u64,
     frame_refund: i64,
     instruction: FaultStep,
+    before_store: Option<bindings::BeforeStore>,
+    before_destruct: Option<alloc::boxed::Box<bindings::BeforeDestruct>>,
     active: bool,
 }
 
@@ -72,6 +74,7 @@ struct PendingStep {
 ///
 /// See also <https://geth.ethereum.org/docs/developers/evm-tracing/custom-tracer#custom-javascript-tracing>
 pub struct JsInspector {
+    deferred_destruct: Option<(Address, Address, U256)>,
     ctx: Context,
     /// The original javascript code used to create this inspector.
     code: String,
@@ -202,6 +205,7 @@ impl JsInspector {
         let reusable_db = ReusableEvmDb::new(&mut ctx).map_err(JsInspectorError::EvalCode)?;
 
         Ok(Self {
+            deferred_destruct: None,
             ctx,
             code,
             script,
@@ -279,6 +283,7 @@ impl JsInspector {
         self.call_stack.clear();
         self.pending_steps.clear();
         self.root_depth = 0;
+        self.deferred_destruct = None;
         self.hook_error = None;
 
         Ok(())
@@ -380,6 +385,34 @@ impl JsInspector {
         });
         self.ensure_not_interrupted()?;
         Ok(result?)
+    }
+
+    fn emit_selfdestruct(&mut self, contract: &Address, target: &Address, value: &U256) {
+        // This is exempt from the root call constraint, because selfdestruct is treated as a
+        // new scope that is entered and immediately exited.
+        if self.enter_fn.is_some() {
+            let frame = CallFrame {
+                contract: Contract {
+                    caller: *contract,
+                    contract: *target,
+                    value: *value,
+                    input: Bytes::new(),
+                },
+                kind: FrameKind::SelfDestruct,
+                gas: 0,
+            };
+            if let Err(err) = self.try_enter(frame) {
+                self.record_hook_error("enter", err);
+            }
+        }
+
+        // exit with empty frame result ref <https://github.com/ethereum/go-ethereum/blob/0004c6b229b787281760b14fb9460ffd9c2496f1/core/vm/instructions.go#L829-L829>
+        if !self.is_interrupted() && !self.hook_errored() && self.exit_fn.is_some() {
+            let frame = FrameResult { gas_used: 0, output: Bytes::new(), error: None };
+            if let Err(err) = self.try_exit(frame) {
+                self.record_hook_error("exit", err);
+            }
+        }
     }
 
     fn try_enter(&mut self, frame: CallFrame) -> JsResult<()> {
@@ -606,22 +639,27 @@ impl JsInspector {
             info
         };
         let (stack, memory, host) = interp.stack_memory_host();
-        let res = self.reusable_db.with_state_scope(host.state_mut(), || {
-            self.reusable_step_log.with_scope(
-                &mut pending.snapshot,
-                stack.as_slice(),
-                memory,
-                info,
-                || {
-                    let f = if fault { &self.fault_fn } else { self.step_fn.as_ref().unwrap() };
-                    f.call(
-                        &self.this,
-                        &[self.reusable_step_log.value(), self.reusable_db.value()],
-                        &mut self.ctx,
-                    )
-                },
-            )
-        });
+        let res = self.reusable_db.with_state_scope(
+            host.state_mut(),
+            pending.before_store.as_ref(),
+            pending.before_destruct.as_deref(),
+            || {
+                self.reusable_step_log.with_scope(
+                    &mut pending.snapshot,
+                    stack.as_slice(),
+                    memory,
+                    info,
+                    || {
+                        let f = if fault { &self.fault_fn } else { self.step_fn.as_ref().unwrap() };
+                        f.call(
+                            &self.this,
+                            &[self.reusable_step_log.value(), self.reusable_db.value()],
+                            &mut self.ctx,
+                        )
+                    },
+                )
+            },
+        );
         if let Err(err) = res {
             self.record_hook_error(if fault { "fault" } else { "step" }, err);
         }
@@ -682,6 +720,32 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             op: interp.opcode(),
             gas: interp.gas().remaining(),
         };
+        pending.before_store = if pending.instruction.op == op::SSTORE && self.step_fn.is_some() {
+            interp.stack().as_slice().last().map(|&key| {
+                let address = interp.message().destination;
+                bindings::BeforeStore {
+                    address,
+                    key,
+                    value: interp.host().state().get_storage(&address, &key),
+                }
+            })
+        } else {
+            None
+        };
+        pending.before_destruct =
+            if pending.instruction.op == op::SELFDESTRUCT && self.step_fn.is_some() {
+                interp.stack().as_slice().last().copied().map(|word| {
+                    let source = interp.message().destination;
+                    let target = Address::from_word(word.into());
+                    alloc::boxed::Box::new(bindings::BeforeDestruct::capture(
+                        interp.host().state_mut(),
+                        source,
+                        target,
+                    ))
+                })
+            } else {
+                None
+            };
         pending.active = true;
         if self.step_fn.is_some() {
             pending.snapshot.record(PreStep {
@@ -724,6 +788,10 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
         }
         if is_fault {
             self.invoke_step_hook(interp, true, error);
+            self.check_and_halt(interp);
+        }
+        if let Some((source, target, value)) = self.deferred_destruct.take() {
+            self.emit_selfdestruct(&source, &target, &value);
             self.check_and_halt(interp);
         }
     }
@@ -871,30 +939,15 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
         if self.is_interrupted() || self.hook_errored() {
             return;
         }
-        // This is exempt from the root call constraint, because selfdestruct is treated as a
-        // new scope that is entered and immediately exited.
-        if self.enter_fn.is_some() {
-            let frame = CallFrame {
-                contract: Contract {
-                    caller: *contract,
-                    contract: *target,
-                    value: *value,
-                    input: Bytes::new(),
-                },
-                kind: FrameKind::SelfDestruct,
-                gas: 0,
-            };
-            if let Err(err) = self.try_enter(frame) {
-                self.record_hook_error("enter", err);
-            }
-        }
-
-        // exit with empty frame result ref <https://github.com/ethereum/go-ethereum/blob/0004c6b229b787281760b14fb9460ffd9c2496f1/core/vm/instructions.go#L829-L829>
-        if !self.is_interrupted() && !self.hook_errored() && self.exit_fn.is_some() {
-            let frame = FrameResult { gas_used: 0, output: Bytes::new(), error: None };
-            if let Err(err) = self.try_exit(frame) {
-                self.record_hook_error("exit", err);
-            }
+        if self.step_fn.is_some()
+            && let Some(pending) =
+                self.call_stack.len().checked_sub(1).and_then(|i| self.pending_steps.get(i))
+            && pending.active
+            && pending.instruction.op == op::SELFDESTRUCT
+        {
+            self.deferred_destruct = Some((*contract, *target, *value));
+        } else {
+            self.emit_selfdestruct(contract, target, value);
         }
     }
 }

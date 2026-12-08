@@ -191,3 +191,59 @@ fn test_get_refund_at_create_excludes_the_unfinished_child() {
         ])
     );
 }
+
+#[test]
+fn js_storage_observes_pre_op_then_committed_state_after_a_reverted_delegatecall() {
+    let outer = Address::with_last_byte(0x42);
+    let child = Address::with_last_byte(0x43);
+    let mut db = funded_db();
+    // Set outer slot 0 to 42, then delegate to code that writes 7 and reverts.
+    for (addr, code) in
+        [(outer, bytes!("602a5f555f5f5f5f60435af45000")), (child, bytes!("60075f555f5ffd"))]
+    {
+        db.insert_account_info(
+            &addr,
+            AccountInfo { code: Some(Bytecode::new_legacy(code)), ..Default::default() },
+        );
+    }
+    db.insert_account_storage(&outer, &U256::ZERO, &U256::ONE);
+    let tracer = r#"{
+        seen: [], read(db, addr) { return toHex(db.getState(addr, toWord('0x00'))).slice(-2) },
+        step(l, db) {
+            if (['SSTORE', 'REVERT', 'STOP'].includes(l.op.toString()))
+                this.seen.push([l.op.toString(), this.read(db, l.contract.getAddress())])
+        },
+        fault() {}, result(ctx, db) { return [this.seen, this.read(db, ctx.to)] }
+    }"#;
+    let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(outer), ..Default::default() };
+    assert_eq!(
+        trace_tx(tracer, db, tx),
+        json!([[["SSTORE", "01"], ["SSTORE", "2a"], ["REVERT", "07"], ["STOP", "2a"]], "2a"])
+    );
+}
+
+#[test]
+fn js_selfdestruct_balances_and_events_follow_geth_order() {
+    let source = Address::with_last_byte(0x42);
+    let mut db = funded_db();
+    db.insert_account_info(
+        &source,
+        AccountInfo {
+            balance: U256::from(5),
+            code: Some(Bytecode::new_legacy(bytes!("6043ff"))),
+            ..Default::default()
+        },
+    );
+    let tracer = r#"{
+        events: [], balances(db, src) {
+            return [db.getBalance(src).toString(), db.getBalance(toAddress('43')).toString()]
+        },
+        step(l, db) {
+            if (l.op.toNumber() === 255) this.events.push(this.balances(db, l.contract.getAddress()))
+        },
+        enter(f) { this.events.push(f.getType()) }, exit() { this.events.push('exit') }, fault() {},
+        result(ctx, db) { return [this.events, this.balances(db, ctx.to)] }
+    }"#;
+    let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(source), ..Default::default() };
+    assert_eq!(trace_tx(tracer, db, tx), json!([[["5", "0"], "SELFDESTRUCT", "exit"], ["0", "5"]]));
+}

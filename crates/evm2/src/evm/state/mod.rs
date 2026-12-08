@@ -419,6 +419,11 @@ impl<'a> State<'a> {
         self.accounts.get(address)?.storage.slots.get(key).map(|slot| slot.value.current)
     }
 
+    /// The original value of an already loaded slot, without a database read or warmth change.
+    pub fn loaded_original_storage(&self, address: &Address, key: &Word) -> Option<Word> {
+        self.accounts.get(address)?.storage.slots.get(key).map(|slot| slot.value.original)
+    }
+
     /// Returns the accounts in the transaction overlay, each with the keys of its loaded storage
     /// slots.
     ///
