@@ -7,6 +7,7 @@
 //! seven batches. A fourth argument writes the complete JSON response. `probe` reads options from
 //! TRACE_OPTIONS. For a fixture with multiple top-level cases, set `TRACE_CASE` to the full case
 //! name, e.g. `TRACE_CASE=precompile/ecrecover` with the `precompile-ecrecover` fixture.
+//! The fork comes from the fixture's post section; set `TRACE_SPEC` to override it.
 
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, TxKind, U256};
@@ -93,13 +94,14 @@ fn optional_word(obj: &Value, key: &str) -> U256 {
 }
 
 struct Case {
+    spec: SpecId,
     block: BlockEnv,
     tx: RecoveredTxEnvelope,
     db: InMemoryDB,
 }
 
 impl Case {
-    fn new(name: &str, case_name: Option<&str>) -> Self {
+    fn new(name: &str, case_name: Option<&str>, spec: Option<SpecId>) -> Self {
         let suite =
             serde_json::from_slice::<Value>(&std::fs::read(format!("data/{name}.json")).unwrap())
                 .unwrap();
@@ -115,9 +117,17 @@ impl Case {
         };
         let t = &unit["transaction"];
         let e = &unit["env"];
-        let variants = unit["post"]
-            .as_object()
-            .expect("fixture must have a post section")
+        let post = unit["post"].as_object().expect("fixture must have a post section");
+        let spec = spec.unwrap_or_else(|| {
+            let mut forks = post.keys();
+            match (forks.next(), forks.next()) {
+                (Some(fork), None) => {
+                    fork.parse().unwrap_or_else(|_| panic!("{name} has unknown post fork {fork:?}"))
+                }
+                _ => panic!("{name} has {} post forks; select one with TRACE_SPEC", post.len()),
+            }
+        });
+        let variants = post
             .values()
             .flat_map(|forks| forks.as_array().expect("post forks must be arrays"))
             .map(|post| &post["indexes"])
@@ -171,7 +181,7 @@ impl Case {
             }),
             parse(&t["sender"], "sender"),
         );
-        Self { db, tx, block }
+        Self { spec, db, tx, block }
     }
 }
 
@@ -238,9 +248,9 @@ fn main() {
     );
     let (fixture, mode, n) = (&args[0], args[1].as_str(), args[2].parse::<usize>().unwrap());
     let case_name = std::env::var("TRACE_CASE").ok();
-    let case = Case::new(fixture, case_name.as_deref());
-    let spec =
-        std::env::var("TRACE_SPEC").map(|s| s.parse::<SpecId>().unwrap()).unwrap_or(SpecId::OSAKA);
+    let spec = std::env::var("TRACE_SPEC").ok().map(|s| s.parse::<SpecId>().unwrap());
+    let case = Case::new(fixture, case_name.as_deref(), spec);
+    let spec = case.spec;
     let mut evm = Evm::new(
         spec,
         case.block,
