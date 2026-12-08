@@ -5,7 +5,8 @@
 //! geth 20`. The CSV row gives fixture, tracer, median/min/max microseconds, allocation calls,
 //! total requested bytes (including reallocations), and response bytes. Timings are the median of
 //! seven batches. A fourth argument writes the complete JSON response. `probe` reads options from
-//! TRACE_OPTIONS.
+//! TRACE_OPTIONS. For a fixture with multiple top-level cases, set `TRACE_CASE` to the full case
+//! name, e.g. `TRACE_CASE=precompile/ecrecover` with the `precompile-ecrecover` fixture.
 
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, TxKind, U256};
@@ -74,7 +75,7 @@ struct Case {
     db: InMemoryDB,
 }
 impl Case {
-    fn new(name: &str) -> Self {
+    fn new(name: &str, case_name: Option<&str>) -> Self {
         let suite: Value = serde_json::from_slice(
             &std::fs::read(if name.ends_with(".json") {
                 name.to_string()
@@ -84,7 +85,16 @@ impl Case {
             .unwrap(),
         )
         .unwrap();
-        let unit = suite.as_object().unwrap().values().next().unwrap();
+        let cases = suite.as_object().expect("fixture must contain named test cases");
+        let unit = match case_name {
+            Some(key) => cases.get(key).unwrap_or_else(|| panic!("no case {key:?} in {name}")),
+            None if cases.len() == 1 => cases.values().next().unwrap(),
+            None => panic!(
+                "{name} has {} cases; select one with TRACE_CASE. Available cases: {:?}",
+                cases.len(),
+                cases.keys().collect::<Vec<_>>()
+            ),
+        };
         let t = &unit["transaction"];
         let e = &unit["env"];
         let mut db = InMemoryDB::default();
@@ -190,7 +200,8 @@ fn main() {
         "unknown tracer mode"
     );
     let (fixture, mode, n) = (&args[0], args[1].as_str(), args[2].parse::<usize>().unwrap());
-    let case = Case::new(fixture);
+    let case_name = std::env::var("TRACE_CASE").ok();
+    let case = Case::new(fixture, case_name.as_deref());
     let spec =
         std::env::var("TRACE_SPEC").map(|s| s.parse::<SpecId>().unwrap()).unwrap_or(SpecId::OSAKA);
     let mut evm = Evm::new(
@@ -254,6 +265,7 @@ fn main() {
         samples.push(start.elapsed().as_secs_f64() * 1e6 / n as f64);
     }
     samples.sort_by(f64::total_cmp);
+    let fixture = case_name.map_or_else(|| fixture.clone(), |key| format!("{fixture}#{key}"));
     println!(
         "{fixture},{mode},{:.3},{:.3},{:.3},{allocs},{bytes},{}",
         samples[3],
