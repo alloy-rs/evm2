@@ -44,7 +44,7 @@ fn struct_log_errors_exclude_reverts() {
         (Some(InstrStop::OutOfGas), Some("out of gas")),
         (Some(InstrStop::MemoryOOG), Some("out of gas")),
         (Some(InstrStop::StackUnderflow), Some("stack underflow")),
-        (Some(InstrStop::StackOverflow), Some("stack limit reached")),
+        (Some(InstrStop::StackOverflow), Some("stack limit reached 1024 (1023)")),
         (Some(InstrStop::InvalidJump), Some("invalid jump destination")),
         (Some(InstrStop::InvalidFEOpcode), Some("invalid opcode: INVALID")),
         (Some(InstrStop::OpcodeNotFound), Some("invalid opcode")),

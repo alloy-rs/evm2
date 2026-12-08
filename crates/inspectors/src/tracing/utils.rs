@@ -59,7 +59,8 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
             if kind.is_parity() { "Stack underflow" } else { "stack underflow" }.to_string()
         }
         InstrStop::StackOverflow => {
-            if kind.is_parity() { "Out of stack" } else { "stack limit reached" }.to_string()
+            if kind.is_parity() { "Out of stack" } else { "stack limit reached 1024 (1023)" }
+                .to_string()
         }
         InstrStop::StateChangeDuringStaticCall | InstrStop::CallNotAllowedInsideStatic => {
             if kind.is_parity() { "Mutable Call In Static Context" } else { "write protection" }
@@ -226,7 +227,7 @@ mod tests {
     fn memory_and_stack_errors() {
         for (stop, geth, parity) in [
             (InstrStop::MemoryOOG, "out of gas", "Out of gas"),
-            (InstrStop::StackOverflow, "stack limit reached", "Out of stack"),
+            (InstrStop::StackOverflow, "stack limit reached 1024 (1023)", "Out of stack"),
         ] {
             assert_eq!(fmt_error_msg(stop, TraceStyle::Geth).as_deref(), Some(geth));
             assert_eq!(fmt_error_msg(stop, TraceStyle::Parity).as_deref(), Some(parity));
