@@ -1912,6 +1912,38 @@ mod tests {
     }
 
     #[test]
+    fn step_hook_clearing_memory_zeroes_paid_memory_on_the_next_access() {
+        struct ClearMemory;
+
+        impl Inspector<BaseEvmTypes> for ClearMemory {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                if interp.opcode() == op::MLOAD {
+                    interp.memory_mut().clear();
+                }
+            }
+        }
+
+        let code = vec![
+            op::PUSH1,
+            0xaa,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH0,
+            op::MLOAD,
+            op::PUSH0,
+            op::MSTORE,
+            op::MSIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        let (result, _, _) =
+            run_evm_with_inspector(code, &MessageExt::default(), 100_000, ClearMemory);
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(result.output[..], [0; 32]);
+    }
+
+    #[test]
     fn call_hook_overwriting_caller_memory_changes_child_input() {
         struct OverwriteCallerMemory;
 
