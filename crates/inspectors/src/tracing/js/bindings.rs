@@ -192,7 +192,7 @@ impl ReusableStepLog {
     /// so callers cannot leak it, and the input borrows remain live throughout the callback.
     pub(crate) fn with_scope<'a, R>(
         &'a self,
-        snapshot: &'a mut StepSnapshot,
+        snapshot: &'a mut Box<StepSnapshot>,
         stack: &'a [U256],
         memory: &'a [u8],
         info: StepInfo<'_>,
@@ -692,7 +692,7 @@ impl StepSnapshot {
 
 #[derive(Debug)]
 struct StepLogState {
-    snapshot: StepSnapshot,
+    snapshot: Box<StepSnapshot>,
     cost: u64,
     refund: u64,
     depth: u64,
@@ -718,7 +718,7 @@ impl core::ops::DerefMut for StepLogState {
 impl StepLogState {
     fn new(op_names: OpcodeNames) -> Self {
         Self {
-            snapshot: StepSnapshot::default(),
+            snapshot: Box::default(),
             cost: 0,
             refund: 0,
             depth: 0,
@@ -730,29 +730,29 @@ impl StepLogState {
     }
 }
 
-/// Lazily initialized JS strings of all opcode names.
-///
-/// The first `log.op.toString()` call initializes the table; subsequent calls do not allocate.
-/// The table is shared by all step log objects an inspector creates, so rebuilding the objects on
-/// `fuse` does not rebuild the strings.
+/// Immutable opcode strings are allocated on first use of each name on the current thread.
 #[derive(Clone, Debug)]
-pub(crate) struct OpcodeNames(Rc<OnceCell<Box<[JsString]>>>);
+pub(crate) struct OpcodeNames;
+
+std::thread_local! {
+    /// These immutable strings contain no references to tracer objects or JavaScript realms.
+    static OP_NAMES: [OnceCell<JsString>; 256] = const { [const { OnceCell::new() }; 256] };
+}
 
 impl OpcodeNames {
-    pub(crate) fn new() -> Self {
-        Self(Rc::new(OnceCell::new()))
+    pub(crate) const fn new() -> Self {
+        Self
     }
 
     fn get(&self, op: u8) -> JsString {
-        let names = self.0.get_or_init(|| {
-            (0..=u8::MAX)
-                .map(|op| match OpCode::new(op) {
-                    Some(op) => JsString::from(op.as_str()),
-                    None => JsString::from(format!("opcode {op:x} not defined").as_str()),
+        OP_NAMES.with(|names| {
+            names[usize::from(op)]
+                .get_or_init(|| match OpCode::new(op) {
+                    Some(known) => JsString::from(known.as_str()),
+                    None => JsString::from(format!("opcode {op:#x} not defined").as_str()),
                 })
-                .collect()
-        });
-        names[op as usize].clone()
+                .clone()
+        })
     }
 }
 
@@ -1189,7 +1189,7 @@ mod tests {
         contract: &'a Contract,
         f: impl FnOnce() -> R,
     ) -> R {
-        let mut snapshot = StepSnapshot::default();
+        let mut snapshot = Box::<StepSnapshot>::default();
         snapshot.record(PreStep {
             pc: 0,
             op,
