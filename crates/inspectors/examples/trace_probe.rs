@@ -86,15 +86,8 @@ struct Case {
 
 impl Case {
     fn new(name: &str, case_name: Option<&str>) -> Self {
-        let suite: Value = serde_json::from_slice(
-            &std::fs::read(if name.ends_with(".json") {
-                name.to_string()
-            } else {
-                format!("data/{name}.json")
-            })
-            .unwrap(),
-        )
-        .unwrap();
+        let suite: Value =
+            serde_json::from_slice(&std::fs::read(format!("data/{name}.json")).unwrap()).unwrap();
         let cases = suite.as_object().expect("fixture must contain named test cases");
         let unit = match case_name {
             Some(key) => cases.get(key).unwrap_or_else(|| panic!("no case {key:?} in {name}")),
@@ -207,7 +200,6 @@ fn main() {
                 | "js-call"
                 | "probe"
                 | "typed-probe"
-                | "js-opcount"
         ),
         "unknown tracer mode"
     );
@@ -223,20 +215,7 @@ fn main() {
         case.db.clone(),
         Precompiles::base(spec),
     );
-    if let Ok(id) = std::env::var("TRACE_CHAIN_ID") {
-        let mut version = evm2::Version::new(spec);
-        version.chain_id = id.parse().unwrap();
-        evm.set_execution_config(
-            evm2::ExecutionConfig::for_spec_and_version(spec, version),
-            spec,
-            ethereum_tx_registry(spec),
-            Precompiles::base(spec),
-        );
-    }
     let opts = match mode {
-        "js-opcount" => GethDebugTracingOptions::new_tracer(GethDebugTracerType::JsTracer(
-            std::fs::read_to_string(std::env::var("GETH_OPCOUNT").unwrap()).unwrap(),
-        )),
         "probe" | "typed-probe" => {
             serde_json::from_slice(&std::fs::read(std::env::var("TRACE_OPTIONS").unwrap()).unwrap())
                 .unwrap()
