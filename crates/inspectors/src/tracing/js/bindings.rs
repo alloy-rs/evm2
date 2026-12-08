@@ -471,11 +471,10 @@ impl ReusableEvmDb {
     pub(crate) fn with_state_scope<R>(
         &self,
         state: &mut State<'_>,
-        before_store: Option<&BeforeStore>,
-        before_destruct: Option<&BeforeDestruct>,
+        pre_op: Option<&PreOp>,
         f: impl FnOnce() -> R,
     ) -> R {
-        self.with_scope(&mut StateDbReader { state, before_store, before_destruct }, f)
+        self.with_scope(&mut StateDbReader { state, pre_op }, f)
     }
 
     /// Borrows a transaction's pending state and backing database during a callback.
@@ -525,42 +524,40 @@ impl core::fmt::Debug for dyn EvmDbReader {
     }
 }
 
-/// Cached pre-op value. An uncached slot gets its original value from the EVM's first load.
+/// The state an SSTORE or SELFDESTRUCT changes before evm2 delivers its JS step, as it was before
+/// the opcode.
 #[derive(Debug)]
-pub(crate) struct BeforeStore {
-    pub(crate) address: Address,
-    pub(crate) key: Word,
-    pub(crate) value: Option<Word>,
+pub(crate) enum PreOp {
+    /// The value of the slot SSTORE overwrites.
+    Store { address: Address, key: Word, value: Word },
+    /// The source and target accounts of SELFDESTRUCT.
+    Destruct(Box<[(Address, DbResult<Option<AccountInfo>>); 2]>),
 }
 
-/// The two accounts as observed before SELFDESTRUCT transfers the balance.
-#[derive(Debug)]
-pub(crate) struct BeforeDestruct {
-    accounts: [(Address, DbResult<Option<AccountInfo>>); 2],
-}
+impl PreOp {
+    /// Reads the slot SSTORE is about to overwrite. A database error leaves no snapshot, so a
+    /// query for the slot during the step reads the database again and reports the error.
+    pub(crate) fn store(state: &mut State<'_>, address: Address, key: Word) -> Option<Self> {
+        let value = state.storage_slot_untracked(&address, &key).ok()?;
+        Some(Self::Store { address, key, value })
+    }
 
-impl BeforeDestruct {
-    pub(crate) fn capture(state: &mut State<'_>, source: Address, target: Address) -> Self {
-        let source_info = state.account_info_untracked(&source);
-        let target_info = if source == target {
-            source_info.clone()
-        } else {
-            state.account_info_untracked(&target)
-        };
-        Self { accounts: [(source, source_info), (target, target_info)] }
+    pub(crate) fn destruct(state: &mut State<'_>, source: Address, target: Address) -> Self {
+        Self::Destruct(Box::new(
+            [source, target].map(|address| (address, state.account_info_untracked(&address))),
+        ))
     }
 }
 
 struct StateDbReader<'a, 'db> {
-    before_store: Option<&'a BeforeStore>,
-    before_destruct: Option<&'a BeforeDestruct>,
+    pre_op: Option<&'a PreOp>,
     state: &'a mut State<'db>,
 }
 
 impl EvmDbReader for StateDbReader<'_, '_> {
     fn read_basic(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
-        if let Some(snapshot) = self.before_destruct
-            && let Some((_, info)) = snapshot.accounts.iter().find(|(addr, _)| addr == address)
+        if let Some(PreOp::Destruct(accounts)) = self.pre_op
+            && let Some((_, info)) = accounts.iter().find(|(addr, _)| addr == address)
         {
             return info.clone();
         }
@@ -572,13 +569,11 @@ impl EvmDbReader for StateDbReader<'_, '_> {
     }
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
-        if let Some(before) = self.before_store
-            && before.address == *address
-            && before.key == *slot
-            && let Some(value) =
-                before.value.or_else(|| self.state.loaded_original_storage(address, slot))
+        if let Some(PreOp::Store { address: store, key, value }) = self.pre_op
+            && store == address
+            && key == slot
         {
-            return Ok(value);
+            return Ok(*value);
         }
         self.state.storage_slot_untracked(address, slot)
     }

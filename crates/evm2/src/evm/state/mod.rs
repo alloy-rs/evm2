@@ -419,11 +419,6 @@ impl<'a> State<'a> {
         self.accounts.get(address)?.storage.slots.get(key).map(|slot| slot.value.current)
     }
 
-    /// The original value of an already loaded slot, without a database read or warmth change.
-    pub fn loaded_original_storage(&self, address: &Address, key: &Word) -> Option<Word> {
-        self.accounts.get(address)?.storage.slots.get(key).map(|slot| slot.value.original)
-    }
-
     /// Returns the accounts in the transaction overlay, each with the keys of its loaded storage
     /// slots.
     ///
@@ -479,13 +474,6 @@ impl<'a> State<'a> {
                 slot.is_warm = false;
             }
         }
-    }
-
-    /// Reads a storage slot from the committed state (accepted overlay and backing database),
-    /// ignoring the in-flight transaction overlay.
-    #[inline]
-    pub fn read_committed_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        self.inner.database.get_storage(address, key)
     }
 
     /// Rereads a loaded storage slot as a first load would, making the value read both its
