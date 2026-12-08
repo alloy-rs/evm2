@@ -3,9 +3,12 @@
 use super::*;
 use alloy_primitives::Log;
 use evm2::{
-    NoopInspector,
+    BaseEvmConfig, EvmConfig, NoopInspector, OpcodeConfig,
     evm::precompile::PrecompileOutput,
-    interpreter::{GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult},
+    interpreter::{
+        GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult,
+        instructions as instr,
+    },
     precompiles::{Precompile, PrecompileId},
 };
 use evm2_inspectors::tracing::{
@@ -1287,6 +1290,52 @@ fn standalone_json_follows_the_byte_budget_and_recovers_from_a_halt() {
         serde_json::to_value(recorder.take_frame(&result)).unwrap(),
         serde_json::from_str::<Value>(&typed).unwrap()
     );
+}
+
+/// The base config with `SLOAD` replaced by `ORIGIN`, which pushes the caller without popping the
+/// key.
+struct OriginSloadConfig;
+
+impl EvmConfig<BaseEvmTypes> for OriginSloadConfig {
+    const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+    const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+        let mut config =
+            OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        config.set_instruction::<instr::origin<BaseEvmTypes>>(op::SLOAD, 100);
+        config
+    };
+}
+
+#[test]
+fn standalone_json_reads_the_storage_of_a_replaced_sload_from_the_database() {
+    let mut db = db_with(vec![op::PUSH1, 5, op::SLOAD, op::STOP]);
+    db.insert_account_storage(&CONTRACT, &U256::from(5), &U256::from(0xdead_beef_u64));
+    let tx = call_contract();
+    let config = GethDefaultTracingOptions::default();
+    let custom_evm = || {
+        Evm::<BaseEvmTypes>::new_with_execution_config(
+            ExecutionConfig::for_config::<OriginSloadConfig>(),
+            SpecId::OSAKA,
+            *Context::mainnet().block(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            db.clone(),
+            Precompiles::base(SpecId::OSAKA),
+        )
+    };
+
+    let mut recorder = RawStructLogInspector::new(config);
+    let result =
+        custom_evm().transact_with_inspector(&tx.envelope(), &mut recorder).unwrap().discard();
+    let expected = serde_json::to_value(recorder.take_frame(&result)).unwrap();
+    let sload = logs_of(&expected, "SLOAD")[0];
+    assert_eq!(
+        sload["storage"].as_object().unwrap().values().next().unwrap(),
+        &json!(format!("{:#066x}", 0xdead_beef_u64))
+    );
+
+    let mut recorder = RawStructLogInspector::new(config);
+    let json = recorder.trace_transaction_json(&mut custom_evm(), &tx.envelope(), Vec::new());
+    assert_eq!(serde_json::from_slice::<Value>(&json.unwrap()).unwrap(), expected);
 }
 
 fn evm(db: InMemoryDB, spec: SpecId) -> Evm<'static, BaseEvmTypes> {

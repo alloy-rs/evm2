@@ -18,9 +18,9 @@ use core::{
     ops::Range,
 };
 use evm2::{
-    Evm, EvmFeatures, EvmTypes, Inspector, InspectorConfig, TxResultExt,
+    Evm, EvmFeatures, EvmTypes, Inspector, InspectorConfig, OpcodeChange, TxResultExt,
     interpreter::{
-        InstrStop, Interpreter, Message, MessageResult,
+        Host, InstrStop, Interpreter, Message, MessageResult,
         opcode::{OpCode, op},
     },
     registry::HandlerResult,
@@ -62,9 +62,11 @@ pub struct RawStructLogInspector {
     /// the previous transactions. Each frame takes its struct logs along, so their buffer would
     /// otherwise grow from nothing for every transaction.
     capacity_hint: usize,
-    /// Whether [`Self::trace_transaction_json`] runs. This recorder is then the only inspector,
-    /// so a step reads its storage access from the stack instead of the database.
+    /// Whether [`Self::trace_transaction_json`] runs. This recorder is then the only inspector.
     whole_frame: bool,
+    /// Whether an `SLOAD` step reads its value from the stack instead of the database. Only read
+    /// while `whole_frame` is set, and false when the config replaced the instruction of `SLOAD`.
+    sload_from_stack: bool,
     /// The bytes of JSON of the struct logs written so far, without the array syntax, which geth
     /// counts against the `limit` option.
     json_len: u64,
@@ -104,6 +106,7 @@ impl RawStructLogInspector {
             logs: Vec::new(),
             capacity_hint: 0,
             whole_frame: false,
+            sload_from_stack: false,
             json_len: 0,
             frames: Vec::new(),
             steps_left: geth_step_limit(&opts).map(|n| n.get()),
@@ -137,6 +140,10 @@ impl RawStructLogInspector {
         buffer.clear();
         self.logs = buffer;
         self.whole_frame = true;
+        self.sload_from_stack = !matches!(
+            evm.execution_config().opcode_view().change(op::SLOAD),
+            OpcodeChange::Instruction
+        );
         let mut guard = DropGuard::new(self, |this| {
             if this.whole_frame {
                 // Execution or finalization failed. Drop deferred patches and frame state along
@@ -239,6 +246,7 @@ impl RawStructLogInspector {
             opts,
             capacity_hint: _,
             whole_frame: _,
+            sload_from_stack: _,
             budget,
         } = self;
         logs.clear();
@@ -435,7 +443,7 @@ impl RawStructLogInspector {
         }
         if self.opts.is_storage_enabled() {
             let address = interp.message().destination;
-            self.storage_access = if !self.whole_frame {
+            self.storage_access = if !(self.whole_frame && self.sload_from_stack) {
                 storage_change(interp, op.get()).map(|change| StorageAccess {
                     address,
                     key: change.key,
@@ -476,6 +484,7 @@ impl RawStructLogInspector {
                     (charged, step.state_gas_cost(gas.state_gas_spent()))
                 };
                 if self.whole_frame
+                    && self.sload_from_stack
                     && step.op.get() == op::SLOAD
                     && result.is_ok()
                     && let Some(access) = &mut self.storage_access
