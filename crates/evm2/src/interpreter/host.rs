@@ -223,6 +223,14 @@ pub trait Host<T: EvmTypesHost> {
         target: &Address,
         skip_cold_load: bool,
     ) -> Result<SelfDestructResult, HostError>;
+
+    /// Marks whether an inspector hook that the interpreter called holds the host.
+    ///
+    /// Not public API: only the interpreter calls it, when a hook takes the host from a frame and
+    /// after the hook returns.
+    #[doc(hidden)]
+    #[inline]
+    fn set_inspector_hook_running(&mut self, _running: bool, _: super::private::HookToken) {}
 }
 
 #[cfg(test)]

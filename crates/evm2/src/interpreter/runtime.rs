@@ -9,6 +9,7 @@ use crate::{
     interpreter::{
         dispatch::{self, InstrTable},
         opcode::OpCode,
+        private::HookToken,
     },
     trustme,
     version::{EvmFeatures, GasParams},
@@ -52,13 +53,15 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     /// The number [`Evm`](crate::Evm) gave this frame when it entered it, which tells a range of
     /// this frame's memory from one of another frame. Zero for a frame that `Evm` does not run.
     frame: u64,
-    host: Option<NonNull<T::Host<'host>>>,
+    pub(in crate::interpreter) host: Option<NonNull<T::Host<'host>>>,
     inspector: Option<NonNull<dyn Inspector<T> + 'host>>,
     /// Opcodes the inspector steps on the table this frame runs on.
     steps: OpcodeSet,
     /// Whether the inspector's config changed while the last `hooked` instruction ran. The frame
     /// leaves the dispatch after the instruction and continues on the table for the new config.
     reload: bool,
+    /// Whether a step hook took the host from this frame, which marked the host as running a hook.
+    lent_host: bool,
     /// The last sparse inspected run's step set, the config table it was built from, and the
     /// table.
     #[cfg(tco)]
@@ -125,6 +128,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             inspector: None,
             steps: OpcodeSet::EMPTY,
             reload: false,
+            lent_host: false,
             #[cfg(tco)]
             inspect_table: None,
             spec: SpecId::DEFAULT,
@@ -385,28 +389,42 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
 
     /// Borrows the operand stack, linear memory, and host independently for inspection.
     #[inline]
-    pub const fn stack_memory_host(&mut self) -> (StackRef<'_>, &[u8], &mut T::Host<'host>) {
+    pub fn stack_memory_host(&mut self) -> (StackRef<'_>, &[u8], &mut T::Host<'host>) {
         // SAFETY: As in `host`, the host pointer is initialized during execution and points
         // outside the interpreter's owned stack and memory.
-        let host = unsafe { self.host.unwrap_unchecked().as_mut() };
+        let host = unsafe { self.lend_host().as_mut() };
         (self.stack(), self.memory.as_slice(), host)
     }
 
     /// Borrows linear memory and the host independently, so memory can be passed to the host
     /// without copying.
     #[inline]
-    pub const fn memory_host(&mut self) -> (&Memory, &mut T::Host<'host>) {
+    pub fn memory_host(&mut self) -> (&Memory, &mut T::Host<'host>) {
         // SAFETY: As in `host`, the host pointer is initialized during execution and points
         // outside the interpreter's owned memory.
-        let host = unsafe { self.host.unwrap_unchecked().as_mut() };
+        let host = unsafe { self.lend_host().as_mut() };
         (&self.memory, host)
     }
 
     /// Returns the host implementation.
     #[inline]
-    pub const fn host(&mut self) -> &mut T::Host<'host> {
+    pub fn host(&mut self) -> &mut T::Host<'host> {
         // SAFETY: `host` is initialized at the beginning of inspected execution.
-        unsafe { self.host.unwrap_unchecked().as_mut() }
+        unsafe { self.lend_host().as_mut() }
+    }
+
+    /// Returns the host pointer for code outside the instructions, which under an inspector is a
+    /// hook: the host then runs the messages it sends uninspected.
+    #[inline]
+    fn lend_host(&mut self) -> NonNull<T::Host<'host>> {
+        // SAFETY: `host` is initialized at the beginning of inspected execution.
+        let mut host = unsafe { self.host.unwrap_unchecked() };
+        if self.inspector.is_some() {
+            // SAFETY: As above.
+            unsafe { host.as_mut() }.set_inspector_hook_running(true, HookToken(()));
+            self.lent_host = true;
+        }
+        host
     }
 
     /// Returns the active base specification ID.
@@ -503,6 +521,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     #[inline]
     #[doc(hidden)]
     pub fn prepare_run(&mut self, host: &mut T::Host<'host>) {
+        self.lent_host = false;
         if self.bytecode_ref.is_none() {
             // SAFETY: The view borrows immutable allocations of the frame's `Bytecode`, which
             // outlives the interpreter's `'frame` borrow, so moving the interpreter does not
@@ -832,7 +851,8 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
     /// Returns the host implementation.
     #[inline]
     pub const fn host(&mut self) -> &mut T::Host<'host> {
-        self.0.host()
+        // SAFETY: `host` is initialized at the beginning of execution.
+        unsafe { self.0.host.unwrap_unchecked().as_mut() }
     }
 
     /// Returns the active runtime version data.
@@ -940,6 +960,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step(&mut self.0);
         }
+        self.return_lent_host();
     }
 
     #[inline]
@@ -956,6 +977,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step_end(&mut self.0);
         }
+        self.return_lent_host();
         // A stop the hook set wins over the reload.
         if self.0.reload && self.0.result.is_ok() {
             cold_path();
@@ -973,8 +995,20 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
         if let Some(mut inspector) = self.0.inspector {
             unsafe {
                 let mut host = self.0.host.unwrap_unchecked();
+                host.as_mut().set_inspector_hook_running(true, HookToken(()));
                 inspector.as_mut().selfdestruct(contract, target, value, host.as_mut());
+                host.as_mut().set_inspector_hook_running(false, HookToken(()));
             }
+        }
+    }
+
+    /// Marks the host as no longer running a hook after a step hook that took it from the frame.
+    #[inline]
+    fn return_lent_host(&mut self) {
+        if self.0.lent_host {
+            cold_path();
+            self.0.lent_host = false;
+            self.host().set_inspector_hook_running(false, HookToken(()));
         }
     }
 }

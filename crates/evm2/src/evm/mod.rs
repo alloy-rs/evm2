@@ -125,6 +125,7 @@ use crate::{
     interpreter::{
         Gas, GasTracker, Host, InstrStop, Interpreter, InterpreterPool, Memory, Message,
         MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
+        private::HookToken,
     },
     registry::{HandlerResult, TxRegistry},
     trustme,
@@ -261,6 +262,10 @@ pub struct Evm<'a, T: EvmTypesHost> {
     enclosing_refund: i64,
     #[derive_where(skip)]
     running: bool,
+    /// Whether an inspector hook is running. The hook holds the inspector mutably, so the messages
+    /// it sends run uninspected.
+    #[derive_where(skip)]
+    inspector_hook_running: bool,
     #[cfg(feature = "async")]
     #[derive_where(skip)]
     async_stack: r#async::FiberStack,
@@ -391,6 +396,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             frame_checkpoint: None,
             enclosing_refund: 0,
             running: false,
+            inspector_hook_running: false,
             #[cfg(feature = "async")]
             async_stack: r#async::FiberStack::default(),
             #[cfg(feature = "async")]
@@ -466,8 +472,15 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     const fn enter_execution(&mut self) -> ExecutionGuard<'_, 'a, T> {
         let was_running = self.running;
+        let was_hook_running = self.inspector_hook_running;
         self.running = true;
-        ExecutionGuard { evm: self, was_running, refund_on_exit: None, frame_on_exit: None }
+        ExecutionGuard {
+            evm: self,
+            was_running,
+            was_hook_running,
+            refund_on_exit: None,
+            frame_on_exit: None,
+        }
     }
 
     /// Returns the transaction handler registry.
@@ -993,7 +1006,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
             // replacement while the hook is running.
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+            guard.evm.inspector_hook_running = true;
             inspector.log(log, guard.evm);
+            guard.evm.inspector_hook_running = false;
         }
     }
 
@@ -1323,6 +1338,8 @@ fn moved_borrowed_inspector() -> ! {
 struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     evm: &'guard mut Evm<'evm, T>,
     was_running: bool,
+    /// Restored also when a hook unwinds.
+    was_hook_running: bool,
     /// The value of the enclosing refund counter to restore when the guard ends, also by
     /// unwinding.
     refund_on_exit: Option<i64>,
@@ -1334,6 +1351,7 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
     #[inline]
     fn drop(&mut self) {
         self.evm.running = self.was_running;
+        self.evm.inspector_hook_running = self.was_hook_running;
         if let Some(refund) = self.refund_on_exit {
             self.evm.enclosing_refund = refund;
         }
@@ -1627,6 +1645,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
         // replacement while the hooks are running.
         let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+        // Set before the frame is prepared with the host, and cleared only while the message
+        // executes, so that no write to the host comes between a hook and the frame it gets.
+        guard.evm.inspector_hook_running = true;
         // `destination` already holds the create's contract address (set when the message was
         // constructed), so the create hook observes it directly.
         let is_create = message.kind.is_create();
@@ -1673,7 +1694,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         } else if let Some(halted) = halted {
             Ok(halted)
         } else {
-            inspected.map(Ok).unwrap_or_else(|| guard.evm.execute_message_impl(message))
+            inspected.map(Ok).unwrap_or_else(|| {
+                guard.evm.inspector_hook_running = false;
+                let result = guard.evm.execute_message_impl(message);
+                guard.evm.inspector_hook_running = true;
+                result
+            })
         };
 
         if let Ok(result) = &mut result {
@@ -1683,6 +1709,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 inspector.call_end(frame, message, result);
             }
         }
+        guard.evm.inspector_hook_running = false;
 
         if let Some(error) = frame.take_error() {
             result = Err(error);
@@ -2037,11 +2064,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             .evm
             .current_frame
             .replace(NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>());
+        // A hook can catch a panic of a message it sent, which must not leave this frame current.
+        guard.frame_on_exit = Some(prev_frame);
         // Messages sent from the initialize hook must see the refunds of every frame below them.
         if guard.evm.active_inspector().is_some() {
             let enclosing_refund = guard.evm.enclosing_refund;
             guard.refund_on_exit = Some(enclosing_refund);
-            guard.frame_on_exit = Some(prev_frame);
             if let Some(parent) = prev_frame {
                 // SAFETY: The parent frame is suspended on this call stack while this frame runs.
                 guard.evm.enclosing_refund =
@@ -2079,10 +2107,13 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // SAFETY: The inspector is stored in `self` and remains alive for the duration of the
             // hook.
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+            // Set before the frame is prepared with the host, as in `execute_message_inspected`.
+            self.inspector_hook_running = true;
             // The host and spec are normally wired up by the interpreter run; set them up early so
             // that the hook can access them.
             interp.prepare_run(self);
             inspector.initialize_interp(interp);
+            self.inspector_hook_running = false;
         }
     }
 
@@ -2283,7 +2314,15 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
             self.interpreter_pool.trim();
         }
         let checkpoint = self.state.checkpoint();
-        let result = if self.inspector.is_some() {
+        let result = if self.inspector_hook_running {
+            // The running hook holds the inspector, so its messages must not reach it again.
+            let inspector = self.inspector.take();
+            let mut guard =
+                core::mem::DropGuard::new((&mut *self, inspector), |(evm, inspector)| {
+                    evm.inspector = inspector
+                });
+            guard.0.execute_message_impl(message)
+        } else if self.inspector.is_some() {
             self.execute_message_inspected(message, None)
         } else {
             self.execute_message_impl(message)
@@ -2336,6 +2375,11 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
             previously_destroyed,
             _non_exhaustive: (),
         })
+    }
+
+    #[inline]
+    fn set_inspector_hook_running(&mut self, running: bool, _: HookToken) {
+        self.inspector_hook_running = running;
     }
 }
 
@@ -5667,22 +5711,49 @@ mod tests {
         assert_eq!(evm.tx_refunded(0), 0);
     }
 
+    #[test]
+    fn hook_messages_run_uninspected() {
+        #[derive(Default)]
+        struct SendFromCall {
+            calls: usize,
+            nested_ok: bool,
+        }
+
+        impl Inspector<BaseEvmTypes> for SendFromCall {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.calls += 1;
+                if message.depth == 0 && self.calls == 1 {
+                    let mut child = MessageExt {
+                        code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+                        depth: 1,
+                        ..MessageExt::default()
+                    };
+                    self.nested_ok = Host::execute_message(interp.host(), &mut child).is_ok();
+                }
+                None
+            }
+        }
+
+        let mut evm = scoped_inspector_evm();
+        evm.set_inspector(SendFromCall::default());
+
+        assert!(evm.call_tx(&test_tx(0)).is_ok());
+        let inspector = evm.clear_inspector_as::<SendFromCall>().unwrap();
+        assert!(inspector.nested_ok);
+        // The hook holds the inspector, so the message it sends must not run its hooks again.
+        assert_eq!(inspector.calls, 1);
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn caught_panic_in_a_hook_message_does_not_leave_a_dangling_frame() {
-        #[derive(Default)]
-        struct CatchNestedInit {
-            inits: usize,
-        }
+        struct CatchNestedPanic;
 
-        impl Inspector<BaseEvmTypes> for CatchNestedInit {
-            fn initialize_interp(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
-                self.inits += 1;
-                if self.inits == 1 {
-                    panic!("initialize panicked");
-                }
-            }
-
+        impl Inspector<BaseEvmTypes> for CatchNestedPanic {
             fn call(
                 &mut self,
                 interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
@@ -5690,7 +5761,8 @@ mod tests {
             ) -> Option<MessageResult<BaseEvmTypes>> {
                 if message.depth == 0 {
                     let mut child = MessageExt {
-                        code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+                        code: legacy_bytecode(memory_input_call_code(TEST_PRECOMPILE, op::CALL)),
+                        gas_limit: 100_000,
                         depth: message.depth + 1,
                         ..MessageExt::default()
                     };
@@ -5704,7 +5776,10 @@ mod tests {
         }
 
         let mut evm = scoped_inspector_evm();
-        evm.set_inspector(CatchNestedInit::default());
+        evm.set_precompiles(precompiles_with([test_precompile(TEST_PRECOMPILE, |_, _, _| {
+            panic!("precompile panicked")
+        })]));
+        evm.set_inspector(CatchNestedPanic);
 
         let result = evm.call_tx(&test_tx(0));
 
