@@ -224,13 +224,20 @@ pub trait Host<T: EvmTypesHost> {
         skip_cold_load: bool,
     ) -> Result<SelfDestructResult, HostError>;
 
-    /// Marks whether an inspector hook that the interpreter called holds the host.
+    /// Marks whether an inspector hook that the interpreter called holds the host, and returns the
+    /// previous mark.
     ///
     /// Not public API: only the interpreter calls it, when a hook takes the host from a frame and
-    /// after the hook returns.
+    /// after the hook returns or unwinds.
     #[doc(hidden)]
     #[inline]
-    fn set_inspector_hook_running(&mut self, _running: bool, _: super::private::HookToken) {}
+    fn replace_inspector_hook_running(
+        &mut self,
+        _running: bool,
+        _: super::private::HookToken,
+    ) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

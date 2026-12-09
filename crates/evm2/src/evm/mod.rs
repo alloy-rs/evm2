@@ -2386,8 +2386,8 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
     }
 
     #[inline]
-    fn set_inspector_hook_running(&mut self, running: bool, _: HookToken) {
-        self.inspector_hook_running = running;
+    fn replace_inspector_hook_running(&mut self, running: bool, _: HookToken) -> bool {
+        core::mem::replace(&mut self.inspector_hook_running, running)
     }
 }
 
@@ -5862,6 +5862,106 @@ mod tests {
         assert_eq!((inspector.calls, inspector.logs), (1, 0));
         // A log the hook emits is still recorded.
         assert_eq!(result.logs.len(), usize::from(matches!(dispatch, HookDispatch::Log)));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn caught_step_hook_panic_does_not_leave_a_hook_running() {
+        struct PanicInStep;
+
+        impl Inspector<BaseEvmTypes> for PanicInStep {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                let _ = interp.host();
+                panic!("step panicked");
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let message = MessageExt {
+            gas_limit: 100_000,
+            code: legacy_bytecode([op::STOP]),
+            ..Default::default()
+        };
+        let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            interp.run_inspect(&mut evm, &mut PanicInStep)
+        }));
+        assert!(run.is_err());
+        drop(interp);
+
+        assert!(
+            evm.system_call(super::system::SystemTx::new(TEST_PRECOMPILE, Bytes::new())).is_ok()
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NestedHook {
+        Step,
+        Selfdestruct,
+    }
+
+    #[rstest::rstest]
+    #[case(NestedHook::Step)]
+    #[case(NestedHook::Selfdestruct)]
+    fn nested_inspected_run_keeps_the_outer_hook_running(#[case] hook: NestedHook) {
+        /// Borrows the host from every step.
+        struct HostInStep;
+
+        impl Inspector<BaseEvmTypes> for HostInStep {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                let _ = interp.host();
+            }
+        }
+
+        struct RunNested(NestedHook, usize);
+
+        impl Inspector<BaseEvmTypes> for RunNested {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.1 += 1;
+                if message.depth != 0 || self.1 != 1 {
+                    return None;
+                }
+                // Runs a second inspected interpreter on the same host from inside this hook.
+                let code = match self.0 {
+                    NestedHook::Step => legacy_bytecode([op::PUSH0, op::POP, op::STOP]),
+                    NestedHook::Selfdestruct => legacy_bytecode([op::PUSH0, op::SELFDESTRUCT]),
+                };
+                let nested = MessageExt { gas_limit: 100_000, code, ..Default::default() };
+                let mut nested_interp = Interpreter::<BaseEvmTypes>::new(&nested);
+                let _ = match self.0 {
+                    NestedHook::Step => nested_interp.run_inspect(interp.host(), &mut HostInStep),
+                    NestedHook::Selfdestruct => {
+                        nested_interp.run_inspect(interp.host(), &mut NoopInspector::default())
+                    }
+                };
+                drop(nested_interp);
+                let mut child = MessageExt {
+                    code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+                    depth: 1,
+                    ..MessageExt::default()
+                };
+                let _ = Host::execute_message(interp.host(), &mut child);
+                None
+            }
+        }
+
+        let mut evm = scoped_inspector_evm();
+        evm.set_inspector(RunNested(hook, 0));
+
+        assert!(evm.call_tx(&test_tx(0)).is_ok());
+        // The nested run ends while this hook still holds the inspector, so the message the hook
+        // sends afterwards must not reach it.
+        assert_eq!(evm.clear_inspector_as::<RunNested>().unwrap().1, 1);
     }
 
     #[cfg(feature = "std")]

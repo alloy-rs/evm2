@@ -16,7 +16,7 @@ use crate::{
 };
 use alloc::{boxed::Box, format, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes};
-use core::{fmt, hint::cold_path, ops::Range, ptr::NonNull};
+use core::{fmt, hint::cold_path, mem::DropGuard, ops::Range, ptr::NonNull};
 use derive_where::derive_where;
 
 /// Instruction table for a sparse set of stepped opcodes.
@@ -60,7 +60,8 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     /// Whether the inspector's config changed while the last `hooked` instruction ran. The frame
     /// leaves the dispatch after the instruction and continues on the table for the new config.
     reload: bool,
-    /// Whether a step hook took the host from this frame, which marked the host as running a hook.
+    /// Whether a hook took the host from this frame and marked it as running a hook, which the
+    /// frame clears when the hook returns or unwinds out of `run_inspect`.
     lent_host: bool,
     /// The last sparse inspected run's step set, the config table it was built from, and the
     /// table.
@@ -415,16 +416,32 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
 
     /// Returns the host pointer for code outside the instructions, which under an inspector is a
     /// hook: the host then runs the messages it sends uninspected.
+    ///
+    /// Marks the host only if no hook already runs on it, such as an outer hook that runs this
+    /// frame, so that the frame later clears only its own mark.
     #[inline]
     fn lend_host(&mut self) -> NonNull<T::Host<'host>> {
         // SAFETY: `host` is initialized at the beginning of inspected execution.
         let mut host = unsafe { self.host.unwrap_unchecked() };
-        if self.inspector.is_some() {
+        if self.inspector.is_some() && !self.lent_host {
             // SAFETY: As above.
-            unsafe { host.as_mut() }.set_inspector_hook_running(true, HookToken(()));
-            self.lent_host = true;
+            let was_running =
+                unsafe { host.as_mut() }.replace_inspector_hook_running(true, HookToken(()));
+            self.lent_host = !was_running;
         }
         host
+    }
+
+    /// Clears the mark that [`Self::lend_host`] set, after the hook that took the host returned.
+    #[inline]
+    fn return_lent_host(&mut self) {
+        if self.lent_host {
+            cold_path();
+            self.lent_host = false;
+            // SAFETY: `lent_host` is only set while `host` is initialized.
+            unsafe { self.host.unwrap_unchecked().as_mut() }
+                .replace_inspector_hook_running(false, HookToken(()));
+        }
     }
 
     /// Returns the active base specification ID.
@@ -514,7 +531,13 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         host: &mut T::Host<'host>,
         inspector: &mut (dyn Inspector<T> + 'host),
     ) -> Result<InstrStop, ExecutionError> {
-        self.run_inner(host, Some(NonNull::from(inspector)))
+        let this: *mut Self = self;
+        // Clears the host's hook mark of a hook that unwinds out of the run. A hook that returns
+        // clears it itself.
+        // SAFETY: The run's borrow of the frame ends before the guard runs.
+        let _return = DropGuard::new(this, |this| unsafe { (*this).return_lent_host() });
+        // SAFETY: `this` comes from `self`, which outlives this call.
+        unsafe { (*this).run_inner(host, Some(NonNull::from(inspector))) }
     }
 
     /// Prepares this interpreter for external execution.
@@ -960,7 +983,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step(&mut self.0);
         }
-        self.return_lent_host();
+        self.0.return_lent_host();
     }
 
     #[inline]
@@ -977,7 +1000,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step_end(&mut self.0);
         }
-        self.return_lent_host();
+        self.0.return_lent_host();
         // A stop the hook set wins over the reload.
         if self.0.reload && self.0.result.is_ok() {
             cold_path();
@@ -993,22 +1016,12 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
         value: &Word,
     ) {
         if let Some(mut inspector) = self.0.inspector {
+            // SAFETY: The inspector and host are valid while the frame executes.
             unsafe {
-                let mut host = self.0.host.unwrap_unchecked();
-                host.as_mut().set_inspector_hook_running(true, HookToken(()));
+                let mut host = self.0.lend_host();
                 inspector.as_mut().selfdestruct(contract, target, value, host.as_mut());
-                host.as_mut().set_inspector_hook_running(false, HookToken(()));
             }
-        }
-    }
-
-    /// Marks the host as no longer running a hook after a step hook that took it from the frame.
-    #[inline]
-    fn return_lent_host(&mut self) {
-        if self.0.lent_host {
-            cold_path();
-            self.0.lent_host = false;
-            self.host().set_inspector_hook_running(false, HookToken(()));
+            self.0.return_lent_host();
         }
     }
 }
