@@ -193,13 +193,8 @@ impl JsInspector {
             JsTracerObject::evaluate(&script, &config, &mut ctx)?;
 
         let op_names = OpcodeNames::new();
-        let reusable_step_log =
-            ReusableStepLog::new(&mut ctx, op_names.clone()).map_err(JsInspectorError::EvalCode)?;
-        let reusable_call_frame =
-            ReusableCallFrame::new(&mut ctx).map_err(JsInspectorError::EvalCode)?;
-        let reusable_frame_result =
-            ReusableFrameResult::new(&mut ctx).map_err(JsInspectorError::EvalCode)?;
-        let reusable_db = ReusableEvmDb::new(&mut ctx).map_err(JsInspectorError::EvalCode)?;
+        let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
+            reusables(&mut ctx, op_names.clone())?;
 
         Ok(Self {
             ctx,
@@ -257,13 +252,8 @@ impl JsInspector {
         // Callback objects are mutable JS objects: replacing their Rust state does not remove
         // user-defined properties or restore overwritten methods. Rebuild them once per
         // transaction, while retaining the parsed script and reusing wrappers within a transaction.
-        let reusable_step_log = ReusableStepLog::new(&mut self.ctx, self.op_names.clone())
-            .map_err(JsInspectorError::EvalCode)?;
-        let reusable_call_frame =
-            ReusableCallFrame::new(&mut self.ctx).map_err(JsInspectorError::EvalCode)?;
-        let reusable_frame_result =
-            ReusableFrameResult::new(&mut self.ctx).map_err(JsInspectorError::EvalCode)?;
-        let reusable_db = ReusableEvmDb::new(&mut self.ctx).map_err(JsInspectorError::EvalCode)?;
+        let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
+            reusables(&mut self.ctx, self.op_names.clone())?;
 
         self.reusable_step_log = reusable_step_log;
         self.reusable_call_frame = reusable_call_frame;
@@ -374,7 +364,9 @@ impl JsInspector {
             transaction_ctx: self.transaction_context,
             error,
         };
-        let ctx = ctx.into_js_object(&mut self.ctx)?;
+        let ctx = ctx
+            .into_js_object(&mut self.ctx)
+            .map_err(|err| with_message_suffix(err, "", &mut self.ctx))?;
         let result = self.reusable_db.with_changes_scope(pending_state, db, || {
             self.result_fn.call(&self.this, &[ctx.into(), self.reusable_db.value()], &mut self.ctx)
         });
@@ -1026,6 +1018,27 @@ impl JsTracerObject {
 
         Ok(Self { obj, result_fn, fault_fn, enter_fn, exit_fn, step_fn })
     }
+}
+
+/// Creates the callback objects of a tracer.
+///
+/// Setting their properties walks the prototype chain, so tracer code can make it throw.
+fn reusables(
+    ctx: &mut Context,
+    op_names: OpcodeNames,
+) -> Result<
+    (ReusableStepLog, ReusableCallFrame, ReusableFrameResult, ReusableEvmDb),
+    JsInspectorError,
+> {
+    let create = || {
+        Ok((
+            ReusableStepLog::new(ctx, op_names)?,
+            ReusableCallFrame::new(ctx)?,
+            ReusableFrameResult::new(ctx)?,
+            ReusableEvmDb::new(ctx)?,
+        ))
+    };
+    create().map_err(|err: JsError| JsInspectorError::EvalCode(with_message_suffix(err, "", ctx)))
 }
 
 /// Represents an active call
@@ -2188,5 +2201,23 @@ mod tests {
             format!("{{ get result() {{ {SELF_REFERENCING_ERROR} }}, fault: function() {{}} }}");
         let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
         assert_eq!(err.to_string(), "Error (unknown at :1:29)");
+    }
+
+    #[test]
+    fn callback_object_error_is_printable() {
+        let code = format!(
+            "{{ setup: function() {{ Object.defineProperty(Object.prototype, 'op', {{ set() {{ {SELF_REFERENCING_ERROR} }} }}); }}, fault: function() {{}}, result: function() {{}} }}"
+        );
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "failed to evaluate JS code: Error (unknown at :1:90)");
+    }
+
+    #[test]
+    fn context_object_error_is_printable() {
+        let code = format!(
+            "{{ step: function() {{ Object.defineProperty(Object.prototype, 'gas', {{ configurable: true, set() {{ {SELF_REFERENCING_ERROR} }} }}); }}, fault: function() {{}}, result: function() {{}} }}"
+        );
+        let err = try_run_trace(&code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (unknown at :1:110)");
     }
 }
