@@ -379,7 +379,7 @@ impl JsInspector {
             self.result_fn.call(&self.this, &[ctx.into(), self.reusable_db.value()], &mut self.ctx)
         });
         self.ensure_not_interrupted()?;
-        Ok(result?)
+        Ok(result.map_err(|err| with_message_suffix(err, "", &mut self.ctx))?)
     }
 
     fn try_enter(&mut self, frame: CallFrame) -> JsResult<()> {
@@ -976,30 +976,35 @@ impl JsTracerObject {
         config: &serde_json::Value,
         ctx: &mut Context,
     ) -> Result<Self, JsInspectorError> {
-        let obj = script.evaluate(ctx).map_err(JsInspectorError::EvalCode)?;
+        let obj = script
+            .evaluate(ctx)
+            .map_err(|err| JsInspectorError::EvalCode(with_message_suffix(err, "", ctx)))?;
         let obj = obj.as_object().ok_or(JsInspectorError::ExpectedJsObject)?;
+
+        // Tracer getters can throw.
+        let get = |name, ctx: &mut Context| {
+            obj.get(name, ctx).map_err(|err| with_message_suffix(err, "", ctx))
+        };
 
         // ensure all the fields are callables, if present
 
-        let result_fn = obj
-            .get(js_string!("result"), ctx)?
+        let result_fn = get(js_string!("result"), ctx)?
             .as_object()
             .ok_or(JsInspectorError::ResultFunctionMissing)?;
         if !result_fn.is_callable() {
             return Err(JsInspectorError::ResultFunctionMissing);
         }
 
-        let fault_fn = obj
-            .get(js_string!("fault"), ctx)?
+        let fault_fn = get(js_string!("fault"), ctx)?
             .as_object()
             .ok_or(JsInspectorError::FaultFunctionMissing)?;
         if !fault_fn.is_callable() {
             return Err(JsInspectorError::FaultFunctionMissing);
         }
 
-        let enter_fn = obj.get(js_string!("enter"), ctx)?.as_object().filter(|o| o.is_callable());
-        let exit_fn = obj.get(js_string!("exit"), ctx)?.as_object().filter(|o| o.is_callable());
-        let step_fn = obj.get(js_string!("step"), ctx)?.as_object().filter(|o| o.is_callable());
+        let enter_fn = get(js_string!("enter"), ctx)?.as_object().filter(|o| o.is_callable());
+        let exit_fn = get(js_string!("exit"), ctx)?.as_object().filter(|o| o.is_callable());
+        let step_fn = get(js_string!("step"), ctx)?.as_object().filter(|o| o.is_callable());
 
         if enter_fn.is_some() != exit_fn.is_some() {
             return Err(JsInspectorError::EnterExitMismatch);
@@ -1007,16 +1012,16 @@ impl JsTracerObject {
 
         // Like geth, `setup` receives the config as a JSON string, `{}` if there is none, and a
         // non-callable `setup` is ignored.
-        if let Some(setup_fn) = obj.get(js_string!("setup"), ctx)?.as_object()
+        if let Some(setup_fn) = get(js_string!("setup"), ctx)?.as_object()
             && setup_fn.is_callable()
         {
             let config = match config {
                 serde_json::Value::Null => js_string!("{}"),
                 config => js_string!(config.to_string()),
             };
-            setup_fn
-                .call(&(obj.clone().into()), &[config.into()], ctx)
-                .map_err(JsInspectorError::SetupCallFailed)?;
+            setup_fn.call(&(obj.clone().into()), &[config.into()], ctx).map_err(|err| {
+                JsInspectorError::SetupCallFailed(with_message_suffix(err, "", ctx))
+            })?;
         }
 
         Ok(Self { obj, result_fn, fault_fn, enter_fn, exit_fn, step_fn })
@@ -1165,7 +1170,7 @@ mod tests {
     use alloc::{string::ToString, vec, vec::Vec};
     use alloy_consensus::{TxEip1559, TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, B256, Bytes, TxKind, U256, bytes, hex};
-    use boa_engine::error::{EngineError, RuntimeLimitError};
+    use boa_engine::error::RuntimeLimitError;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles, SpecId, Version,
         bytecode::Bytecode,
@@ -2021,10 +2026,10 @@ mod tests {
                     let JsInspectorError::SetupCallFailed(error) = error else {
                         panic!("unexpected error: {error}");
                     };
-                    assert!(matches!(
-                        error.as_engine(),
-                        Some(EngineError::RuntimeLimit(RuntimeLimitError::Recursion))
-                    ));
+                    assert_eq!(
+                        error.as_native().unwrap().message(),
+                        RuntimeLimitError::Recursion.to_string()
+                    );
                 }
             })
             .unwrap()
@@ -2148,5 +2153,40 @@ mod tests {
         let expected = err.try_native(&mut ctx).unwrap().with_message("boom suffix");
         let actual = with_message_suffix(err, " suffix", &mut ctx);
         assert_eq!(actual.as_native().unwrap(), &expected);
+    }
+
+    const SELF_REFERENCING_ERROR: &str = "const e = new Error(); e.message = e; throw e;";
+
+    #[test]
+    fn result_error_is_printable() {
+        let code = format!(
+            "{{ fault: function() {{}}, result: function() {{ {SELF_REFERENCING_ERROR} }} }}"
+        );
+        let err = try_run_trace(&code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (unknown at :1:57)");
+    }
+
+    #[test]
+    fn setup_error_is_printable() {
+        let code = format!(
+            "{{ setup: function() {{ {SELF_REFERENCING_ERROR} }}, fault: function() {{}}, result: function() {{}} }}"
+        );
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "failed to call setup(): Error (unknown at :1:34)");
+    }
+
+    #[test]
+    fn script_error_is_printable() {
+        let code = format!("(function() {{ {SELF_REFERENCING_ERROR} }})()");
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "failed to evaluate JS code: Error (unknown at :1:65)");
+    }
+
+    #[test]
+    fn getter_error_is_printable() {
+        let code =
+            format!("{{ get result() {{ {SELF_REFERENCING_ERROR} }}, fault: function() {{}} }}");
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "Error (unknown at :1:29)");
     }
 }
