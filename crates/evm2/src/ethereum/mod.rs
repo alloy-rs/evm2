@@ -576,6 +576,7 @@ pub fn prepare_initial_frame<'a, T: EvmTypes>(
     value: U256,
     tx_gas: &mut GasTracker,
 ) -> HandlerResult<InitialFrame<T>> {
+    host.assert_no_frame_running();
     // A failed charge leaves `tx_gas` out of range, so the halted frame reports the budget the
     // phase started with.
     let budget = *tx_gas;

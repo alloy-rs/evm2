@@ -459,6 +459,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         assert!(!self.running, "transactions cannot be dispatched during EVM execution");
     }
 
+    /// Panics if a frame or an inspector hook is running, whose transaction environment a
+    /// transaction starting now would replace.
+    #[inline]
+    pub(crate) fn assert_no_frame_running(&self) {
+        assert!(
+            self.current_frame.is_none() && !self.inspector_hook_running,
+            "transactions cannot start inside a running frame"
+        );
+    }
+
     #[inline]
     fn refresh_runner_support(&mut self) {
         self.runner_supported = None;
@@ -2512,7 +2522,7 @@ mod tests {
         bytecode::Bytecode,
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnvExt,
-        ethereum::{TxEnvelope, ethereum_tx_registry},
+        ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
         interpreter::{GasTracker, Interpreter, Message, MessageExt, MessageKind, op},
         precompiles::{Precompile, PrecompileError, PrecompileId, PrecompileMap},
         registry::{HandlerError, TxRequest, handler},
@@ -5709,6 +5719,69 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(evm.tx_refunded(0), 0);
+    }
+
+    fn legacy_call_tx(nonce: u64) -> RecoveredTxEnvelope {
+        Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                nonce,
+                gas_limit: 100_000,
+                to: TxKind::Call(Address::with_last_byte(0x11)),
+                ..TxLegacy::default()
+            }),
+            Address::ZERO,
+        )
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HookTransaction {
+        SystemCall,
+        Handler,
+    }
+
+    #[rstest::rstest]
+    #[case(HookTransaction::SystemCall)]
+    #[case(HookTransaction::Handler)]
+    #[should_panic(expected = "transactions cannot start inside a running frame")]
+    fn transaction_from_a_hook_panics(#[case] transaction: HookTransaction) {
+        struct StartTransaction(HookTransaction);
+
+        impl Inspector<BaseEvmTypes> for StartTransaction {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                if message.depth == 0 {
+                    let host = interp.host();
+                    let _ = match self.0 {
+                        HookTransaction::SystemCall => host
+                            .execute_system_call(super::system::SystemTx::new(
+                                TEST_PRECOMPILE,
+                                Bytes::new(),
+                            ))
+                            .map(drop),
+                        HookTransaction::Handler => {
+                            let tx = legacy_call_tx(1);
+                            let handler = host.registry().try_get_by_type(TEST_TX_TYPE).unwrap();
+                            handler.execute(tx.as_recovered_ref(), host).map(drop)
+                        }
+                    };
+                }
+                None
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_inspector(StartTransaction(transaction));
+
+        let _ = evm.call_tx(&legacy_call_tx(0));
     }
 
     #[test]
