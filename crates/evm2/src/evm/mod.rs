@@ -262,8 +262,10 @@ pub struct Evm<'a, T: EvmTypesHost> {
     enclosing_refund: i64,
     #[derive_where(skip)]
     running: bool,
-    /// Whether an inspector hook is running. The hook holds the inspector mutably, so the messages
-    /// it sends run uninspected.
+    /// Whether an inspector hook is running. The hook holds the inspector mutably, so
+    /// [`Self::active_inspector`] returns none and the messages and logs it sends run uninspected.
+    /// The hooks that `Evm` calls are only reached while it is clear, so they set it and clear it
+    /// again, and the execution guard restores it when one unwinds.
     #[derive_where(skip)]
     inspector_hook_running: bool,
     #[cfg(feature = "async")]
@@ -1004,8 +1006,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         }
     }
 
+    /// Returns the inspector that hooks run on, which is none while a hook holds it.
     #[inline]
     fn active_inspector(&mut self) -> Option<&mut (dyn Inspector<T> + 'a)> {
+        if self.inspector_hook_running {
+            return None;
+        }
         self.inspector.as_mut().map(InspectorSlot::as_dyn_mut)
     }
 
@@ -2324,15 +2330,7 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
             self.interpreter_pool.trim();
         }
         let checkpoint = self.state.checkpoint();
-        let result = if self.inspector_hook_running {
-            // The running hook holds the inspector, so its messages must not reach it again.
-            let inspector = self.inspector.take();
-            let mut guard =
-                core::mem::DropGuard::new((&mut *self, inspector), |(evm, inspector)| {
-                    evm.inspector = inspector
-                });
-            guard.0.execute_message_impl(message)
-        } else if self.inspector.is_some() {
+        let result = if self.inspector.is_some() {
             self.execute_message_inspected(message, None)
         } else {
             self.execute_message_impl(message)
@@ -5799,41 +5797,71 @@ mod tests {
         assert_eq!(inspector.1, Some((true, Address::ZERO, 1)));
     }
 
-    #[test]
-    fn hook_messages_run_uninspected() {
-        #[derive(Default)]
-        struct SendFromCall {
+    #[derive(Clone, Copy, Debug)]
+    enum HookDispatch {
+        Message,
+        HaltedMessage,
+        Log,
+    }
+
+    #[rstest::rstest]
+    #[case(HookDispatch::Message)]
+    #[case(HookDispatch::HaltedMessage)]
+    #[case(HookDispatch::Log)]
+    fn hook_dispatch_skips_the_running_inspector(#[case] dispatch: HookDispatch) {
+        struct Dispatch {
+            dispatch: HookDispatch,
             calls: usize,
-            nested_ok: bool,
+            logs: usize,
+            dispatched: bool,
         }
 
-        impl Inspector<BaseEvmTypes> for SendFromCall {
+        impl Inspector<BaseEvmTypes> for Dispatch {
             fn call(
                 &mut self,
                 interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
                 message: &mut Message,
             ) -> Option<MessageResult<BaseEvmTypes>> {
                 self.calls += 1;
-                if message.depth == 0 && self.calls == 1 {
-                    let mut child = MessageExt {
-                        code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
-                        depth: 1,
-                        ..MessageExt::default()
-                    };
-                    self.nested_ok = Host::execute_message(interp.host(), &mut child).is_ok();
+                if message.depth != 0 || self.calls != 1 {
+                    return None;
                 }
+                let mut child = MessageExt {
+                    code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+                    depth: 1,
+                    ..MessageExt::default()
+                };
+                let host = interp.host();
+                self.dispatched = match self.dispatch {
+                    HookDispatch::Message => Host::execute_message(host, &mut child).is_ok(),
+                    HookDispatch::HaltedMessage => {
+                        let halted =
+                            MessageResultExt { stop: InstrStop::OutOfGas, ..Default::default() };
+                        host.execute_halted_message(&mut child, halted.clone()) == Ok(halted)
+                    }
+                    HookDispatch::Log => {
+                        Host::log(host, &Address::ZERO, Cow::Borrowed(&[]), Cow::Borrowed(&[]));
+                        true
+                    }
+                };
                 None
+            }
+
+            fn log(&mut self, _log: &Log, _host: &mut Evm<'_, BaseEvmTypes>) {
+                self.logs += 1;
             }
         }
 
         let mut evm = scoped_inspector_evm();
-        evm.set_inspector(SendFromCall::default());
+        evm.set_inspector(Dispatch { dispatch, calls: 0, logs: 0, dispatched: false });
 
-        assert!(evm.call_tx(&test_tx(0)).is_ok());
-        let inspector = evm.clear_inspector_as::<SendFromCall>().unwrap();
-        assert!(inspector.nested_ok);
-        // The hook holds the inspector, so the message it sends must not run its hooks again.
-        assert_eq!(inspector.calls, 1);
+        let result = evm.call_tx(&test_tx(0)).unwrap();
+        let inspector = evm.clear_inspector_as::<Dispatch>().unwrap();
+        assert!(inspector.dispatched);
+        // The hook holds the inspector, so what it sends must not run its hooks again.
+        assert_eq!((inspector.calls, inspector.logs), (1, 0));
+        // A log the hook emits is still recorded.
+        assert_eq!(result.logs.len(), usize::from(matches!(dispatch, HookDispatch::Log)));
     }
 
     #[cfg(feature = "std")]
