@@ -328,10 +328,7 @@ pub fn call_with<T: EvmTypesHost>(
     merge_call_gas(gas.tracker_mut(), &result, new_account_state_gas)?;
     after(gas, state, &message, &result)?;
     let copy_len = min(return_memory_range.len(), result.output.len());
-    unsafe {
-        let output = result.output.get_unchecked(..copy_len);
-        state.memory().set_unchecked(return_memory_range.start, output);
-    }
+    state.memory().set(return_memory_range.start, &result.output[..copy_len]);
     state.swap_return_data(&mut result.output);
     stack.push_u64(result.is_success() as u64)?;
     // A stop a hook set.
