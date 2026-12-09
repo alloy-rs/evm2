@@ -124,4 +124,5 @@ pub fn execute_prepared<T: EvmTypes, H: TxHandlerHooks<T>>(
             result,
         },
     )
+    .map(|result| result.with_intrinsic_gas_required(intrinsic.saturating_add(initial_state_gas)))
 }

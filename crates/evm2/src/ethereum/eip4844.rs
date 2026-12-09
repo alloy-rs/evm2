@@ -144,6 +144,7 @@ pub fn execute_prepared<T: EvmTypes, H: TxHandlerHooks<T>>(
             result,
         },
     )
+    .map(|result| result.with_intrinsic_gas_required(intrinsic.saturating_add(initial_state_gas)))
 }
 
 fn validate_blob_fee(max_fee_per_blob_gas: U256, blob_basefee: U256) -> HandlerResult<()> {

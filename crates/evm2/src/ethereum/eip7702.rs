@@ -184,6 +184,9 @@ fn execute_prepared_inner<T: EvmTypes, H: TxHandlerHooks<T>>(
                 result,
             },
         )
+        .map(|result| {
+            result.with_intrinsic_gas_required(intrinsic.saturating_add(initial_state_gas))
+        })
     };
     let frame = if auth_oog {
         halted_initial_frame(

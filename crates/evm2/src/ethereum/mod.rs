@@ -1051,6 +1051,7 @@ mod tests {
         } else {
             let result = result.unwrap();
             assert!(result.is_success());
+            assert_eq!(result.intrinsic_gas_required, 31_020);
             assert_eq!(result.total_gas_spent, 31_020);
             assert_eq!(result.floor_gas, 31_050);
             assert_eq!(result.tx_gas_used(), 31_050);
