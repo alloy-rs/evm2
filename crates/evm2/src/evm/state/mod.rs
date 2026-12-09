@@ -674,6 +674,18 @@ impl<'a> State<'a> {
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
     }
 
+    /// Returns the account's overlay entry when it is already loaded and warm.
+    ///
+    /// Reading a warm account warms nothing and records no journal entry, so callers can read the
+    /// entry directly instead of through an [`AccountHandle`]. Returns `None` for unloaded or cold
+    /// accounts.
+    #[inline]
+    pub(crate) fn warm_account(&self, address: &Address) -> Option<&Account> {
+        self.accounts.get(address).filter(|account| {
+            account.flags.contains(AccountFlags::WARM) || self.inner.prewarm_set.is_warm(address)
+        })
+    }
+
     /// Loads the owning account and returns a journaled handle to its persistent storage.
     ///
     /// Loading account metadata neither touches nor warms the account. Slot values remain lazy;

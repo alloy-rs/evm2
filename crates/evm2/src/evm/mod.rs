@@ -125,6 +125,7 @@ use crate::{
     interpreter::{
         Gas, GasTracker, Host, InstrStop, Interpreter, InterpreterPool, Memory, Message,
         MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
+        private::HookToken,
     },
     registry::{HandlerResult, TxRegistry},
     trustme,
@@ -261,6 +262,12 @@ pub struct Evm<'a, T: EvmTypesHost> {
     enclosing_refund: i64,
     #[derive_where(skip)]
     running: bool,
+    /// Whether an inspector hook is running. The hook holds the inspector mutably, so
+    /// [`Self::active_inspector`] returns none and the messages and logs it sends run uninspected.
+    /// The hooks that `Evm` calls are only reached while it is clear, so they set it and clear it
+    /// again, and the execution guard restores it when one unwinds.
+    #[derive_where(skip)]
+    inspector_hook_running: bool,
     #[cfg(feature = "async")]
     #[derive_where(skip)]
     async_stack: r#async::FiberStack,
@@ -391,6 +398,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             frame_checkpoint: None,
             enclosing_refund: 0,
             running: false,
+            inspector_hook_running: false,
             #[cfg(feature = "async")]
             async_stack: r#async::FiberStack::default(),
             #[cfg(feature = "async")]
@@ -453,6 +461,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         assert!(!self.running, "transactions cannot be dispatched during EVM execution");
     }
 
+    /// Panics if a frame or an inspector hook is running, whose transaction environment a
+    /// transaction starting now would replace.
+    #[inline]
+    pub(crate) fn assert_no_frame_running(&self) {
+        assert!(
+            self.current_frame.is_none() && !self.inspector_hook_running,
+            "transactions cannot start inside a running frame"
+        );
+    }
+
     #[inline]
     fn refresh_runner_support(&mut self) {
         self.runner_supported = None;
@@ -466,8 +484,15 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     const fn enter_execution(&mut self) -> ExecutionGuard<'_, 'a, T> {
         let was_running = self.running;
+        let was_hook_running = self.inspector_hook_running;
         self.running = true;
-        ExecutionGuard { evm: self, was_running, refund_on_exit: None, frame_on_exit: None }
+        ExecutionGuard {
+            evm: self,
+            was_running,
+            was_hook_running,
+            refund_on_exit: None,
+            frame_on_exit: None,
+        }
     }
 
     /// Returns the transaction handler registry.
@@ -981,8 +1006,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         }
     }
 
+    /// Returns the inspector that hooks run on, which is none while a hook holds it.
     #[inline]
     fn active_inspector(&mut self) -> Option<&mut (dyn Inspector<T> + 'a)> {
+        if self.inspector_hook_running {
+            return None;
+        }
         self.inspector.as_mut().map(InspectorSlot::as_dyn_mut)
     }
 
@@ -993,7 +1022,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
             // replacement while the hook is running.
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+            guard.evm.inspector_hook_running = true;
             inspector.log(log, guard.evm);
+            guard.evm.inspector_hook_running = false;
         }
     }
 
@@ -1323,6 +1354,8 @@ fn moved_borrowed_inspector() -> ! {
 struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     evm: &'guard mut Evm<'evm, T>,
     was_running: bool,
+    /// Restored also when a hook unwinds.
+    was_hook_running: bool,
     /// The value of the enclosing refund counter to restore when the guard ends, also by
     /// unwinding.
     refund_on_exit: Option<i64>,
@@ -1334,6 +1367,7 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
     #[inline]
     fn drop(&mut self) {
         self.evm.running = self.was_running;
+        self.evm.inspector_hook_running = self.was_hook_running;
         if let Some(refund) = self.refund_on_exit {
             self.evm.enclosing_refund = refund;
         }
@@ -1491,6 +1525,7 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     where
         T::Tx: Sync,
     {
+        self.assert_dispatch_allowed();
         let stack = self.async_stack();
         // SAFETY: The returned future owns the exclusive `&mut self` borrow, so nothing else can
         // access the EVM stack slot until that future is dropped.
@@ -1550,6 +1585,7 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         'a: 'static,
     {
         self.assert_erased_send();
+        self.assert_dispatch_allowed();
         let stack = self.async_stack();
         let evm = SendEvmRef { evm: self };
         // SAFETY: The returned future owns the exclusive `&mut self` borrow, so nothing else can
@@ -1625,6 +1661,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
         // replacement while the hooks are running.
         let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+        // Set before the frame is prepared with the host, and cleared only while the message
+        // executes, so that no write to the host comes between a hook and the frame it gets.
+        guard.evm.inspector_hook_running = true;
         // `destination` already holds the create's contract address (set when the message was
         // constructed), so the create hook observes it directly.
         let is_create = message.kind.is_create();
@@ -1671,7 +1710,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         } else if let Some(halted) = halted {
             Ok(halted)
         } else {
-            inspected.map(Ok).unwrap_or_else(|| guard.evm.execute_message_impl(message))
+            inspected.map(Ok).unwrap_or_else(|| {
+                guard.evm.inspector_hook_running = false;
+                let result = guard.evm.execute_message_impl(message);
+                guard.evm.inspector_hook_running = true;
+                result
+            })
         };
 
         if let Ok(result) = &mut result {
@@ -1681,6 +1725,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 inspector.call_end(frame, message, result);
             }
         }
+        guard.evm.inspector_hook_running = false;
 
         if let Some(error) = frame.take_error() {
             result = Err(error);
@@ -2035,11 +2080,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             .evm
             .current_frame
             .replace(NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>());
+        // A hook can catch a panic of a message it sent, which must not leave this frame current.
+        guard.frame_on_exit = Some(prev_frame);
         // Messages sent from the initialize hook must see the refunds of every frame below them.
         if guard.evm.active_inspector().is_some() {
             let enclosing_refund = guard.evm.enclosing_refund;
             guard.refund_on_exit = Some(enclosing_refund);
-            guard.frame_on_exit = Some(prev_frame);
             if let Some(parent) = prev_frame {
                 // SAFETY: The parent frame is suspended on this call stack while this frame runs.
                 guard.evm.enclosing_refund =
@@ -2077,10 +2123,13 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // SAFETY: The inspector is stored in `self` and remains alive for the duration of the
             // hook.
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+            // Set before the frame is prepared with the host, as in `execute_message_inspected`.
+            self.inspector_hook_running = true;
             // The host and spec are normally wired up by the interpreter run; set them up early so
             // that the hook can access them.
             interp.prepare_run(self);
             inspector.initialize_interp(interp);
+            self.inspector_hook_running = false;
         }
     }
 
@@ -2167,31 +2216,33 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         load_code: bool,
         skip_cold_load: bool,
     ) -> Result<AccountLoad, HostError> {
+        // A warm read that needs no database read records nothing, so it skips the journaled
+        // handle.
+        if let Some(account) = self.state.warm_account(address)
+            && let Some(code) =
+                if load_code { account.cached_code() } else { Some(Bytecode::default()) }
+        {
+            return Ok(AccountLoad::new(
+                account.present.as_ref(),
+                code,
+                account.is_empty_for_new_account_gas(self.features),
+                false,
+            ));
+        }
+
         let mut account = match self.state.account_with_skip(address, skip_cold_load) {
             Ok(account) => account,
             Err(LoadError::ColdLoadSkipped) => return Err(InstrStop::OutOfGas.into()),
             Err(code) => return Err(code.into()),
         };
         let is_cold = account.warm();
-
-        let is_empty_for_new_account_gas = account.is_empty_for_new_account_gas(self.features);
-        let (balance, nonce, code_hash, is_empty) = match account.get() {
-            Some(info) => (info.balance, info.nonce, info.code_hash, info.is_empty()),
-            None => (Word::ZERO, 0, B256::ZERO, true),
-        };
-
-        // load code
         let code = if load_code { account.load_code()? } else { Bytecode::default() };
-        Ok(AccountLoad {
-            balance,
-            nonce,
-            code_hash,
+        Ok(AccountLoad::new(
+            account.get(),
             code,
-            is_empty,
-            is_empty_for_new_account_gas,
+            account.is_empty_for_new_account_gas(self.features),
             is_cold,
-            _non_exhaustive: (),
-        })
+        ))
     }
 
     fn block_hash(&mut self, number: &Word) -> Result<B256, DatabaseError> {
@@ -2335,6 +2386,11 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
             _non_exhaustive: (),
         })
     }
+
+    #[inline]
+    fn replace_inspector_hook_running(&mut self, running: bool, _: HookToken) -> bool {
+        core::mem::replace(&mut self.inspector_hook_running, running)
+    }
 }
 
 /// Loaded account information.
@@ -2357,6 +2413,32 @@ pub struct AccountLoad {
     pub is_cold: bool,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
     pub _non_exhaustive: (),
+}
+
+impl AccountLoad {
+    /// Creates an account load from the present account info, which is `None` when the account
+    /// is absent.
+    fn new(
+        info: Option<&AccountInfo>,
+        code: Bytecode,
+        is_empty_for_new_account_gas: bool,
+        is_cold: bool,
+    ) -> Self {
+        let (balance, nonce, code_hash, is_empty) = match info {
+            Some(info) => (info.balance, info.nonce, info.code_hash, info.is_empty()),
+            None => (Word::ZERO, 0, B256::ZERO, true),
+        };
+        Self {
+            balance,
+            nonce,
+            code_hash,
+            code,
+            is_empty,
+            is_empty_for_new_account_gas,
+            is_cold,
+            _non_exhaustive: (),
+        }
+    }
 }
 
 /// Result of an `SLOAD` host operation.
@@ -2466,7 +2548,7 @@ mod tests {
         bytecode::Bytecode,
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnvExt,
-        ethereum::{TxEnvelope, ethereum_tx_registry},
+        ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
         interpreter::{GasTracker, Interpreter, Message, MessageExt, MessageKind, op},
         precompiles::{Precompile, PrecompileError, PrecompileId, PrecompileMap},
         registry::{HandlerError, TxRequest, handler},
@@ -5665,22 +5747,257 @@ mod tests {
         assert_eq!(evm.tx_refunded(0), 0);
     }
 
+    fn legacy_call_tx(nonce: u64) -> RecoveredTxEnvelope {
+        Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                nonce,
+                gas_limit: 100_000,
+                to: TxKind::Call(Address::with_last_byte(0x11)),
+                ..TxLegacy::default()
+            }),
+            Address::ZERO,
+        )
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HookTransaction {
+        SystemCall,
+        Handler,
+    }
+
+    #[cfg(feature = "std")]
+    #[rstest::rstest]
+    #[case(HookTransaction::SystemCall)]
+    #[case(HookTransaction::Handler)]
+    fn transaction_from_a_hook_leaves_the_outer_transaction_unchanged(
+        #[case] transaction: HookTransaction,
+    ) {
+        /// Starts a transaction from the top-level call hook and records whether it panicked,
+        /// with the outer transaction's origin and sender nonce afterwards.
+        struct StartTransaction(HookTransaction, Option<(bool, Address, u64)>);
+
+        impl Inspector<BaseEvmTypes> for StartTransaction {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                if message.depth == 0 {
+                    let host = interp.host();
+                    let transaction = self.0;
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = match transaction {
+                            HookTransaction::SystemCall => host
+                                .execute_system_call(super::system::SystemTx::new(
+                                    TEST_PRECOMPILE,
+                                    Bytes::new(),
+                                ))
+                                .map(drop),
+                            HookTransaction::Handler => {
+                                let tx = legacy_call_tx(1);
+                                let handler =
+                                    host.registry().try_get_by_type(TEST_TX_TYPE).unwrap();
+                                handler.execute(tx.as_recovered_ref(), host).map(drop)
+                            }
+                        };
+                    }))
+                    .is_err();
+                    let nonce = host.state.account(&Address::ZERO).unwrap().nonce();
+                    self.1 = Some((panicked, host.tx_env().origin, nonce));
+                }
+                None
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_inspector(StartTransaction(transaction, None));
+
+        assert!(evm.call_tx(&legacy_call_tx(0)).is_ok());
+        let inspector = evm.clear_inspector_as::<StartTransaction>().unwrap();
+        // The nested transaction is rejected before it replaces the origin or bumps the nonce
+        // that the outer transaction set.
+        assert_eq!(inspector.1, Some((true, Address::ZERO, 1)));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HookDispatch {
+        Message,
+        HaltedMessage,
+        Log,
+    }
+
+    #[rstest::rstest]
+    #[case(HookDispatch::Message)]
+    #[case(HookDispatch::HaltedMessage)]
+    #[case(HookDispatch::Log)]
+    fn hook_dispatch_skips_the_running_inspector(#[case] dispatch: HookDispatch) {
+        struct Dispatch {
+            dispatch: HookDispatch,
+            calls: usize,
+            logs: usize,
+            dispatched: bool,
+        }
+
+        impl Inspector<BaseEvmTypes> for Dispatch {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.calls += 1;
+                if message.depth != 0 || self.calls != 1 {
+                    return None;
+                }
+                let mut child = MessageExt {
+                    code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+                    depth: 1,
+                    ..MessageExt::default()
+                };
+                let host = interp.host();
+                self.dispatched = match self.dispatch {
+                    HookDispatch::Message => Host::execute_message(host, &mut child).is_ok(),
+                    HookDispatch::HaltedMessage => {
+                        let halted =
+                            MessageResultExt { stop: InstrStop::OutOfGas, ..Default::default() };
+                        host.execute_halted_message(&mut child, halted.clone()) == Ok(halted)
+                    }
+                    HookDispatch::Log => {
+                        Host::log(host, &Address::ZERO, Cow::Borrowed(&[]), Cow::Borrowed(&[]));
+                        true
+                    }
+                };
+                None
+            }
+
+            fn log(&mut self, _log: &Log, _host: &mut Evm<'_, BaseEvmTypes>) {
+                self.logs += 1;
+            }
+        }
+
+        let mut evm = scoped_inspector_evm();
+        evm.set_inspector(Dispatch { dispatch, calls: 0, logs: 0, dispatched: false });
+
+        let result = evm.call_tx(&test_tx(0)).unwrap();
+        let inspector = evm.clear_inspector_as::<Dispatch>().unwrap();
+        assert!(inspector.dispatched);
+        // The hook holds the inspector, so what it sends must not run its hooks again.
+        assert_eq!((inspector.calls, inspector.logs), (1, 0));
+        // A log the hook emits is still recorded.
+        assert_eq!(result.logs.len(), usize::from(matches!(dispatch, HookDispatch::Log)));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn caught_step_hook_panic_does_not_leave_a_hook_running() {
+        struct PanicInStep;
+
+        impl Inspector<BaseEvmTypes> for PanicInStep {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                let _ = interp.host();
+                panic!("step panicked");
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let message = MessageExt {
+            gas_limit: 100_000,
+            code: legacy_bytecode([op::STOP]),
+            ..Default::default()
+        };
+        let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            interp.run_inspect(&mut evm, &mut PanicInStep)
+        }));
+        assert!(run.is_err());
+        drop(interp);
+
+        assert!(
+            evm.system_call(super::system::SystemTx::new(TEST_PRECOMPILE, Bytes::new())).is_ok()
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NestedHook {
+        Step,
+        Selfdestruct,
+    }
+
+    #[rstest::rstest]
+    #[case(NestedHook::Step)]
+    #[case(NestedHook::Selfdestruct)]
+    fn nested_inspected_run_keeps_the_outer_hook_running(#[case] hook: NestedHook) {
+        /// Borrows the host from every step.
+        struct HostInStep;
+
+        impl Inspector<BaseEvmTypes> for HostInStep {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                let _ = interp.host();
+            }
+        }
+
+        struct RunNested(NestedHook, usize);
+
+        impl Inspector<BaseEvmTypes> for RunNested {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.1 += 1;
+                if message.depth != 0 || self.1 != 1 {
+                    return None;
+                }
+                // Runs a second inspected interpreter on the same host from inside this hook.
+                let code = match self.0 {
+                    NestedHook::Step => legacy_bytecode([op::PUSH0, op::POP, op::STOP]),
+                    NestedHook::Selfdestruct => legacy_bytecode([op::PUSH0, op::SELFDESTRUCT]),
+                };
+                let nested = MessageExt { gas_limit: 100_000, code, ..Default::default() };
+                let mut nested_interp = Interpreter::<BaseEvmTypes>::new(&nested);
+                let _ = match self.0 {
+                    NestedHook::Step => nested_interp.run_inspect(interp.host(), &mut HostInStep),
+                    NestedHook::Selfdestruct => {
+                        nested_interp.run_inspect(interp.host(), &mut NoopInspector::default())
+                    }
+                };
+                drop(nested_interp);
+                let mut child = MessageExt {
+                    code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+                    depth: 1,
+                    ..MessageExt::default()
+                };
+                let _ = Host::execute_message(interp.host(), &mut child);
+                None
+            }
+        }
+
+        let mut evm = scoped_inspector_evm();
+        evm.set_inspector(RunNested(hook, 0));
+
+        assert!(evm.call_tx(&test_tx(0)).is_ok());
+        // The nested run ends while this hook still holds the inspector, so the message the hook
+        // sends afterwards must not reach it.
+        assert_eq!(evm.clear_inspector_as::<RunNested>().unwrap().1, 1);
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn caught_panic_in_a_hook_message_does_not_leave_a_dangling_frame() {
-        #[derive(Default)]
-        struct CatchNestedInit {
-            inits: usize,
-        }
+        struct CatchNestedPanic;
 
-        impl Inspector<BaseEvmTypes> for CatchNestedInit {
-            fn initialize_interp(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
-                self.inits += 1;
-                if self.inits == 1 {
-                    panic!("initialize panicked");
-                }
-            }
-
+        impl Inspector<BaseEvmTypes> for CatchNestedPanic {
             fn call(
                 &mut self,
                 interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
@@ -5688,7 +6005,8 @@ mod tests {
             ) -> Option<MessageResult<BaseEvmTypes>> {
                 if message.depth == 0 {
                     let mut child = MessageExt {
-                        code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+                        code: legacy_bytecode(memory_input_call_code(TEST_PRECOMPILE, op::CALL)),
+                        gas_limit: 100_000,
                         depth: message.depth + 1,
                         ..MessageExt::default()
                     };
@@ -5702,7 +6020,10 @@ mod tests {
         }
 
         let mut evm = scoped_inspector_evm();
-        evm.set_inspector(CatchNestedInit::default());
+        evm.set_precompiles(precompiles_with([test_precompile(TEST_PRECOMPILE, |_, _, _| {
+            panic!("precompile panicked")
+        })]));
+        evm.set_inspector(CatchNestedPanic);
 
         let result = evm.call_tx(&test_tx(0));
 

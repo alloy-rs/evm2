@@ -106,6 +106,9 @@ impl Default for InspectorConfig {
 }
 
 /// EVM execution inspector.
+///
+/// Messages that a hook sends through its host run uninspected: the hook holds the inspector, so
+/// their hooks cannot run on it.
 #[auto_impl(&mut, Box)]
 pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
     /// Called after a frame interpreter has been initialized.
