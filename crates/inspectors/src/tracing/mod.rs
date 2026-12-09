@@ -1234,6 +1234,7 @@ mod tests {
             Address::ZERO,
             0,
             None,
+            None,
         );
         let event = Log::default();
         for index in [5, 0] {
