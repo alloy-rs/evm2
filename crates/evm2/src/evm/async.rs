@@ -130,7 +130,7 @@ impl CurrentFiber {
 /// operations without blocking the executor thread.
 #[cfg(test)]
 pub(crate) fn on_fiber_result<'a, R, E>(
-    func: impl FnOnce() -> Result<R, E> + 'a,
+    func: impl FnOnce() -> Result<R, E> + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R, E>> + Send + 'a
 where
     R: 'a,
@@ -164,7 +164,7 @@ where
 /// must not be accessed by anything else until the returned future is dropped.
 pub(crate) unsafe fn on_fiber_result_with_stack<'a, R, E>(
     stack: NonNull<FiberStack>,
-    func: impl FnOnce() -> Result<R, E> + 'a,
+    func: impl FnOnce() -> Result<R, E> + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R, E>> + Send + 'a
 where
     R: 'a,
@@ -175,7 +175,7 @@ where
 
 #[cfg(test)]
 pub(crate) fn on_fiber<'a, R>(
-    func: impl FnOnce() -> R + 'a,
+    func: impl FnOnce() -> R + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R>> + Send + 'a
 where
     R: 'a,
@@ -266,8 +266,9 @@ struct FiberFuture<'a, R> {
 }
 
 // SAFETY: The future may move between polls, but the coroutine stack itself is heap allocated and
-// is only resumed through `poll` with a fresh task context. Values that can remain on the coroutine
-// stack across suspension are required to be `Send` by the blocking boundary.
+// is only resumed through `poll` with a fresh task context. Only `on_fiber_result*` return this
+// future as `Send`, and they require a `Send` closure. Code running on the fiber must not keep
+// thread-bound values, such as thread-local borrows, live across a suspension point.
 unsafe impl<R> Send for FiberFuture<'_, R> {}
 
 impl<'a, R> FiberFuture<'a, R> {

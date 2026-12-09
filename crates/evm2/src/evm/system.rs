@@ -121,12 +121,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// deploy protocol system contracts or synthesize their bytecode.
     ///
     /// The active inspector observes the call only when [`Evm::set_inspect_system_calls`] is set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the EVM is executing, like [`Evm::transact`].
     pub fn system_call(&mut self, tx: SystemTx) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
+        self.assert_dispatch_allowed();
         let result = if self.inspect_system_calls {
             self.execute_system_call(tx)
         } else {
-            // Restores the inspector also when the call unwinds, so a borrowed inspector's scope
-            // still finds it installed.
+            // Restores the inspector also when the call unwinds.
             let inspector = self.inspector.take();
             let mut guard = DropGuard::new((&mut *self, inspector), |(evm, inspector)| {
                 evm.inspector = inspector
@@ -232,6 +236,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         tx: SystemTx,
     ) -> impl Future<Output = r#async::AsyncResult<ExecutedTx<'_, 'a, T>, HandlerError>> + Send + '_
     where
+        T::SpecId: Send,
+        T::Tx: Send,
+        T::EvmExt: Send,
+        T::MessageExt: Send,
+        T::MessageResultExt: Send,
+        T::TxEnvExt: Send,
+        T::TxResultExt: Send,
+        T::BlockEnvExt: Send,
         'a: 'static,
     {
         self.assert_erased_send();
@@ -242,7 +254,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // requires all erased EVM fields to have been verified by `Evm::evm_is_send`.
         unsafe {
             r#async::on_fiber_result_with_stack(stack, move || {
-                let SendEvmRef { evm } = evm;
+                // `{ evm }` captures the whole wrapper rather than only its inner field.
+                let SendEvmRef { evm } = { evm };
                 evm.system_call(tx)
             })
         }

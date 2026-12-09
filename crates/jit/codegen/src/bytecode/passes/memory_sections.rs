@@ -2,7 +2,7 @@ use crate::bytecode::{Block, Bytecode, Inst, InstFlags};
 use bitvec::vec::BitVec;
 use core::fmt;
 use oxc_index::{Idx, IndexVec, index_vec};
-use std::collections::VecDeque;
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// Memory-size facts before a memory access.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -69,28 +69,35 @@ impl<I: Idx> IndexBitSet<I> {
     }
 }
 
-/// FIFO worklist with deduplication.
+/// Worklist that pops the block with the smallest known entry size first, with deduplication.
+///
+/// A block never lowers the known size, so a block popped later cannot lower the known entry size
+/// of a block popped earlier. The fixpoint then visits a block once for its known size, where a
+/// FIFO order visits it once per decrease.
 struct Worklist {
-    queue: VecDeque<Block>,
+    heap: BinaryHeap<Reverse<(u64, Block)>>,
     in_queue: IndexBitSet<Block>,
 }
 
 impl Worklist {
     fn new(size: usize) -> Self {
-        Self { queue: VecDeque::new(), in_queue: IndexBitSet::new(size) }
+        Self { heap: BinaryHeap::new(), in_queue: IndexBitSet::new(size) }
     }
 
-    fn push(&mut self, id: Block) {
-        if !self.in_queue.contains(id) {
-            self.in_queue.insert(id);
-            self.queue.push_back(id);
-        }
+    fn push(&mut self, id: Block, known_size: u64) {
+        self.in_queue.insert(id);
+        self.heap.push(Reverse((known_size, id)));
     }
 
     fn pop(&mut self) -> Option<Block> {
-        let id = self.queue.pop_front()?;
-        self.in_queue.remove(id);
-        Some(id)
+        // An entry is stale if the block was pushed again with a smaller size and popped since.
+        while let Some(Reverse((_, id))) = self.heap.pop() {
+            if self.in_queue.contains(id) {
+                self.in_queue.remove(id);
+                return Some(id);
+            }
+        }
+        None
     }
 }
 
@@ -123,6 +130,8 @@ pub(crate) struct MemorySectionAnalysis {
     block_entry_states: IndexVec<Block, BlockMemoryState>,
     dynamic_jump_blocks: IndexBitSet<Block>,
     dynamic_jump_targets: IndexBitSet<Block>,
+    /// Number of joins into block entry states, the unit of work of the fixpoint.
+    joins: usize,
     sections: IndexVec<Inst, MemorySection>,
 }
 
@@ -154,6 +163,7 @@ impl MemorySectionAnalysis {
             block_entry_states: index_vec![BlockMemoryState::default(); bytecode.cfg.blocks.len()],
             dynamic_jump_blocks,
             dynamic_jump_targets,
+            joins: 0,
             sections: index_vec![MemorySection::default(); bytecode.insts.len()],
         }
     }
@@ -162,6 +172,7 @@ impl MemorySectionAnalysis {
     pub(crate) fn run(mut self, bytecode: &Bytecode<'_>) -> IndexVec<Inst, MemorySection> {
         self.compute_block_memory_summaries(bytecode);
         self.compute_block_entry_states(bytecode);
+        debug!(joins = self.joins, "computed block entry states");
         self.save_sections(bytecode);
         self.sections
     }
@@ -194,21 +205,34 @@ impl MemorySectionAnalysis {
         let mut dynamic_exit_state = BlockMemoryState::default();
 
         let mut worklist = Worklist::new(bytecode.cfg.blocks.len());
-        worklist.push(entry);
+        worklist.push(entry, 0);
 
-        while let Some(bid) = worklist.pop() {
-            let exit_state = self.block_exit_state(bid);
-            if exit_state.known_size.is_none() {
-                continue;
-            }
-
-            for &succ in &bytecode.cfg.blocks[bid].succs {
-                self.update_entry_state(succ, exit_state, &mut worklist);
-            }
-            if self.dynamic_jump_blocks.contains(bid) && dynamic_exit_state.join(exit_state) {
-                for succ in dynamic_jump_targets.iter() {
-                    self.update_entry_state(succ, dynamic_exit_state, &mut worklist);
+        // Every dynamic jump target takes the join of all dynamic exits. Join it into the
+        // targets only after the worklist drains, not on every decrease, because each time visits
+        // every target. The first drain settles the known size of the dynamic exit: the blocks
+        // behind a target start from that size and never lower it. A later drain can only drop
+        // the exact size, so the loop runs at most three times.
+        loop {
+            let mut dynamic_exit_changed = false;
+            while let Some(bid) = worklist.pop() {
+                let exit_state = self.block_exit_state(bid);
+                if exit_state.known_size.is_none() {
+                    continue;
                 }
+
+                for &succ in &bytecode.cfg.blocks[bid].succs {
+                    self.update_entry_state(succ, exit_state, &mut worklist);
+                }
+                if self.dynamic_jump_blocks.contains(bid) {
+                    dynamic_exit_changed |= dynamic_exit_state.join(exit_state);
+                }
+            }
+            if !dynamic_exit_changed {
+                break;
+            }
+
+            for succ in dynamic_jump_targets.iter() {
+                self.update_entry_state(succ, dynamic_exit_state, &mut worklist);
             }
         }
     }
@@ -219,8 +243,12 @@ impl MemorySectionAnalysis {
         incoming: BlockMemoryState,
         worklist: &mut Worklist,
     ) {
-        if self.block_entry_states[bid].join(incoming) {
-            worklist.push(bid);
+        self.joins += 1;
+        let state = &mut self.block_entry_states[bid];
+        if state.join(incoming)
+            && let Some(known_size) = state.known_size
+        {
+            worklist.push(bid, known_size);
         }
     }
 
@@ -322,7 +350,10 @@ const fn round_memory_size(size: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemorySection, exact_memory_size_for_access, min_memory_size_for_access};
+    use super::{
+        MemorySection, MemorySectionAnalysis, exact_memory_size_for_access,
+        min_memory_size_for_access,
+    };
     use crate::bytecode::{
         Bytecode, Inst,
         passes::block_analysis::tests::{analyze_asm, analyze_asm_spec},
@@ -478,6 +509,48 @@ mod tests {
             section(&bytecode, mstore),
             MemorySection { known_size: 160, required_size: 50016, direct_resize_size: 0 }
         );
+    }
+
+    /// The entry-state fixpoint does work linear in the CFG size. Drivers that each lower the
+    /// known size one step, through the dynamic exit or through a static join, must not make it
+    /// visit the `JUMPDEST` chain once per driver.
+    #[test]
+    fn entry_state_work_is_linear() {
+        const DRIVERS: usize = 128;
+        const CHAIN: usize = 1024;
+        for exit in ["PUSH0 CALLDATALOAD JUMP", "PUSH %chain JUMP"] {
+            let mut lines = Vec::new();
+            for i in 0..DRIVERS {
+                lines.push(format!("PUSH0 CALLDATALOAD PUSH %driver{i} JUMPI"));
+            }
+            lines.push("STOP".into());
+            for i in 0..DRIVERS {
+                let offset = 64 * (DRIVERS - i);
+                lines.push(format!("driver{i}:\nJUMPDEST PUSH0 PUSH {offset} MSTORE {exit}"));
+            }
+            lines.push("chain:".into());
+            lines.extend(std::iter::repeat_n("JUMPDEST".to_string(), CHAIN));
+            lines.push("PUSH0 MLOAD PUSH0 CALLDATALOAD JUMP".into());
+            let bytecode = analyze_asm(&lines.join("\n"));
+
+            let mload = nth_inst(&bytecode, op::MLOAD, 0);
+            assert_section(&bytecode, mload, 96, 32);
+
+            let mut analysis = MemorySectionAnalysis::new(&bytecode);
+            analysis.compute_block_memory_summaries(&bytecode);
+            analysis.compute_block_entry_states(&bytecode);
+            let blocks = &bytecode.cfg.blocks;
+            let edges = blocks.iter().map(|block| block.succs.len()).sum::<usize>();
+            assert!(blocks.len() > DRIVERS + CHAIN);
+            // At most three drains and one more visit when a block loses its exact size, plus
+            // two joins of the dynamic exit into the targets.
+            assert!(
+                analysis.joins <= 4 * (blocks.len() + edges),
+                "joins={} blocks={} edges={edges}",
+                analysis.joins,
+                blocks.len(),
+            );
+        }
     }
 
     #[test]
