@@ -219,6 +219,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         &mut self,
         tx: SystemTx,
     ) -> impl Future<Output = r#async::AsyncResult<ExecutedTx<'_, 'a, T>, HandlerError>> + '_ {
+        self.assert_dispatch_allowed();
         let stack = self.async_stack();
         // SAFETY: The returned future owns the exclusive `&mut self` borrow, so nothing else can
         // access the EVM stack slot until that future is dropped.
@@ -247,6 +248,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         'a: 'static,
     {
         self.assert_erased_send();
+        self.assert_dispatch_allowed();
         let stack = self.async_stack();
         let evm = SendEvmRef { evm: self };
         // SAFETY: The returned future owns the exclusive `&mut self` borrow, so nothing else can
