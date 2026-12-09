@@ -313,7 +313,8 @@ impl JsInspector {
         db: &mut dyn DynDatabase,
     ) -> Result<serde_json::Value, JsInspectorError> {
         let result = self.result(res, tx, block, db)?;
-        let result = to_serde_value(result, &mut self.ctx)?;
+        let result = to_serde_value(result, &mut self.ctx)
+            .map_err(|err| with_message_suffix(err, "", &mut self.ctx))?;
         self.ensure_not_interrupted()?;
         Ok(result)
     }
@@ -2167,5 +2168,15 @@ mod tests {
                 "{body}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn result_conversion_error_is_printable() {
+        // Boa formats an error by recursing into its `message`.
+        let code = "{ fault: function() {}, result: function() { return { \
+                    get x() { const err = new Error('example'); err.message = err; throw err; } \
+                    }; } }";
+        let err = try_run_trace(code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (native)");
     }
 }
