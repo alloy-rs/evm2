@@ -149,6 +149,14 @@ pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
         let _ = host;
     }
 
+    /// Called after a transaction handler returns successfully, including a transaction whose
+    /// execution reverted. `count` is the surviving transaction log count after handler-level
+    /// rollbacks, even when receipt log collection is disabled.
+    #[inline]
+    fn logs_end(&mut self, count: usize) {
+        let _ = count;
+    }
+
     /// Called before a call message executes.
     ///
     /// The interpreter is the currently running frame whose instruction produced the message; for
@@ -292,6 +300,12 @@ impl<T: EvmTypesHost, L: Inspector<T>, R: Inspector<T>> Inspector<T> for (L, R) 
     }
 
     #[inline]
+    fn logs_end(&mut self, count: usize) {
+        self.0.logs_end(count);
+        self.1.logs_end(count);
+    }
+
+    #[inline]
     fn call(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
@@ -381,6 +395,13 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for Option<I> {
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         if let Some(inspector) = self {
             inspector.log(log, host);
+        }
+    }
+
+    #[inline]
+    fn logs_end(&mut self, count: usize) {
+        if let Some(inspector) = self {
+            inspector.logs_end(count);
         }
     }
 

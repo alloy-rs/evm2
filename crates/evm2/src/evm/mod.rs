@@ -1064,6 +1064,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.inspect_log(&log);
         if self.feature(EvmFeatures::LOG_COLLECTION) {
             self.state.log(log);
+        } else if self.inspector.is_some() {
+            self.state.count_uncollected_log();
         }
     }
 
@@ -1464,6 +1466,11 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         let mut guard = self.enter_execution();
         guard.refund_on_exit = Some(0);
         let result = handler.execute(tx.as_recovered_ref(), guard.evm);
+        if result.is_ok()
+            && let Some(inspector) = &mut guard.evm.inspector
+        {
+            inspector.as_dyn_mut().logs_end(guard.evm.state.observed_log_count());
+        }
         drop(guard);
         if result.is_err() {
             self.state.clear_transaction_state();
