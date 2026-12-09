@@ -980,6 +980,7 @@ mod tests {
             .join()
             .unwrap();
     }
+
     #[test]
     fn test_slice_bounds_follow_geth() {
         let mut ctx = Context::default();
