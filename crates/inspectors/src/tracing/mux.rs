@@ -332,6 +332,10 @@ impl<T: EvmTypes> Inspector<T> for MuxInspector {
         fan_out!(self.log(log, host));
     }
 
+    fn logs_end(&mut self, count: usize) {
+        fan_out!(self.logs_end(count));
+    }
+
     #[inline]
     fn call(
         &mut self,

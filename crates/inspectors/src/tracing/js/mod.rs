@@ -313,7 +313,8 @@ impl JsInspector {
         db: &mut dyn DynDatabase,
     ) -> Result<serde_json::Value, JsInspectorError> {
         let result = self.result(res, tx, block, db)?;
-        let result = to_serde_value(result, &mut self.ctx)?;
+        let result = to_serde_value(result, &mut self.ctx)
+            .map_err(|err| with_message_suffix(err, "", &mut self.ctx))?;
         self.ensure_not_interrupted()?;
         Ok(result)
     }
@@ -2148,5 +2149,34 @@ mod tests {
         let expected = err.try_native(&mut ctx).unwrap().with_message("boom suffix");
         let actual = with_message_suffix(err, " suffix", &mut ctx);
         assert_eq!(actual.as_native().unwrap(), &expected);
+    }
+
+    #[test]
+    fn deep_result_json_is_bounded() {
+        let deep = "var o = {}; for (var i = 0; i < 100000; i++) { o = {a: o}; }";
+        for body in [
+            "return o;",
+            "var s = JSON.stringify; JSON.stringify = function(v) { return s(v); }; return o;",
+            "JSON.stringify = function() { throw 1; }; return o;",
+            "JSON.isRawJSON = function() { return true; }; return o;",
+        ] {
+            let code =
+                format!("{{ fault: function() {{}}, result: function() {{ {deep} {body} }} }}");
+            let err = try_run_trace(&code, None, true).unwrap_err().to_string();
+            assert!(
+                err.starts_with("RangeError: result exceeds maximum depth of 127 "),
+                "{body}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn result_conversion_error_is_printable() {
+        // Boa formats an error by recursing into its `message`.
+        let code = "{ fault: function() {}, result: function() { return { \
+                    get x() { const err = new Error(); err.message = err; throw err; } \
+                    }; } }";
+        let err = try_run_trace(code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (native)");
     }
 }
