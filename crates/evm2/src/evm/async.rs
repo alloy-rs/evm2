@@ -130,7 +130,7 @@ impl CurrentFiber {
 /// operations without blocking the executor thread.
 #[cfg(test)]
 pub(crate) fn on_fiber_result<'a, R, E>(
-    func: impl FnOnce() -> Result<R, E> + 'a,
+    func: impl FnOnce() -> Result<R, E> + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R, E>> + Send + 'a
 where
     R: 'a,
@@ -164,7 +164,7 @@ where
 /// must not be accessed by anything else until the returned future is dropped.
 pub(crate) unsafe fn on_fiber_result_with_stack<'a, R, E>(
     stack: NonNull<FiberStack>,
-    func: impl FnOnce() -> Result<R, E> + 'a,
+    func: impl FnOnce() -> Result<R, E> + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R, E>> + Send + 'a
 where
     R: 'a,
@@ -175,7 +175,7 @@ where
 
 #[cfg(test)]
 pub(crate) fn on_fiber<'a, R>(
-    func: impl FnOnce() -> R + 'a,
+    func: impl FnOnce() -> R + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R>> + Send + 'a
 where
     R: 'a,
@@ -266,8 +266,9 @@ struct FiberFuture<'a, R> {
 }
 
 // SAFETY: The future may move between polls, but the coroutine stack itself is heap allocated and
-// is only resumed through `poll` with a fresh task context. Values that can remain on the coroutine
-// stack across suspension are required to be `Send` by the blocking boundary.
+// is only resumed through `poll` with a fresh task context. Only `on_fiber_result*` return this
+// future as `Send`, and they require a `Send` closure. Code running on the fiber must not keep
+// thread-bound values, such as thread-local borrows, live across a suspension point.
 unsafe impl<R> Send for FiberFuture<'_, R> {}
 
 impl<'a, R> FiberFuture<'a, R> {
@@ -1110,6 +1111,49 @@ mod tests {
     }
 
     const TEST_TX_TYPE: u8 = 0x00;
+
+    #[derive(Clone, Copy, Debug)]
+    enum AsyncDispatch {
+        Transact,
+        SystemCall,
+    }
+
+    #[rstest::rstest]
+    #[case(AsyncDispatch::Transact)]
+    #[case(AsyncDispatch::SystemCall)]
+    #[should_panic = "transactions cannot be dispatched during EVM execution"]
+    fn async_dispatch_during_async_transaction_panics(#[case] dispatch: AsyncDispatch) {
+        let registry = TxRegistry::new().with_handler(
+            TEST_TX_TYPE,
+            crate::ethereum::TxEnvelope::as_legacy,
+            handler(
+                |_| Ok(()),
+                move |req: crate::registry::TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
+                    let tx = test_tx(1);
+                    let system_tx = SystemTx::new(Address::ZERO, Bytes::new());
+                    let _ = match dispatch {
+                        AsyncDispatch::Transact => {
+                            poll_ready(req.host.transact_async(&tx)).map(drop)
+                        }
+                        AsyncDispatch::SystemCall => {
+                            poll_ready(req.host.system_call_async(system_tx)).map(drop)
+                        }
+                    };
+                    handle_test_tx(req)
+                },
+            ),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            registry,
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let tx = test_tx(0);
+
+        let _ = poll_ready(evm.transact_async(&tx));
+    }
 
     fn poll_ready<F: Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);

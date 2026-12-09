@@ -13,7 +13,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
 use alloy_rpc_types_trace::geth::GethDefaultTracingOptions;
 use core::{mem, ops::Range};
 use evm2::{
-    EvmFeatures, EvmTypes, Inspector, TxResultExt,
+    EvmFeatures, EvmTypes, Inspector, InspectorConfig, TxResultExt,
     interpreter::{InstrStop, Interpreter, Message, MessageResult, opcode::OpCode},
 };
 use serde_json::value::RawValue;
@@ -233,6 +233,13 @@ impl RawStructLogInspector {
         self.budget.limits.max_recorded_bytes.map(|max| max.saturating_sub(self.root_start_bytes))
     }
 
+    /// Returns the geth limit if it is below the byte budget of the root. Only then can the
+    /// complete geth prefix fit within an exceeded budget, which clears it.
+    fn limit_below_budget(&self) -> Option<u64> {
+        let max = self.root_byte_budget()?;
+        self.opts.limit.filter(|limit| *limit < max as u64)
+    }
+
     /// A pending parent can put the first omitted child beyond the geth cutoff. Stop copying
     /// as soon as the budget is full, then decide whether to halt once that parent is final.
     #[inline]
@@ -240,9 +247,7 @@ impl RawStructLogInspector {
         if !self.budget.exceeded() {
             return;
         }
-        if let Some(limit) = self.opts.limit
-            && self.root_byte_budget().is_some_and(|max| limit < max as u64)
-        {
+        if let Some(limit) = self.limit_below_budget() {
             if !self.open_steps.is_empty() {
                 let growth = (self.open_steps.len() as u64).saturating_mul(MAX_PATCH_GROWTH);
                 if self.json_len.saturating_add(growth) > limit {
@@ -577,6 +582,19 @@ impl<T: EvmTypes> Inspector<T> for RawStructLogInspector {
     #[inline]
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         self.features = interp.version().features;
+    }
+
+    #[inline]
+    fn inspector_config(&self) -> InspectorConfig {
+        // A halting budget needs step hooks even after recording has stopped.
+        // The capture limit spans roots, so the JSON cutoff alone must not disable them. Neither
+        // must an exceeded budget above the geth limit, which `check_budget` can still clear.
+        let over_budget = self.budget.exceeded() && self.limit_below_budget().is_none();
+        if !self.budget.can_halt() && (self.steps_left == Some(0) || over_budget) {
+            InspectorConfig::without_steps()
+        } else {
+            InspectorConfig::new()
+        }
     }
 
     #[inline]

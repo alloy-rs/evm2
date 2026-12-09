@@ -1095,3 +1095,129 @@ fn raw_logs_within(db: &InMemoryDB, tx: &TxEnv, bytes: usize) -> Vec<String> {
         serde_json::from_str::<Vec<&serde_json::value::RawValue>>(frame.struct_logs.get()).unwrap();
     logs.iter().map(|log| log.get().to_owned()).collect()
 }
+
+/// Counts step callbacks, and requests the steps it is given independently of the tracer.
+struct StepHookCounter {
+    steps: OpcodeSet,
+    count: u64,
+}
+
+impl Inspector<BaseEvmTypes> for StepHookCounter {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::new().with_steps(self.steps)
+    }
+
+    fn step(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.count += 1;
+    }
+}
+
+/// Traces a transaction to each of `roots` with the raw struct logger next to a counter that
+/// requests `counter_steps`, and returns the trace of the last root, the number of step callbacks
+/// and the steps the logger requests at the end. Asserts that the logger requests every step again
+/// after it is fused.
+fn trace_with_step_count(
+    db: &InMemoryDB,
+    spec: SpecId,
+    roots: &[Address],
+    config: GethDefaultTracingOptions,
+    limits: TraceLimits,
+    counter_steps: OpcodeSet,
+) -> (Value, u64, OpcodeSet) {
+    let opts = GethDebugTracingOptions { config, ..Default::default() };
+    let inspector = DebugInspector::new_with_struct_log_mode(opts, StructLogMode::Raw)
+        .unwrap()
+        .with_limits(limits);
+    let mut inspectors = (inspector, StepHookCounter { steps: counter_steps, count: 0 });
+    let mut evm = Context::mainnet()
+        .with_db(db.clone())
+        .modify_cfg_chained(|cfg| cfg.spec = spec)
+        .build_mainnet_with_inspector(&mut inspectors);
+    let mut traced = None;
+    for &root in roots {
+        let tx = TxEnv { kind: TxKind::Call(root), ..call_contract() };
+        let result = evm.inspect_tx(tx.clone()).unwrap();
+        traced = Some((tx, result));
+    }
+    let (tx, result) = traced.unwrap();
+    let (ctx, (inspector, counter)) = evm.ctx_inspector();
+    let block = *ctx.block();
+    let steps = Inspector::<BaseEvmTypes>::inspector_config(inspector).steps();
+    let trace =
+        inspector.get_trace(None, &tx.envelope(), &block, &result.tx_result, ctx.db_mut()).unwrap();
+    let trace = serde_json::to_value(trace).unwrap();
+    inspector.fuse().unwrap();
+    assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(inspector).steps(), OpcodeSet::ALL);
+    (trace, counter.count, steps)
+}
+
+#[test]
+fn raw_struct_logs_stop_requesting_steps_after_recording_limits() {
+    // The transaction calls a contract that loops until it runs out of gas.
+    let db = db_with(call(op::CALL, LOOPER, ALL_GAS));
+    for (config, limits, steps) in [
+        (
+            GethDefaultTracingOptions { limit: Some(1), ..Default::default() },
+            TraceLimits::default(),
+            OpcodeSet::EMPTY,
+        ),
+        (
+            GethDefaultTracingOptions::default(),
+            TraceLimits::default().set_max_recorded_bytes(Some(0)),
+            OpcodeSet::EMPTY,
+        ),
+        // A halting budget needs the hooks that halt.
+        (
+            GethDefaultTracingOptions { limit: Some(1), ..Default::default() },
+            TraceLimits::default()
+                .set_max_recorded_bytes(Some(1 << 30))
+                .set_behavior(TraceLimitBehavior::Halt),
+            OpcodeSet::ALL,
+        ),
+    ] {
+        let run =
+            |steps| trace_with_step_count(&db, SpecId::OSAKA, &[CONTRACT], config, limits, steps);
+        let (trace, count, requested) = run(OpcodeSet::EMPTY);
+        let (forced, forced_count, _) = run(OpcodeSet::ALL);
+        assert_eq!(trace, forced);
+        assert_eq!(requested, steps);
+        // The logger is not asked for steps once the callee starts, only for the 8 of its caller
+        // up to the call.
+        if steps == OpcodeSet::EMPTY {
+            assert_eq!(count, 8);
+            assert!(count < forced_count);
+        } else {
+            assert_eq!(count, forced_count);
+        }
+    }
+}
+
+#[test]
+fn raw_struct_logs_count_steps_while_a_pending_create_can_clear_the_budget() {
+    // The first root creates a contract whose init code calls the looper.
+    let init = call(op::CALL, LOOPER, LITTLE_GAS);
+    let create = [op::PUSH1, 0, op::MSTORE, op::PUSH1, 17, op::PUSH1, 15, op::PUSH1, 0, op::CREATE];
+    let db = db_with([&[op::PUSH17][..], &init, &create].concat());
+    let roots = [CONTRACT, Address::with_last_byte(RETURNER)];
+    let run = |roots, config, limits, steps| {
+        trace_with_step_count(&db, SpecId::AMSTERDAM, roots, config, limits, steps).0
+    };
+    let len = |logs: &[Value]| logs.iter().map(|log| log.to_string().len()).sum::<usize>();
+
+    let options = GethDefaultTracingOptions::default();
+    let first = run(&roots[..1], options, TraceLimits::default(), OpcodeSet::ALL);
+    let first = first["structLogs"].as_array().unwrap();
+    let second = run(&roots[1..], options, TraceLimits::default(), OpcodeSet::ALL);
+    let call = first.iter().position(|log| log["op"] == "CALL").unwrap();
+    let through = len(&first[..call]);
+
+    // The budget omits the CALL of the init code, which is past the geth limit once the CREATE
+    // has its state gas cost. That clears the budget, with room for a log of the second root.
+    let config = GethDefaultTracingOptions { limit: Some(through as u64 - 1), ..options };
+    let budget = through + len(&second["structLogs"].as_array().unwrap()[..1]);
+    let limits = TraceLimits::default().set_max_recorded_bytes(Some(budget));
+    // The looper uses up the capture limit either way, so the second root records nothing.
+    let forced = run(&roots, config, limits, OpcodeSet::ALL);
+    assert_eq!(forced["structLogs"], json!([]));
+    assert_eq!(run(&roots, config, limits, OpcodeSet::EMPTY), forced);
+}
