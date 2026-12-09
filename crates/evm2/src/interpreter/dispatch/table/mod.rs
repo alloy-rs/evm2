@@ -106,7 +106,7 @@ impl DispatchGas for () {
 
 #[cold] // Not cold, but avoids MIR inlining.
 #[inline(always)]
-fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: DispatchGas>(
+fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
     mut pc: Pc,
     mut stack: StackMut<'_>,
     mut gas: G,
@@ -138,11 +138,11 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: Dispat
             r = Err(e);
         }
     }
-    if M::INSPECT {
-        state.set_result(r);
-    } else if let Err(e) = r {
+    if let Err(e) = r {
         state.set_result(Err(e));
         cold_path();
+        // The inspector's `step_end` hook reads the pc the instruction left.
+        state.set_pc_stack_len(pc.as_ptr(), *stack.len);
         return (Pc::new(core::ptr::null()), gas);
     } else if hooked && state.reload_requested() {
         // The frame continues after the instruction on the table for the new config.
@@ -189,8 +189,6 @@ fn run_inner<T: EvmTypesHost, M: InspectMode<T>>(
     }
     loop {
         let op = cursor.pc().op();
-        // A sparse set's table holds inspect handlers at the stepped opcodes and plain handlers
-        // elsewhere, so each path calls the handlers it matches.
         if M::INSPECT && (M::ALL_STEPS || steps.contains(op)) {
             let stepped = if M::ALL_STEPS {
                 run_stepped::<T, M>(state, cursor, stack, instructions[op as usize], loop_state)
@@ -250,6 +248,16 @@ fn run_stepped<T: EvmTypesHost, M: InspectMode<T>>(
         let stack_view = unsafe { stack.borrow() };
         imp::dispatch_loop_call(instr, cursor, stack_view.stack, state, &mut loop_state)
     };
+    if cursor.pc().as_ptr().is_null() {
+        cold_path();
+        // A plain handler stops the frame with a null `pc` and publishes the pc it left.
+        // `step_end` sees an `Ok` result after a reload, which `inspect_step_end` turns back into
+        // the reload.
+        if state.result() == Err(InstrStop::Reload) {
+            state.set_result(Ok(()));
+        }
+        cursor = imp::Cursor::new(Pc::new(state.0.pc), cursor.stack_len());
+    }
 
     imp::sync_loop_state(state, loop_state);
     M::step_end(state, cursor.pc(), cursor.stack_len());

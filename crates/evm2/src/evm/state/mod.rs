@@ -35,6 +35,7 @@ use crate::{
     bytecode::Bytecode,
     interpreter::{InstrStop, Word},
     storage_key::{StorageKey, StorageKeyMap},
+    utils::clear_bounded,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_primitives::{
@@ -609,8 +610,8 @@ impl<'a> State<'a> {
         for account in accounts.values_mut() {
             storage_pool.clear_overlay(&mut account.storage);
         }
-        accounts.clear();
-        transient_storage.clear();
+        clear_bounded(accounts);
+        clear_bounded(transient_storage);
         prewarm_set.clear();
         journal.clear();
         logs.clear();
@@ -709,6 +710,18 @@ impl<'a> State<'a> {
         let State { accounts, storage_pool, inner, .. } = self;
         Self::account_raw_with_skip(inner, accounts, address, skip_cold_load)
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
+    }
+
+    /// Returns the account's overlay entry when it is already loaded and warm.
+    ///
+    /// Reading a warm account warms nothing and records no journal entry, so callers can read the
+    /// entry directly instead of through an [`AccountHandle`]. Returns `None` for unloaded or cold
+    /// accounts.
+    #[inline]
+    pub(crate) fn warm_account(&self, address: &Address) -> Option<&Account> {
+        self.accounts.get(address).filter(|account| {
+            account.flags.contains(AccountFlags::WARM) || self.inner.prewarm_set.is_warm(address)
+        })
     }
 
     /// Loads the owning account and returns a journaled handle to its persistent storage.
@@ -1091,13 +1104,14 @@ impl<'a> State<'a> {
         for account in self.accounts.values_mut() {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
-        self.accounts.clear();
+        clear_bounded(&mut self.accounts);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::{MAX_REUSED_MAP_CAPACITY, u64_to_address};
     use alloc::vec;
 
     #[test]
@@ -1867,5 +1881,45 @@ mod tests {
         assert_eq!((slot.original(), slot.current()), (Word::from(6), Word::from(6)));
         assert!(!state.accounts[&address].storage.slots.contains_key(&unloaded));
         assert!(!state.take_pending_state().is_changed());
+    }
+
+    #[test]
+    fn commit_transaction_bounds_retained_account_capacity() {
+        let mut state = State::new(CacheDB::default());
+        let load = |state: &mut State<'_>, count: u64| {
+            for i in 1..=count {
+                state.account(&u64_to_address(i)).unwrap();
+            }
+        };
+
+        load(&mut state, 3);
+        let capacity = state.accounts.capacity();
+        state.commit_transaction();
+        assert_eq!(state.accounts.capacity(), capacity, "small transactions reuse capacity");
+
+        load(&mut state, 10_000);
+        state.commit_transaction();
+        assert!(state.accounts.capacity() <= MAX_REUSED_MAP_CAPACITY);
+
+        // Detached commit: the overlay is taken, then reattached and committed.
+        load(&mut state, 10_000);
+        let pending = state.take_pending_state();
+        state.clear_transaction_state();
+        state.set_pending_state(pending);
+        state.commit_transaction();
+        assert!(state.accounts.capacity() <= MAX_REUSED_MAP_CAPACITY);
+    }
+
+    #[test]
+    fn clear_transaction_state_bounds_retained_capacity() {
+        let mut state = State::new(CacheDB::default());
+        for i in 1..=10_000 {
+            let address = u64_to_address(i);
+            state.account(&address).unwrap();
+            state.tstore(&address, &Word::ZERO, &Word::ONE);
+        }
+        state.clear_transaction_state();
+        assert!(state.accounts.capacity() <= MAX_REUSED_MAP_CAPACITY);
+        assert!(state.transient_storage.capacity() <= MAX_REUSED_MAP_CAPACITY);
     }
 }

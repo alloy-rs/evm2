@@ -2928,6 +2928,42 @@ fn keccak256_preimage_tracer_stops_recording_at_the_byte_limit() {
     }
 }
 
+#[test]
+fn failed_keccak256_charges_its_padding_every_time() {
+    // Two STATICCALLs with 5 gas to a child whose KECCAK256 of 64 bytes of empty memory runs out
+    // of gas. Both inspectors retain the preimage once but pad it twice.
+    let child = Address::with_last_byte(0x43);
+    let call = [&hex!("5f5f5f5f73")[..], child.as_slice(), &hex!("6005fa50")].concat();
+    let (contract, mut db) = contract_with_code(&[&call[..], &call, &[op::STOP]].concat());
+    db.insert_account_info(
+        &child,
+        AccountInfo::default().with_code(Bytecode::new_raw(hex!("60405f20").into())),
+    );
+    let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(contract), ..Default::default() };
+    for (limit, exceeded) in [(128, false), (127, true)] {
+        let limits = TraceLimits::default().set_max_recorded_bytes(Some(limit));
+        let mut keccak = Keccak256PreimageInspector::new(limits);
+        Context::mainnet()
+            .with_db(db.clone())
+            .build_mainnet_with_inspector(&mut keccak)
+            .inspect_tx(tx.clone())
+            .unwrap();
+        assert_eq!(keccak.limit_exceeded(), exceeded);
+        assert_eq!(
+            keccak.json_result().ok().map(|preimages| preimages.as_object().unwrap().len()),
+            (!exceeded).then_some(1)
+        );
+
+        let mut erc7562 = Erc7562Inspector::new(Erc7562Config::default()).with_limits(limits);
+        Context::mainnet()
+            .with_db(db.clone())
+            .build_mainnet_with_inspector(&mut erc7562)
+            .inspect_tx(tx.clone())
+            .unwrap();
+        assert_eq!(erc7562.limit_exceeded(), exceeded);
+    }
+}
+
 fn precompile_call_contract(code: &[u8]) -> (Address, InMemoryDB) {
     let contract = Address::with_last_byte(0x42);
     let mut db = InMemoryDB::default();
