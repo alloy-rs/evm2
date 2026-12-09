@@ -146,6 +146,7 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     opcode_config: &'static OpcodeConfig<T>,
     #[derive_where(skip)]
     pub(crate) instructions: &'static InstrTable<T>,
+    #[cfg(tco)]
     #[derive_where(skip)]
     pub(crate) inspect_instructions: &'static InstrTable<T>,
     #[cfg(dispatch_match)]
@@ -199,9 +200,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             base_spec_id,
             version: Version::new(base_spec_id),
             opcode_config: SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i],
-            instructions: &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
-            inspect_instructions:
-                &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
+            instructions: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
+            #[cfg(tco)]
+            inspect_instructions: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS
+                [i],
             #[cfg(dispatch_match)]
             match_loop,
         }
@@ -216,6 +218,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             version: Version::new(base_spec_id),
             opcode_config: C::OPCODE_CONFIG,
             instructions: ConfigInstrTables::<T, C>::INSTRUCTIONS,
+            #[cfg(tco)]
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
             #[cfg(dispatch_match)]
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,

@@ -19,6 +19,7 @@ use core::{fmt, hint::cold_path, ops::Range, ptr::NonNull};
 use derive_where::derive_where;
 
 /// Instruction table for a sparse set of stepped opcodes.
+#[cfg(tco)]
 struct SparseTable<T: EvmTypesHost> {
     /// The stepped opcodes.
     steps: OpcodeSet,
@@ -60,6 +61,7 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     reload: bool,
     /// The last sparse inspected run's step set, the config table it was built from, and the
     /// table.
+    #[cfg(tco)]
     #[derive_where(skip)]
     inspect_table: Option<Box<SparseTable<T>>>,
     pub(in crate::interpreter) stack_len: usize,
@@ -123,6 +125,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             inspector: None,
             steps: OpcodeSet::EMPTY,
             reload: false,
+            #[cfg(tco)]
             inspect_table: None,
             spec: SpecId::DEFAULT,
             features: EvmFeatures::empty(),
@@ -656,8 +659,24 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         dispatch::run(self, instructions)
     }
 
+    /// Records the opcodes the inspector steps now and returns the table to run. The dispatch loop
+    /// calls the hooks around the plain handlers. Not inlined, so that its temporaries stay out of
+    /// the frame of `run_inspected`.
+    #[cfg(not(tco))]
+    #[inline(never)]
+    fn select_inspect_table(&mut self) -> *const InstrTable<T> {
+        // SAFETY: `prepare_run` initialized the host. The config is read again on each reload and
+        // only its static tables are used, so nothing outlives a replaced config.
+        let config = unsafe { self.execution_config_detached() };
+        // SAFETY: `run_inner` installed the inspector, which is valid for this run.
+        let inspector = unsafe { self.inspector.unwrap_unchecked().as_ref() };
+        self.steps = inspector.inspector_config().steps();
+        config.instructions
+    }
+
     /// Records the opcodes the inspector steps now and returns the table for them. Not inlined, so
     /// that its temporaries stay out of the frame of `run_inspected`.
+    #[cfg(tco)]
     #[inline(never)]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {
         // SAFETY: `prepare_run` initialized the host. The config is read again on each reload and

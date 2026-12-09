@@ -3,7 +3,7 @@ use crate::{
     EvmConfig, EvmTypesHost,
     interpreter::{
         InstrStop, Interpreter, Pc, Stack,
-        dispatch::{NoInspector, run_state},
+        dispatch::run_state,
         op,
     },
 };
@@ -36,7 +36,7 @@ pub(in crate::interpreter) unsafe fn run<T: EvmTypesHost, C: EvmConfig<T>>(
                                 $op
                             };
                             let mut stack = Stack::new(&mut *backing, len);
-                            let (next_pc, next_gas) = dispatch_inner::<T, C, NoInspector, _>(
+                            let (next_pc, next_gas) = dispatch_inner::<T, C, _>(
                                 pc,
                                 stack.as_mut(),
                                 gas,
