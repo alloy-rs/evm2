@@ -5739,12 +5739,16 @@ mod tests {
         Handler,
     }
 
+    #[cfg(feature = "std")]
     #[rstest::rstest]
     #[case(HookTransaction::SystemCall)]
     #[case(HookTransaction::Handler)]
-    #[should_panic(expected = "transactions cannot start inside a running frame")]
-    fn transaction_from_a_hook_panics(#[case] transaction: HookTransaction) {
-        struct StartTransaction(HookTransaction);
+    fn transaction_from_a_hook_leaves_the_outer_transaction_unchanged(
+        #[case] transaction: HookTransaction,
+    ) {
+        /// Starts a transaction from the top-level call hook and records whether it panicked,
+        /// with the outer transaction's origin and sender nonce afterwards.
+        struct StartTransaction(HookTransaction, Option<(bool, Address, u64)>);
 
         impl Inspector<BaseEvmTypes> for StartTransaction {
             fn call(
@@ -5754,19 +5758,26 @@ mod tests {
             ) -> Option<MessageResult<BaseEvmTypes>> {
                 if message.depth == 0 {
                     let host = interp.host();
-                    let _ = match self.0 {
-                        HookTransaction::SystemCall => host
-                            .execute_system_call(super::system::SystemTx::new(
-                                TEST_PRECOMPILE,
-                                Bytes::new(),
-                            ))
-                            .map(drop),
-                        HookTransaction::Handler => {
-                            let tx = legacy_call_tx(1);
-                            let handler = host.registry().try_get_by_type(TEST_TX_TYPE).unwrap();
-                            handler.execute(tx.as_recovered_ref(), host).map(drop)
-                        }
-                    };
+                    let transaction = self.0;
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = match transaction {
+                            HookTransaction::SystemCall => host
+                                .execute_system_call(super::system::SystemTx::new(
+                                    TEST_PRECOMPILE,
+                                    Bytes::new(),
+                                ))
+                                .map(drop),
+                            HookTransaction::Handler => {
+                                let tx = legacy_call_tx(1);
+                                let handler =
+                                    host.registry().try_get_by_type(TEST_TX_TYPE).unwrap();
+                                handler.execute(tx.as_recovered_ref(), host).map(drop)
+                            }
+                        };
+                    }))
+                    .is_err();
+                    let nonce = host.state.account(&Address::ZERO).unwrap().nonce();
+                    self.1 = Some((panicked, host.tx_env().origin, nonce));
                 }
                 None
             }
@@ -5779,9 +5790,13 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(SpecId::OSAKA),
         );
-        evm.set_inspector(StartTransaction(transaction));
+        evm.set_inspector(StartTransaction(transaction, None));
 
-        let _ = evm.call_tx(&legacy_call_tx(0));
+        assert!(evm.call_tx(&legacy_call_tx(0)).is_ok());
+        let inspector = evm.clear_inspector_as::<StartTransaction>().unwrap();
+        // The nested transaction is rejected before it replaces the origin or bumps the nonce
+        // that the outer transaction set.
+        assert_eq!(inspector.1, Some((true, Address::ZERO, 1)));
     }
 
     #[test]

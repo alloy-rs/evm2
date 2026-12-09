@@ -429,12 +429,17 @@ pub const fn validate_floor_gas(gas_limit: u64, floor_gas: u64) -> HandlerResult
 /// Returns the sender's pre-bump state nonce.
 ///
 /// One account handle does all three, so the sender is looked up and journaled once.
+///
+/// # Panics
+///
+/// Panics if called from inside a running frame or inspector hook, before it changes any state.
 pub fn validate_sender_and_bump_nonce<'a, T: EvmTypes>(
     host: &mut Evm<'a, T>,
     caller: Address,
     nonce: u64,
     max_upfront: U256,
 ) -> HandlerResult<u64> {
+    host.assert_no_frame_running();
     let has_nonce_check = host.feature(EvmFeatures::NONCE_CHECK);
     let has_balance_check = host.feature(EvmFeatures::BALANCE_CHECK);
     let has_balance_top_up = host.feature(EvmFeatures::BALANCE_TOP_UP);
@@ -576,7 +581,6 @@ pub fn prepare_initial_frame<'a, T: EvmTypes>(
     value: U256,
     tx_gas: &mut GasTracker,
 ) -> HandlerResult<InitialFrame<T>> {
-    host.assert_no_frame_running();
     // A failed charge leaves `tx_gas` out of range, so the halted frame reports the budget the
     // phase started with.
     let budget = *tx_gas;

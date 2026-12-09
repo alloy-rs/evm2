@@ -151,7 +151,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// This is the handler-level counterpart to [`Self::system_call`]. It allows a transaction
     /// registry handler to execute system-call semantics and return the outcome to the outer
     /// transaction lifecycle for finalization.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from inside a running frame or inspector hook.
     pub fn execute_system_call(&mut self, tx: SystemTx) -> HandlerResult<TxResult<T>> {
+        self.assert_no_frame_running();
         let SystemTx { caller, system_contract_address, data, gas_limit, .. } = tx;
         self.state.prewarm(&system_contract_address);
         self.tx_env = TxEnvExt {
