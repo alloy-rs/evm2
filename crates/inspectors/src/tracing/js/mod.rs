@@ -2174,7 +2174,7 @@ mod tests {
     fn result_conversion_error_is_printable() {
         // Boa formats an error by recursing into its `message`.
         let code = "{ fault: function() {}, result: function() { return { \
-                    get x() { const err = new Error('example'); err.message = err; throw err; } \
+                    get x() { const err = new Error(); err.message = err; throw err; } \
                     }; } }";
         let err = try_run_trace(code, None, true).unwrap_err();
         assert_eq!(err.to_string(), "Error (native)");
