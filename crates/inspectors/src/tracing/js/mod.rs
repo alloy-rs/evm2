@@ -1032,14 +1032,14 @@ fn reusables(
     JsInspectorError,
 > {
     let create = || {
-        Ok((
+        Ok::<_, JsError>((
             ReusableStepLog::new(ctx, op_names)?,
             ReusableCallFrame::new(ctx)?,
             ReusableFrameResult::new(ctx)?,
             ReusableEvmDb::new(ctx)?,
         ))
     };
-    create().map_err(|err: JsError| JsInspectorError::EvalCode(with_message_suffix(err, "", ctx)))
+    create().map_err(|err| JsInspectorError::EvalCode(with_message_suffix(err, "", ctx)))
 }
 
 /// Represents an active call
