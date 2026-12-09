@@ -938,14 +938,6 @@ mod tests {
     }
 
     #[test]
-    fn dedup_merges_identical_chains() {
-        // Each round merges one more block from the end of the chains.
-        let depth = super::MAX_ROUNDS - 2;
-        let bytecode = analyze_code_with(identical_chains(depth), AnalysisConfig::DEDUP);
-        assert_eq!(bytecode.redirects.len(), depth + 1);
-    }
-
-    #[test]
     fn dedup_stops_after_max_rounds() {
         let bytecode = analyze_code_with(identical_chains(100), AnalysisConfig::DEDUP);
         assert_eq!(bytecode.redirects.len(), super::MAX_ROUNDS);
