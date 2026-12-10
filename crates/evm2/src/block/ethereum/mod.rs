@@ -509,7 +509,7 @@ where
             }
         } else {
             let available = block_gas_limit.saturating_sub(self.cumulative_gas_used);
-            (regular_limit > available).then_some((transaction_gas_limit, available))
+            (transaction_gas_limit > available).then_some((transaction_gas_limit, available))
         };
         if let Some((transaction_gas_limit, block_available_gas)) = unavailable {
             return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
