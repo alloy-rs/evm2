@@ -18,17 +18,26 @@ mod x86;
 #[inline]
 pub fn analyze_legacy(bytecode: &[u8]) -> JumpTable {
     let mut jumps = JumpTable::new(bytecode.len());
-    let table = jumps.as_mut_slice();
-    let pc = analyze_simd(bytecode, table);
-    analyze_scalar(bytecode, table, pc);
+    analyze_from(bytecode, jumps.as_mut_slice(), 0);
     jumps
 }
 
-/// Marks the jump destinations of `code` from the instruction at `pc` on.
+/// Marks the jump destinations of `code` from the instruction at `start` on, and returns the
+/// offset of the first instruction at or past the end of `code`.
 ///
-/// `pc` must be zero or the first instruction after the analyzed prefix.
+/// `table` has a bit for each byte of `code`, at the same offset.
+pub(super) fn analyze_from(code: &[u8], table: &mut [u8], start: usize) -> usize {
+    // The SIMD kernels write whole table bytes, so they start at a block boundary.
+    let aligned = start.next_multiple_of(16).min(code.len());
+    let pc = analyze_scalar(&code[..aligned], table, start);
+    let pc = analyze_simd(code, table, (aligned, pc - aligned));
+    analyze_scalar(code, table, pc)
+}
+
+/// Marks the jump destinations of `code` from the instruction at `pc` on, and returns the offset
+/// of the first instruction at or past the end of `code`.
 #[inline]
-fn analyze_scalar(code: &[u8], table: &mut [u8], pc: usize) {
+fn analyze_scalar(code: &[u8], table: &mut [u8], pc: usize) -> usize {
     let range = code.as_ptr_range();
     let start = range.start;
     // A PUSH from the prefix can run past the end, so `wrapping_add` keeps this defined.
@@ -55,22 +64,71 @@ fn analyze_scalar(code: &[u8], table: &mut [u8], pc: usize) {
             }
         }
     }
+    iterator.addr() - start.addr()
 }
 
-/// Marks the jump destinations of full SIMD blocks and returns the offset of the next instruction.
+/// Marks the jump destinations of the full SIMD blocks from the block at `pc`, entered at
+/// `entry`, and returns the offset of the next instruction.
+///
+/// `pc` is a multiple of 16 and `entry` is at most 32.
 #[inline]
-fn analyze_simd(code: &[u8], table: &mut [u8]) -> usize {
-    if code.len() < 16 {
-        return 0;
+fn analyze_simd(code: &[u8], table: &mut [u8], (pc, entry): (usize, usize)) -> usize {
+    if code.len() < pc + 16 {
+        return pc + entry;
     }
     core::cfg_select! {
-        any(target_arch = "x86", target_arch = "x86_64") => x86::analyze(code, table),
-        target_arch = "aarch64" => aarch64::analyze(code, table),
+        any(target_arch = "x86", target_arch = "x86_64") => x86::analyze(code, table, (pc, entry)),
+        target_arch = "aarch64" => aarch64::analyze(code, table, (pc, entry)),
         _ => {
             let _ = table;
-            0
+            pc + entry
         }
     }
+}
+
+/// Returns the distance from `pc` back to the nearest byte that could be a PUSH opcode whose
+/// immediate covers `pc`, or zero if there is none, in which case `pc` starts an instruction.
+///
+/// An instruction that covers `pc` starts at most 32 bytes before it, with a PUSH long enough to
+/// reach it. A byte found this way may itself be PUSH data, but no byte between it and `pc` can
+/// be proven to start an instruction without decoding from before it.
+#[inline]
+pub(super) fn covering_push(code: &[u8], pc: usize) -> usize {
+    let Some(start) = pc.checked_sub(32) else {
+        return (1..=pc).find(|&d| covers(code[pc - d], d)).unwrap_or(0);
+    };
+    let window = code[start..pc].as_array::<32>().unwrap();
+    let mask = core::cfg_select! {
+        all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
+            x86::covering_pushes(window)
+        }
+        target_arch = "aarch64" => aarch64::covering_pushes(window),
+        _ => (0..32).fold(0, |mask, i| mask | (covers(window[i], 32 - i) as u32) << i),
+    };
+    if mask == 0 { 0 } else { mask.leading_zeros() as usize + 1 }
+}
+
+/// Returns whether `byte` could be a PUSH opcode whose immediate covers the byte `distance` after
+/// it.
+#[inline]
+const fn covers(byte: u8, distance: usize) -> bool {
+    byte.wrapping_sub(op::PUSH1 - 1 + distance as u8) <= 32 - distance as u8
+}
+
+/// `i - PUSH32` for each lane `i` of a 32-byte window. The byte in lane `i` covers the byte after
+/// the window if adding this gives at most `i`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+const COVER_OFFSETS: [u8; 32] = lanes(32, op::PUSH32.wrapping_neg());
+
+/// Decodes `code` from the instruction at `pc` and returns the offset of the first instruction at
+/// or after `end`.
+#[inline]
+pub(super) const fn next_instruction(code: &[u8], mut pc: usize, end: usize) -> usize {
+    while pc < end {
+        let push_offset = code[pc].wrapping_sub(op::PUSH1);
+        pc += if push_offset < 32 { push_offset as usize + 2 } else { 1 };
+    }
+    pc
 }
 
 /// A SIMD kernel that analyzes blocks of [`Self::LEN`] bytes.
@@ -186,14 +244,14 @@ pub(super) fn pad_legacy(bytecode: Bytes) -> Bytes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::interpreter::opcode::OpCode;
     use alloc::vec;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     /// Returns the jump table of `code`, one instruction at a time.
-    fn reference(code: &[u8]) -> Vec<u8> {
+    pub(in crate::bytecode) fn reference(code: &[u8]) -> Vec<u8> {
         let mut table = vec![0; code.len().div_ceil(8)];
         let mut pc = 0;
         while pc < code.len() {
@@ -208,7 +266,7 @@ mod tests {
     }
 
     /// Returns random bytecode of `len` bytes, drawn from one of several opcode mixes.
-    fn random_code(rng: &mut StdRng, len: usize) -> Vec<u8> {
+    pub(in crate::bytecode) fn random_code(rng: &mut StdRng, len: usize) -> Vec<u8> {
         const DENSE: &[u8] = &[
             op::PUSH1,
             op::PUSH1,
@@ -259,14 +317,27 @@ mod tests {
         code
     }
 
-    /// Checks that `simd`, followed by the scalar loop, matches [`reference`] on bytecode ending
-    /// in PUSH instructions, and on random bytecode.
-    pub(super) fn check_simd(simd: impl Fn(&[u8], &mut [u8]) -> usize) {
+    /// Checks that `simd`, between the scalar loops of [`analyze_from`], matches [`reference`]
+    /// from several instruction starts, on bytecode ending in PUSH instructions and on random
+    /// bytecode.
+    pub(super) fn check_simd(simd: impl Fn(&[u8], &mut [u8], (usize, usize)) -> usize) {
         let check = |code: &[u8]| {
-            let mut table = vec![0; code.len().div_ceil(8)];
-            let pc = simd(code, &mut table);
-            analyze_scalar(code, &mut table, pc);
-            assert_eq!(table, reference(code), "{}", alloy_primitives::hex::encode(code));
+            let expected = reference(code);
+            for start in [0, 1, 17, code.len() / 2] {
+                let start = next_instruction(code, 0, start.min(code.len()));
+                let mut table = vec![0; code.len().div_ceil(8)];
+                let aligned = start.next_multiple_of(16).min(code.len());
+                let pc = analyze_scalar(&code[..aligned], &mut table, start);
+                let pc = simd(code, &mut table, (aligned, pc - aligned));
+                let end = analyze_scalar(code, &mut table, pc);
+                let hex = alloy_primitives::hex::encode(code);
+                assert_eq!(end, next_instruction(code, start, code.len()), "{start} {hex}");
+                let mut expected = expected.clone();
+                for pc in 0..start.min(code.len()) {
+                    expected[pc / 8] &= !(1 << (pc % 8));
+                }
+                assert_eq!(table, expected, "{start} {hex}");
+            }
         };
 
         // Every PUSH near the end, with several trailing opcode patterns.
@@ -289,6 +360,22 @@ mod tests {
             let len = if i < 400 { i } else { rng.random_range(400..5000) };
             for _ in 0..8 {
                 check(&random_code(&mut rng, len));
+            }
+        }
+    }
+
+    #[test]
+    fn covering_push_finds_the_nearest_reaching_push() {
+        let mut rng = StdRng::seed_from_u64(0);
+        for _ in 0..10_000 {
+            let code = (0..rng.random_range(1..80))
+                .map(|_| rng.random_range(op::PUSH1 - 2..=op::PUSH32 + 1))
+                .collect::<Vec<_>>();
+            for pc in 0..code.len() {
+                let expected = (1..=pc.min(32))
+                    .find(|&d| (op::PUSH1 - 1 + d as u8..=op::PUSH32).contains(&code[pc - d]))
+                    .unwrap_or(0);
+                assert_eq!(covering_push(&code, pc), expected, "{pc} {code:?}");
             }
         }
     }

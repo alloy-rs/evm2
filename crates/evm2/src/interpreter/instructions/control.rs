@@ -32,13 +32,7 @@ pub fn jumpi(cx: _, [target, cond]: [Word]) -> Result {
 
 #[inline(always)]
 fn jump_inner<T: EvmTypesHost>(target: &Word, cx: &mut InstructionCx<'_, '_, '_, T>) -> Result {
-    let target = target.to_usize_saturated();
-    if !cx.state.bytecode().is_valid_jumpdest(target) {
-        cold_path();
-        return Err(InstrStop::InvalidJump);
-    }
-    unsafe { cx.pc.set_unchecked(cx.state.bytecode(), target) };
-    Ok(())
+    cx.state.bytecode().jump(cx.pc, target.to_usize_saturated())
 }
 
 #[instruction]

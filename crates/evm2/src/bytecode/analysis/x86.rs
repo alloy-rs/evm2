@@ -11,7 +11,7 @@
 //! set. `pshufb` returns zero for those indices, and since paths only move forward, an unsigned
 //! max with the index recovers the offset.
 
-use super::{END_OFFSET, Entry, Kernel, PUSHX, analyze_blocks, lanes, uncarried};
+use super::{COVER_OFFSETS, END_OFFSET, Entry, Kernel, PUSHX, analyze_blocks, lanes, uncarried};
 use crate::interpreter::op;
 
 #[cfg(target_arch = "x86")]
@@ -48,38 +48,56 @@ macro_rules! detected {
     };
 }
 
-pub(super) fn analyze(code: &[u8], table: &mut [u8]) -> usize {
+pub(super) fn analyze(code: &[u8], table: &mut [u8], state: (usize, usize)) -> usize {
     // SAFETY: the required target features are available.
     unsafe {
         if detected!("avx512f", "avx512bw", "avx512vbmi") {
-            analyze_avx512vbmi(code, table)
+            analyze_avx512vbmi(code, table, state)
         } else if detected!("avx2") {
-            analyze_avx2(code, table)
+            analyze_avx2(code, table, state)
         } else if detected!("sse4.1") {
-            analyze_sse41(code, table)
+            analyze_sse41(code, table, state)
         } else {
-            0
+            state.0 + state.1
         }
     }
 }
 
+/// Returns the lanes of `window` that could be a PUSH opcode whose immediate covers the byte after
+/// it.
+#[cfg(target_feature = "sse2")]
+#[inline]
+pub(super) fn covering_pushes(window: &[u8; 32]) -> u32 {
+    // SAFETY: SSE2 is enabled, and the vector types are plain bytes.
+    unsafe {
+        let bytes = core::mem::transmute::<[u8; 32], [__m128i; 2]>(*window);
+        let offsets = core::mem::transmute::<[u8; 32], [__m128i; 2]>(COVER_OFFSETS);
+        let spans = core::mem::transmute::<[u8; 32], [__m128i; 2]>(lanes::<32>(32, 0));
+        (0..2).fold(0, |mask, half| {
+            let distance = _mm_add_epi8(bytes[half], offsets[half]);
+            let covers = _mm_cmpeq_epi8(_mm_min_epu8(distance, spans[half]), distance);
+            mask | (_mm_movemask_epi8(covers) as u16 as u32) << (16 * half)
+        })
+    }
+}
+
 #[target_feature(enable = "sse4.1")]
-unsafe fn analyze_sse41(code: &[u8], table: &mut [u8]) -> usize {
-    let state = unsafe { analyze_blocks::<Sse41x4>(code, table, (0, 0)) };
+unsafe fn analyze_sse41(code: &[u8], table: &mut [u8], state: (usize, usize)) -> usize {
+    let state = unsafe { analyze_blocks::<Sse41x4>(code, table, state) };
     let (pc, entry) = unsafe { analyze_blocks::<Sse41>(code, table, state) };
     pc + entry
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn analyze_avx2(code: &[u8], table: &mut [u8]) -> usize {
-    let state = unsafe { analyze_blocks::<Avx2>(code, table, (0, 0)) };
+unsafe fn analyze_avx2(code: &[u8], table: &mut [u8], state: (usize, usize)) -> usize {
+    let state = unsafe { analyze_blocks::<Avx2>(code, table, state) };
     let (pc, entry) = unsafe { analyze_blocks::<Sse41>(code, table, state) };
     pc + entry
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn analyze_avx512vbmi(code: &[u8], table: &mut [u8]) -> usize {
-    let state = unsafe { analyze_blocks::<Avx512Vbmix2>(code, table, (0, 0)) };
+unsafe fn analyze_avx512vbmi(code: &[u8], table: &mut [u8], state: (usize, usize)) -> usize {
+    let state = unsafe { analyze_blocks::<Avx512Vbmix2>(code, table, state) };
     let state = unsafe { analyze_blocks::<Avx512Vbmi>(code, table, state) };
     let (pc, entry) = unsafe { analyze_blocks::<Sse41>(code, table, state) };
     pc + entry
@@ -396,21 +414,21 @@ mod tests {
     #[test]
     fn test_sse41() {
         if detected!("sse4.1") {
-            check_simd(|code, table| unsafe { analyze_sse41(code, table) });
+            check_simd(|code, table, state| unsafe { analyze_sse41(code, table, state) });
         }
     }
 
     #[test]
     fn test_avx2() {
         if detected!("avx2") {
-            check_simd(|code, table| unsafe { analyze_avx2(code, table) });
+            check_simd(|code, table, state| unsafe { analyze_avx2(code, table, state) });
         }
     }
 
     #[test]
     fn test_avx512vbmi() {
         if detected!("avx512f", "avx512bw", "avx512vbmi") {
-            check_simd(|code, table| unsafe { analyze_avx512vbmi(code, table) });
+            check_simd(|code, table, state| unsafe { analyze_avx512vbmi(code, table, state) });
         }
     }
 }
