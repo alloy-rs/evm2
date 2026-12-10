@@ -1,9 +1,7 @@
 use crate::{
     EvmTypesHost,
     interpreter::{
-        InstrStop, Result, Word, op,
-        opcode::OpCode,
-        private::{GasInstructionCx, InstructionCx},
+        GasInstructionCx, InstrStop, Result, Word, op, opcode::OpCode, private::InstructionCx,
     },
     utils::WordExt,
 };

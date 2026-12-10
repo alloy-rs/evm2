@@ -5,9 +5,9 @@ use crate::{
     EvmFeatures, EvmTypesHost, HostError,
     bytecode::Bytecode,
     interpreter::{
-        Gas, GasTracker, Host, InstrStop, InterpreterState, Message, MessageExt, MessageKind,
-        MessageResult, MessageResultExt, Result, StackMut, Word, create_preaccess_failure,
-        derive_create_destination, op, private::HookPoints,
+        Gas, GasTracker, HookPoints, Host, InstrStop, InterpreterState, Message, MessageExt,
+        MessageKind, MessageResult, MessageResultExt, Result, StackMut, Word,
+        create_preaccess_failure, derive_create_destination, op,
     },
     utils::WordExt,
     version::{GasId, GasParams},

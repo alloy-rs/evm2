@@ -2,8 +2,8 @@ use super::require_non_staticcall;
 use crate::{
     EvmFeatures, EvmTypesHost,
     interpreter::{
-        Gas, Host, InstrStop, InterpreterState, Result, StackMut, Word,
-        private::{GasInstructionCx, HookPoints},
+        Gas, GasInstructionCx, HookPoints, Host, InstrStop, InterpreterState, Result, StackMut,
+        Word,
     },
     utils::WordExt,
     version::GasId,

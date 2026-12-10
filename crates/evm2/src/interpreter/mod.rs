@@ -14,10 +14,12 @@ pub(crate) mod dispatch;
 
 #[doc(hidden)] // For macro only. Not public API.
 pub mod private;
-pub use private::GasInstructionCx;
 
 pub mod logic;
-pub use logic::{Hookable, Hooked, Hooks, InstructionLogic, Words};
+pub use logic::{
+    GasInstructionCx, HookPoints, HookPointsOf, Hookable, Hooked, Hooks, InstructionLogic,
+    SlotLogic, SlotLogicFn, Words,
+};
 
 pub mod opcode;
 pub use opcode::op;

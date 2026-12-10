@@ -25,7 +25,7 @@ const TYPE_BOUND_OPCODE: u8 = 0x1d;
 const ASSOC_BOUND_OPCODE: u8 = 0x1e;
 const ADD_ISZERO_OPCODE: u8 = 0x21;
 const EXP_LOGIC_OPCODE: u8 = 0x22;
-const RAW_LOGIC_OPCODE: u8 = 0x23;
+const SLOT_LOGIC_OPCODE: u8 = 0x23;
 const HOOKED_SUB_OPCODE: u8 = 0x24;
 const NESTED_SUB_OPCODE: u8 = 0x25;
 const GATED_DIV_OPCODE: u8 = 0x26;
@@ -107,17 +107,17 @@ fn macro_exp_logic(cx: _, [&base, &exponent]: [Word]) -> Result<out> {
     [*out] = instr::exp::logic(&mut cx, [base, exponent])?;
 }
 
-/// Runs the raw logic of `ADD` and then of [`HookedSub`] on the stack slots, as one instruction.
-struct RawLogic;
+/// Runs the slot logic of `ADD` and then of [`HookedSub`] on the stack slots, as one instruction.
+struct AddThenHookedSub;
 
-impl Instruction<TestTypes> for RawLogic {
+impl Instruction<TestTypes> for AddThenHookedSub {
     fn execute(
         pc: &mut Pc,
         mut stack: StackMut<'_>,
         state: &mut InterpreterState<'_, '_, TestTypes>,
     ) -> Result {
-        let add = const { instr::add::<TestTypes>::LOGIC.unwrap() };
-        let sub = const { HookedSub::LOGIC.unwrap() };
+        let add = const { instr::add::<TestTypes>::SLOT_LOGIC.unwrap() };
+        let sub = const { HookedSub::SLOT_LOGIC.unwrap() };
         assert_eq!([add.inputs, add.outputs, sub.inputs, sub.outputs], [2, 1, 2, 1]);
         let ptr = instr_stack_setup(&mut stack, 3, 1)?;
         // SAFETY: The stack holds the three inputs.
@@ -374,7 +374,7 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
         0,
     );
     config.set_instruction::<macro_exp_logic<TestTypes>>(EXP_LOGIC_OPCODE, 10);
-    config.set_instruction::<RawLogic>(RAW_LOGIC_OPCODE, 0);
+    config.set_instruction::<AddThenHookedSub>(SLOT_LOGIC_OPCODE, 0);
     config.set_instruction::<HookedSub>(HOOKED_SUB_OPCODE, 0);
     config.set_instruction::<Hooked<HookedSub, Double>>(NESTED_SUB_OPCODE, 0);
     config.set_instruction::<Hooked<instr::div<TestTypes>, RevertOnZero>>(GATED_DIV_OPCODE, 0);
@@ -531,12 +531,12 @@ fn instruction_logic_charges_dynamic_gas() {
 }
 
 #[test]
-fn raw_logic_runs_without_the_stack() {
-    assert!(macro_no_stack_preamble::<TestTypes>::LOGIC.is_none());
-    assert!(Hooked::<macro_no_stack_preamble<TestTypes>, ()>::LOGIC.is_none());
+fn slot_logic_runs_without_the_stack() {
+    assert!(macro_no_stack_preamble::<TestTypes>::SLOT_LOGIC.is_none());
+    assert!(Hooked::<macro_no_stack_preamble<TestTypes>, ()>::SLOT_LOGIC.is_none());
 
     // `ADD` then the hooked `SUB`: `SUB` would compute (10 + 4) - 3, the hooks 3 - (10 + 4) + 1.
-    let interp = run_with(&[3, 4, 10], &[RAW_LOGIC_OPCODE, op::STOP]);
+    let interp = run_with(&[3, 4, 10], &[SLOT_LOGIC_OPCODE, op::STOP]);
 
     assert_eq!(interp.err, InstrStop::Stop);
     assert_eq!(interp.stack(), [Word::ZERO - Word::from(10)]);

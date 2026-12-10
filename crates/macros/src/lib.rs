@@ -62,9 +62,11 @@ use syn::{
 /// ## Logic and hooks
 ///
 /// The generated type also implements `evm2::interpreter::Hookable` and, with automatic stack
-/// handling, `evm2::interpreter::InstructionLogic`; see `evm2::interpreter::logic`. `hook!()` in a
-/// body names the hook points type that helpers such as `sstore_inner::<_, hook!()>` take: the
-/// hooks on the hooked path, and nothing in the stack handler.
+/// handling, `evm2::interpreter::InstructionLogic` and, unless `hooked`, carries its
+/// `evm2::interpreter::SlotLogic`; see `evm2::interpreter::logic`. `hook!()` in a body is an
+/// `evm2::interpreter::HookPoints` type for helpers such as `sstore_inner::<_, hook!()>`: `()`,
+/// which runs nothing, in the stack handler, and `HookPointsOf<Self, H>`, which runs the hooks
+/// `H`, in the hooked copy.
 ///
 /// Outside the arguments of other macros, `out.write(x)` and `out.write_u64(x)` on an output are
 /// the `evm2::utils::WordExt` writes whatever other traits are in scope, and the logic turns them
@@ -334,7 +336,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
 
     let body = body(input.block.stmts, outputs.is_empty());
     let hooks_ident = Ident::new("__Evm2H", ident.span());
-    let hooked_points = quote! { evm2::interpreter::private::Points<Self, #hooks_ident> };
+    let hooked_points = quote! { evm2::interpreter::HookPointsOf<Self, #hooks_ident> };
     let mut has_hooks = false;
     let hooked_body = rewrite_body(body.clone(), &hooked_points, &outputs, false, &mut has_hooks);
     let body = rewrite_body(body, &quote! { () }, &outputs, true, &mut has_hooks);
@@ -350,7 +352,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 let (__evm2_gas, __evm2_state) = unsafe {
                     evm2::interpreter::private::split_gas_state(__evm2_state)
                 };
-                let mut #cx = evm2::interpreter::private::GasInstructionCx::<#evm_types> {
+                let mut #cx = evm2::interpreter::GasInstructionCx::<#evm_types> {
                     pc: __evm2_pc,
                     gas: __evm2_gas,
                     state: __evm2_state,
@@ -371,7 +373,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
     let hooked_cx_setup = has_cx.then(|| {
         if instruction_attrs.dynamic_gas {
             quote! {
-                let mut #cx = evm2::interpreter::private::GasInstructionCx::<#evm_types> {
+                let mut #cx = evm2::interpreter::GasInstructionCx::<#evm_types> {
                     pc: &mut *__evm2_cx.pc,
                     gas: &mut *__evm2_cx.gas,
                     state: &mut *__evm2_cx.state,
@@ -437,7 +439,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 __evm2_stack: evm2::interpreter::StackMut<'_>,
                 __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
             ) -> evm2::interpreter::Result {
-                evm2::interpreter::private::execute_on_stack::<#evm_types, Self, #hooks_ident>(
+                evm2::interpreter::private::run_hooked_on_stack::<#evm_types, Self, #hooks_ident>(
                     __evm2_pc,
                     __evm2_stack,
                     __evm2_state,
@@ -448,7 +450,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             }
 
             fn logic_hooked<#hooks_bound>(
-                _: &mut evm2::interpreter::private::GasInstructionCx<'_, '_, '_, #evm_types>,
+                _: &mut evm2::interpreter::GasInstructionCx<'_, '_, '_, #evm_types>,
                 _: Self::Inputs,
             ) -> evm2::interpreter::Result<Self::Outputs> {
                 unreachable!("`no_stack_preamble` instructions have no logic")
@@ -470,7 +472,7 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 __evm2_stack: evm2::interpreter::StackMut<'_>,
                 __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
             ) -> evm2::interpreter::Result {
-                evm2::interpreter::private::execute_logic::<#evm_types, Self, #hooks_ident>(
+                evm2::interpreter::private::execute_through_logic::<#evm_types, Self, #hooks_ident>(
                     __evm2_pc,
                     __evm2_stack,
                     __evm2_state,
@@ -480,10 +482,10 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             #[inline(always)]
             #[allow(unused_mut, unused_variables)]
             fn logic_hooked<#hooks_bound>(
-                __evm2_cx: &mut evm2::interpreter::private::GasInstructionCx<'_, '_, '_, #evm_types>,
+                __evm2_cx: &mut evm2::interpreter::GasInstructionCx<'_, '_, '_, #evm_types>,
                 __evm2_inputs: Self::Inputs,
             ) -> evm2::interpreter::Result<Self::Outputs> {
-                evm2::interpreter::private::logic_on_slots::<#evm_types, Self, #hooks_ident, #slot_count>(
+                evm2::interpreter::private::run_hooked_on_slots::<#evm_types, Self, #hooks_ident, #slot_count>(
                     __evm2_cx,
                     __evm2_inputs,
                     |__evm2_cx, ptr| {
@@ -502,10 +504,10 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
             }
         };
         let logic_const = quote! {
-            const LOGIC: Option<evm2::interpreter::private::RawLogic<#evm_types>> =
-                Some(evm2::interpreter::private::RawLogic::new::<Self, ()>());
+            const SLOT_LOGIC: Option<evm2::interpreter::SlotLogic<#evm_types>> =
+                Some(evm2::interpreter::SlotLogic::new::<Self, ()>());
         };
-        // Raw logic carries no flags, so instructions that run child messages get none.
+        // Slot logic carries no flags, so instructions that run child messages get none.
         (hookable, Some(logic), (!instruction_attrs.hooked).then_some(logic_const))
     };
     let (hookable, logic, logic_const) = if instruction_attrs.moves_pc {
@@ -735,7 +737,7 @@ fn rewrite_body(
                         // The check keeps a shadowing binding of another type from changing what
                         // the write does.
                         Some(quote! {{
-                            evm2::interpreter::private::check_output(&#ident);
+                            evm2::interpreter::private::assert_output_word(&#ident);
                             #write;
                         }})
                     }
