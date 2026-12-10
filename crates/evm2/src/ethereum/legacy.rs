@@ -1,9 +1,9 @@
 use super::{
     PreparedTx, execute_initial_frame, initial_gas_and_reservoir, intrinsic_and_floor_gas,
-    prepare_initial_frame, settle_transaction, validate_block_gas_limit, validate_chain_id,
-    validate_create_initcode, validate_execution_gas_limit_cap, validate_floor_gas,
-    validate_gas_price, validate_intrinsic_gas, validate_nonce_not_overflow,
-    validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_base_accounts,
+    prepare_initial_frame, validate_block_gas_limit, validate_chain_id, validate_create_initcode,
+    validate_execution_gas_limit_cap, validate_floor_gas, validate_gas_price,
+    validate_intrinsic_gas, validate_nonce_not_overflow, validate_sender_and_bump_nonce,
+    validate_tx_gas_limit_cap, warm_base_accounts,
 };
 use crate::{
     EvmTypes, TxResult,
@@ -103,7 +103,7 @@ pub fn execute_prepared<T: EvmTypes, H: TxHandlerHooks<T>>(
     )?;
     let result =
         execute_initial_frame(req.host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
-    settle_transaction::<T, H>(
+    H::settle_transaction(
         req.host,
         req.envelope,
         GasSettlement {
@@ -111,9 +111,9 @@ pub fn execute_prepared<T: EvmTypes, H: TxHandlerHooks<T>>(
             gas_price,
             gas_limit: tx.gas_limit,
             floor_gas,
+            intrinsic_gas_required: intrinsic.saturating_add(initial_state_gas),
             initial_state_gas,
             result,
         },
-        intrinsic.saturating_add(initial_state_gas),
     )
 }

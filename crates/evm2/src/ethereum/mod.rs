@@ -19,7 +19,7 @@ use crate::{
     bytecode::Bytecode,
     evm::{
         AccountInfo,
-        handler::{DefaultTxHandlerHooks, GasSettlement, TxHandlerHooks},
+        handler::{DefaultTxHandlerHooks, GasSettlement},
     },
     interpreter::{
         GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult,
@@ -838,6 +838,7 @@ pub fn finalize_gas<'a, T: EvmTypes>(
         gas_price: _,
         gas_limit: tx_gas_limit,
         floor_gas,
+        intrinsic_gas_required,
         initial_state_gas,
         result,
     } = settlement;
@@ -852,6 +853,7 @@ pub fn finalize_gas<'a, T: EvmTypes>(
         gas_spent_breakdown(tx_gas_limit, &result.gas, initial_state_gas);
     Ok(TxResultExt {
         status: result.is_success(),
+        intrinsic_gas_required,
         total_gas_spent,
         state_gas_spent,
         refunded,
@@ -862,19 +864,6 @@ pub fn finalize_gas<'a, T: EvmTypes>(
         ext: T::TxResultExt::default(),
         ..TxResultExt::default()
     })
-}
-
-// Record the validation minimum independently of any refunds applied by the settlement hook.
-#[inline]
-fn settle_transaction<T: EvmTypes, H: TxHandlerHooks<T>>(
-    host: &mut Evm<'_, T>,
-    envelope: &T::Tx,
-    settlement: GasSettlement<T>,
-    intrinsic_gas_required: u64,
-) -> HandlerResult<TxResult<T>> {
-    let mut result = H::settle_transaction(host, envelope, settlement)?;
-    result.intrinsic_gas_required = intrinsic_gas_required;
-    Ok(result)
 }
 
 /// Returns `(total_gas_spent, state_gas_spent)` for a settled transaction-level gas tracker.
@@ -996,7 +985,7 @@ mod tests {
         BaseEvmTypes, ExecutionConfig, Precompiles,
         constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM,
         env::BlockEnvExt,
-        evm::InMemoryDB,
+        evm::{InMemoryDB, handler::TxHandlerHooks},
         interpreter::{Host, InstrStop, op},
         registry::TxRegistry,
     };
