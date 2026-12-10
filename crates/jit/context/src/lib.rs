@@ -28,9 +28,9 @@ pub use arch::evm2_jit_exit;
 
 /// Returns `true` if compiled code can run the interpreter's frame.
 ///
-/// Compiled code keeps remaining gas in a signed counter. Include outstanding state-gas
-/// spill, which a later refill may credit back to remaining, when checking the `i64::MAX`
-/// bound. Check this before calling
+/// Compiled code keeps remaining gas in a signed counter, so a frame whose gas can exceed
+/// `i64::MAX` must run on the interpreter. That includes spilled state gas, which a later
+/// refill can credit back to remaining. Check this before calling
 /// [`EvmCompilerFn::call_with_interpreter`] or [`EvmCompilerFn::call`].
 #[inline]
 pub const fn can_run_compiled<T: EvmTypesHost>(interpreter: &Interpreter<'_, '_, T>) -> bool {
