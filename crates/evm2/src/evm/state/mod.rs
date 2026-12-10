@@ -35,6 +35,7 @@ use crate::{
     bytecode::Bytecode,
     interpreter::{InstrStop, Word},
     storage_key::{StorageKey, StorageKeyMap},
+    utils::clear_bounded,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_primitives::{
@@ -74,6 +75,8 @@ pub struct StateSnapshot {
     prewarm_set: PrewarmSet,
     journal: Vec<JournalEntry>,
     logs: Vec<Log>,
+    /// Logs observed by an inspector while receipt collection was disabled.
+    uncollected_logs: usize,
 }
 
 impl StateSnapshot {
@@ -93,6 +96,7 @@ impl StateSnapshot {
                 prewarm_set: self.prewarm_set,
                 journal: self.journal,
                 logs: self.logs,
+                uncollected_logs: self.uncollected_logs,
             },
         }
     }
@@ -117,6 +121,7 @@ impl State<'_> {
             prewarm_set: self.prewarm_set.clone(),
             journal: self.journal.clone(),
             logs: self.logs.clone(),
+            uncollected_logs: self.uncollected_logs,
         }
     }
 
@@ -148,6 +153,7 @@ impl State<'_> {
                 database,
                 journal: Vec::new(),
                 logs: Vec::new(),
+                uncollected_logs: 0,
                 prewarm_set: PrewarmSet::new(),
             },
         }
@@ -185,6 +191,8 @@ pub struct StateInner<'a> {
     journal: Vec<JournalEntry>,
     /// Logs emitted by the current transaction.
     logs: Vec<Log>,
+    /// Logs observed by an inspector while receipt collection was disabled.
+    uncollected_logs: usize,
     /// Pre-warmed set: precompiles, coinbase, and the EIP-2930 access list.
     prewarm_set: PrewarmSet,
 }
@@ -241,6 +249,7 @@ impl<'a> State<'a> {
                 database: CacheDB::new(initial),
                 journal: Vec::new(),
                 logs: Vec::new(),
+                uncollected_logs: 0,
                 prewarm_set: PrewarmSet::new(),
             },
         }
@@ -249,7 +258,11 @@ impl<'a> State<'a> {
     /// Returns a checkpoint for later rollback.
     #[inline]
     pub const fn checkpoint(&self) -> StateCheckpoint {
-        StateCheckpoint::new(self.inner.journal.len(), self.inner.logs.len())
+        StateCheckpoint {
+            journal_len: self.inner.journal.len(),
+            logs_len: self.inner.logs.len(),
+            uncollected_logs: self.inner.uncollected_logs,
+        }
     }
 
     /// Returns the initial database.
@@ -395,7 +408,9 @@ impl<'a> State<'a> {
 
     /// Returns the transaction logs mutably, without notifying the inspector.
     ///
-    /// This allows restoring state while retaining the current logs.
+    /// This allows restoring state while retaining the current logs. To also retain the logs that
+    /// an inspector observed while receipt log collection was disabled, carry
+    /// [`Self::observed_log_count`] over with [`Self::set_observed_log_count`].
     #[inline]
     pub const fn logs_mut(&mut self) -> &mut Vec<Log> {
         &mut self.inner.logs
@@ -500,6 +515,7 @@ impl<'a> State<'a> {
 
     /// Takes logs emitted by the current in-flight transaction.
     pub(crate) fn take_logs(&mut self) -> Vec<Log> {
+        self.uncollected_logs = 0;
         let logs = &mut self.inner.logs;
         if logs.capacity() > 4 && logs.len() <= logs.capacity() / 2 {
             // Moves the logs into a right-sized vector and keeps the buffer; `mem::take` would not.
@@ -511,6 +527,28 @@ impl<'a> State<'a> {
             logs.reserve_exact(taken.len());
         }
         taken
+    }
+
+    /// Number of surviving logs observed in this transaction, including inspector-only logs.
+    #[inline]
+    pub fn observed_log_count(&self) -> usize {
+        self.logs.len() + self.uncollected_logs
+    }
+
+    /// Sets the number of surviving logs observed in this transaction, including inspector-only
+    /// logs. The count does not drop below the retained logs.
+    ///
+    /// Call it after [`Self::logs_mut`] puts back the retained logs, for example to restore an
+    /// older state while keeping the logs emitted since.
+    #[inline]
+    pub fn set_observed_log_count(&mut self, count: usize) {
+        self.uncollected_logs = count.saturating_sub(self.logs.len());
+    }
+
+    /// Records the position of an inspected log without retaining its payload for the receipt.
+    #[inline]
+    pub(crate) fn count_uncollected_log(&mut self) {
+        self.uncollected_logs += 1;
     }
 
     /// Records a transaction log.
@@ -566,17 +604,18 @@ impl<'a> State<'a> {
             accounts,
             storage_pool,
             transient_storage,
-            inner: StateInner { prewarm_set, journal, logs, database: _ },
+            inner: StateInner { prewarm_set, journal, logs, uncollected_logs, database: _ },
             ..
         } = self;
         for account in accounts.values_mut() {
             storage_pool.clear_overlay(&mut account.storage);
         }
-        accounts.clear();
-        transient_storage.clear();
+        clear_bounded(accounts);
+        clear_bounded(transient_storage);
         prewarm_set.clear();
         journal.clear();
         logs.clear();
+        *uncollected_logs = 0;
     }
 
     /// Loads an account without skipping cold accesses.
@@ -671,6 +710,18 @@ impl<'a> State<'a> {
         let State { accounts, storage_pool, inner, .. } = self;
         Self::account_raw_with_skip(inner, accounts, address, skip_cold_load)
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
+    }
+
+    /// Returns the account's overlay entry when it is already loaded and warm.
+    ///
+    /// Reading a warm account warms nothing and records no journal entry, so callers can read the
+    /// entry directly instead of through an [`AccountHandle`]. Returns `None` for unloaded or cold
+    /// accounts.
+    #[inline]
+    pub(crate) fn warm_account(&self, address: &Address) -> Option<&Account> {
+        self.accounts.get(address).filter(|account| {
+            account.flags.contains(AccountFlags::WARM) || self.inner.prewarm_set.is_warm(address)
+        })
     }
 
     /// Loads the owning account and returns a journaled handle to its persistent storage.
@@ -892,6 +943,7 @@ impl<'a> State<'a> {
         // Restoring an older snapshot can leave active cursors past the current lengths. Preserve
         // shorter prefixes and revert only entries beyond each cursor.
         self.logs.truncate(checkpoint.logs_len());
+        self.uncollected_logs = self.uncollected_logs.min(checkpoint.uncollected_logs);
         while self.journal.len() > checkpoint.journal_len() {
             let Some(entry) = self.journal.pop() else {
                 unreachable!("journal length is checked above")
@@ -1052,13 +1104,14 @@ impl<'a> State<'a> {
         for account in self.accounts.values_mut() {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
-        self.accounts.clear();
+        clear_bounded(&mut self.accounts);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::{MAX_REUSED_MAP_CAPACITY, u64_to_address};
     use alloc::vec;
 
     #[test]
@@ -1648,6 +1701,22 @@ mod tests {
             assert_eq!(state.tload(&Address::ZERO, &Word::ZERO), Word::ZERO);
             assert!(state.logs().is_empty());
         }
+
+        // A restore that keeps the logs emitted since also keeps the logs that an inspector
+        // counted without collecting them. Active checkpoints still bound that count.
+        let mut state = State::new(EmptyDB::default());
+        let parent = state.checkpoint();
+        state.count_uncollected_log();
+        let snapshot = state.snapshot();
+        state.count_uncollected_log();
+        let count = state.observed_log_count();
+        let logs = mem::take(state.logs_mut());
+        state = snapshot.into_state(EmptyDB::default());
+        *state.logs_mut() = logs;
+        state.set_observed_log_count(count);
+        assert_eq!(state.observed_log_count(), 2);
+        state.rollback(parent, EvmFeatures::empty());
+        assert_eq!(state.observed_log_count(), 0);
     }
 
     #[test]
@@ -1812,5 +1881,45 @@ mod tests {
         assert_eq!((slot.original(), slot.current()), (Word::from(6), Word::from(6)));
         assert!(!state.accounts[&address].storage.slots.contains_key(&unloaded));
         assert!(!state.take_pending_state().is_changed());
+    }
+
+    #[test]
+    fn commit_transaction_bounds_retained_account_capacity() {
+        let mut state = State::new(CacheDB::default());
+        let load = |state: &mut State<'_>, count: u64| {
+            for i in 1..=count {
+                state.account(&u64_to_address(i)).unwrap();
+            }
+        };
+
+        load(&mut state, 3);
+        let capacity = state.accounts.capacity();
+        state.commit_transaction();
+        assert_eq!(state.accounts.capacity(), capacity, "small transactions reuse capacity");
+
+        load(&mut state, 10_000);
+        state.commit_transaction();
+        assert!(state.accounts.capacity() <= MAX_REUSED_MAP_CAPACITY);
+
+        // Detached commit: the overlay is taken, then reattached and committed.
+        load(&mut state, 10_000);
+        let pending = state.take_pending_state();
+        state.clear_transaction_state();
+        state.set_pending_state(pending);
+        state.commit_transaction();
+        assert!(state.accounts.capacity() <= MAX_REUSED_MAP_CAPACITY);
+    }
+
+    #[test]
+    fn clear_transaction_state_bounds_retained_capacity() {
+        let mut state = State::new(CacheDB::default());
+        for i in 1..=10_000 {
+            let address = u64_to_address(i);
+            state.account(&address).unwrap();
+            state.tstore(&address, &Word::ZERO, &Word::ONE);
+        }
+        state.clear_transaction_state();
+        assert!(state.accounts.capacity() <= MAX_REUSED_MAP_CAPACITY);
+        assert!(state.transient_storage.capacity() <= MAX_REUSED_MAP_CAPACITY);
     }
 }

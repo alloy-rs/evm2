@@ -98,6 +98,20 @@ pub(crate) const fn instruction_len(op: u8) -> usize {
 /// Instruction dispatch table.
 pub(crate) type InstrTable<T> = imp::RawInstrTable<T>;
 
+/// Returns the handler of opcode `OP`. Only the tail-call handlers run the step hooks, so only
+/// they depend on the inspect mode.
+const fn handler<T, C, M, const OP: u8>() -> imp::RawInstrFn<T>
+where
+    T: EvmTypesHost,
+    C: EvmConfig<T>,
+    M: InspectMode<T>,
+{
+    core::cfg_select! {
+        tco => imp::dispatch::<T, C, M, OP> as imp::RawInstrFn<T>,
+        _ => imp::dispatch::<T, C, OP> as imp::RawInstrFn<T>,
+    }
+}
+
 const fn make_table<T, C, M>(
     previous: Option<&InstrTable<T>>,
     previous_opcode_config: Option<&OpcodeConfig<T>>,
@@ -109,7 +123,7 @@ where
 {
     let mut table = match previous {
         Some(previous) => *previous,
-        None => [imp::dispatch::<T, C, M, { op::INVALID }> as imp::RawInstrFn<T>; 256],
+        None => [handler::<T, C, M, { op::INVALID }>(); 256],
     };
     let vt = C::OPCODE_CONFIG;
 
@@ -117,7 +131,7 @@ where
         ($($op:literal,)*) => {
             $(
                 if instruction_changed(vt, previous_opcode_config, $op) && !vt.is_unknown_opcode($op) {
-                    table[$op] = imp::dispatch::<T, C, M, $op> as imp::RawInstrFn<T>;
+                    table[$op] = handler::<T, C, M, $op>();
                 }
             )*
         };
@@ -127,44 +141,60 @@ where
     table
 }
 
-const fn make_selector_tables<T, F, M, const CUSTOM_SPEC_ID: u32>()
--> [InstrTable<T>; crate::SpecId::COUNT]
-where
-    T: EvmTypesHost,
-    F: EvmConfigSelector<T>,
-    M: InspectMode<T>,
-{
-    macro_rules! make_selector_tables {
-        ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {{
-            make_selector_tables!(@build [] [none]; $($spec $name,)*)
-        }};
-        (@build [$($tables:ident,)*] [$($previous_table:tt)*]; $spec:ident $name:ident, $($rest:ident $rest_name:ident,)*) => {{
-            let spec = crate::SpecId::$spec;
-            let previous = spec.prev();
-            let $name = make_table::<T, F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>, M>(
-                make_selector_tables!(@previous_table [$($previous_table)*]),
-                match previous {
-                    Some(previous) => {
-                        Some(crate::evm::config::SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[previous as usize])
-                    }
-                    None => None,
-                },
-            );
-            make_selector_tables!(@build [$($tables,)* $name,] [some $name]; $($rest $rest_name,)*)
-        }};
-        (@build [$($tables:ident,)*] [$($previous_table:tt)*];) => {
-            [$($tables,)*]
-        };
-        (@previous_table [none]) => {
-            None
-        };
-        (@previous_table [some $previous_table:ident]) => {
-            Some(&$previous_table)
-        };
-    }
+/// The dispatch table of each spec of selector `F` in mode `M`.
+///
+/// A spec whose opcode revisions equal its predecessor's reuses the predecessor's table: the
+/// table would copy every entry of it.
+struct SelectorSpecTables<T, F, M, const CUSTOM_SPEC_ID: u32>(
+    core::marker::PhantomData<fn() -> (T, F)>,
+    core::marker::PhantomData<fn() -> M>,
+);
 
-    crate::for_each_spec!([] make_selector_tables)
+macro_rules! selector_spec_tables {
+    ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
+        #[allow(non_upper_case_globals)]
+        impl<T, F, M, const CUSTOM_SPEC_ID: u32> SelectorSpecTables<T, F, M, CUSTOM_SPEC_ID>
+        where
+            T: EvmTypesHost,
+            F: EvmConfigSelector<T>,
+            M: InspectMode<T>,
+        {
+            selector_spec_tables!(@first $($spec $name,)*);
+
+            const TABLES: [&'static InstrTable<T>; crate::SpecId::COUNT] = [$(Self::$name,)*];
+        }
+    };
+    (@first $spec:ident $name:ident, $($rest:ident $rest_name:ident,)*) => {
+        const $name: &'static InstrTable<T> = &make_table::<
+            T,
+            F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>,
+            M,
+        >(None, None);
+        selector_spec_tables!(@next $name; $($rest $rest_name,)*);
+    };
+    (@next $previous:ident;) => {};
+    (@next $previous:ident; $spec:ident $name:ident, $($rest:ident $rest_name:ident,)*) => {
+        const $name: &'static InstrTable<T> = {
+            let configs = SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG;
+            let (config, previous_config) = (
+                configs[crate::SpecId::$spec as usize],
+                configs[crate::SpecId::$spec as usize - 1],
+            );
+            if config.same_revisions(previous_config) {
+                Self::$previous
+            } else {
+                &make_table::<
+                    T,
+                    F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>,
+                    M,
+                >(Some(Self::$previous), Some(previous_config))
+            }
+        };
+        selector_spec_tables!(@next $name; $($rest $rest_name,)*);
+    };
 }
+
+crate::for_each_spec!([] selector_spec_tables);
 
 /// Returns the match loop of each spec of selector `F`, one per spec.
 #[cfg(dispatch_match)]
@@ -198,7 +228,7 @@ pub(crate) mod base_match_loops {
     macro_rules! base_match_loops {
         ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
             $(
-                /// Runs a frame without an inspector to its stop.
+                /// Runs a frame without opcode step hooks to its stop or config reload.
                 ///
                 /// # Safety
                 ///
@@ -293,6 +323,7 @@ where
     );
     #[cfg(dispatch_match)]
     pub(crate) const MATCH_LOOP: MatchLoop<T> = imp::loops::custom::run::<T, C>;
+    #[cfg(tco)]
     pub(crate) const INSPECT_INSTRUCTIONS: &'static InstrTable<T> = &make_table::<T, C, DynInspector>(
         Self::base_table(
             SelectorInstrTables::<T, BaseEvmConfigSelector, { u32::MAX }>::INSPECT_INSTRUCTIONS,
@@ -304,9 +335,9 @@ where
     ///
     /// Otherwise the entries of the base table say nothing about the config's opcodes.
     const fn base_table(
-        tables: &'static [InstrTable<T>; crate::SpecId::COUNT],
+        tables: [&'static InstrTable<T>; crate::SpecId::COUNT],
     ) -> Option<&'static InstrTable<T>> {
-        if Self::starts_from_base_spec() { Some(&tables[C::BASE_SPEC_ID as usize]) } else { None }
+        if Self::starts_from_base_spec() { Some(tables[C::BASE_SPEC_ID as usize]) } else { None }
     }
 
     /// Returns the opcode config of `C`'s base spec, if `C`'s opcode config started from it.
@@ -335,10 +366,11 @@ where
     T: EvmTypesHost,
     F: EvmConfigSelector<T>,
 {
-    pub(crate) const INSTRUCTIONS: &'static [InstrTable<T>; crate::SpecId::COUNT] =
-        &make_selector_tables::<T, F, NoInspector, CUSTOM_SPEC_ID>();
-    pub(crate) const INSPECT_INSTRUCTIONS: &'static [InstrTable<T>; crate::SpecId::COUNT] =
-        &make_selector_tables::<T, F, DynInspector, CUSTOM_SPEC_ID>();
+    pub(crate) const INSTRUCTIONS: [&'static InstrTable<T>; crate::SpecId::COUNT] =
+        SelectorSpecTables::<T, F, NoInspector, CUSTOM_SPEC_ID>::TABLES;
+    #[cfg(tco)]
+    pub(crate) const INSPECT_INSTRUCTIONS: [&'static InstrTable<T>; crate::SpecId::COUNT] =
+        SelectorSpecTables::<T, F, DynInspector, CUSTOM_SPEC_ID>::TABLES;
     #[cfg(dispatch_match)]
     pub(crate) const MATCH_LOOPS: [MatchLoop<T>; crate::SpecId::COUNT] =
         make_selector_match_loops::<T, F, CUSTOM_SPEC_ID>();
@@ -382,8 +414,8 @@ impl<T: EvmTypesHost> InspectMode<T> for NoInspector {
     fn step_end(_state: &mut InterpreterState<'_, '_, T>, _pc: Pc, _stack_len: usize) {}
 }
 
-/// Mode of the inspect table's handlers. `ALL` is the loop mode of an inspector that steps every
-/// opcode.
+/// Mode of the inspect table's handlers on the tail-call backend, and of the loop of an inspector
+/// that steps some opcodes on the others. `ALL` is the loop mode of one that steps every opcode.
 struct DynInspector<const ALL: bool = false>;
 
 impl<T: EvmTypesHost, const ALL: bool> InspectMode<T> for DynInspector<ALL> {

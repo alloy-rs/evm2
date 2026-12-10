@@ -380,8 +380,13 @@ extern "C" void evm2_jit_llvm_set_dso_local(LLVMValueRef Val, bool Local) {
   unwrap<GlobalValue>(Val)->setDSOLocal(Local);
 }
 
-/// Run wide-division expansion again right after loop strength reduction in
-/// every codegen pipeline (AOT objects and ORC JIT alike).
+/// Configure the codegen pipeline for AOT objects and ORC JIT alike.
+///
+/// Machine block placement recursively visits nested loops and can exhaust the
+/// native worker stack on attacker-controlled bytecode. LLVM treats the pass
+/// as optional, so skip it instead of risking a process abort.
+///
+/// Run wide-division expansion again right after loop strength reduction.
 ///
 /// LSR runs after the pipeline expands wide divisions, and rewriting an exit
 /// value through an `i256` trip count can emit `udiv i256`, which has no libcall
@@ -389,9 +394,10 @@ extern "C" void evm2_jit_llvm_set_dso_local(LLVMValueRef Val, bool Local) {
 ///
 /// The registration is leaked so that no destructor edits LLVM's global
 /// callback list at process exit while a compile thread may still read it.
-extern "C" void evm2_jit_llvm_expand_ir_insts_after_lsr() {
+extern "C" void evm2_jit_llvm_configure_codegen_passes() {
   [[maybe_unused]] static auto *Callback = new RegisterTargetPassConfigCallback(
       [](TargetMachine &, legacy::PassManagerBase &, TargetPassConfig *PC) {
+        PC->disablePass(&MachineBlockPlacementID);
         // Only the IDs matter: the pipeline builds the inserted pass with its default
         // constructor, which uses `CodeGenOptLevel::None`.
         static const auto IDs = [] {

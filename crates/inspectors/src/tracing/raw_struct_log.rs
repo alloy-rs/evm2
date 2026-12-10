@@ -3,17 +3,18 @@
 use crate::tracing::{
     TraceLimits,
     builder::geth::{struct_log_header_len, struct_log_stack_len},
-    config::geth_step_limit,
+    config::{TraceStyle, geth_step_limit},
     limits::TraceBudget,
     step_refund_counter, storage_change,
     types::{OpNaming, is_call_like},
+    utils::fmt_error_msg,
 };
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
 use alloy_rpc_types_trace::geth::GethDefaultTracingOptions;
 use core::{mem, ops::Range};
 use evm2::{
-    EvmFeatures, EvmTypes, Inspector, TxResultExt,
+    EvmFeatures, EvmTypes, Inspector, InspectorConfig, TxResultExt,
     interpreter::{InstrStop, Interpreter, Message, MessageResult, opcode::OpCode},
 };
 use serde_json::value::RawValue;
@@ -235,6 +236,13 @@ impl RawStructLogInspector {
         self.budget.limits.max_recorded_bytes.map(|max| max.saturating_sub(self.root_start_bytes))
     }
 
+    /// Returns the geth limit if it is below the byte budget of the root. Only then can the
+    /// complete geth prefix fit within an exceeded budget, which clears it.
+    fn limit_below_budget(&self) -> Option<u64> {
+        let max = self.root_byte_budget()?;
+        self.opts.limit.filter(|limit| *limit < max as u64)
+    }
+
     /// A pending parent can put the first omitted child beyond the geth cutoff. Stop copying
     /// as soon as the budget is full, then decide whether to halt once that parent is final.
     #[inline]
@@ -242,9 +250,7 @@ impl RawStructLogInspector {
         if !self.budget.exceeded() {
             return;
         }
-        if let Some(limit) = self.opts.limit
-            && self.root_byte_budget().is_some_and(|max| limit < max as u64)
-        {
+        if let Some(limit) = self.limit_below_budget() {
             if !self.open_steps.is_empty() {
                 let growth = (self.open_steps.len() as u64).saturating_mul(MAX_PATCH_GROWTH);
                 if self.json_len.saturating_add(growth) > limit {
@@ -302,8 +308,16 @@ impl RawStructLogInspector {
         let memory = interp.memory();
         let memory = (self.opts.is_memory_enabled() && !memory.is_empty())
             .then(|| memory.slice(0, memory.len()));
-        // Charge fields known at entry before reserving scratch space or executing the opcode.
-        // Even a zero gas cost takes one digit. Outcome-dependent fields can only add bytes.
+        // The stack takes at most 1024 words of scratch space. Its length is charged from what
+        // `push_stack` writes, which only encodes the words that changed since the last step.
+        self.tail.clear();
+        if let Some(stack) = stack {
+            self.tail.push_stack(stack);
+        }
+        debug_assert_eq!(self.tail.len, stack.map_or(0, struct_log_stack_len));
+        // Charge fields known at entry before reserving scratch space for the buffers or
+        // executing the opcode. Even a zero gas cost takes one digit. Outcome-dependent fields can
+        // only add bytes.
         if self.budget.limits.max_recorded_bytes.is_some() {
             let op_len = op_naming
                 .name(op)
@@ -317,7 +331,7 @@ impl RawStructLogInspector {
                 step.reported_reservoir(),
                 step.refund,
             );
-            len += stack.map_or(0, struct_log_stack_len);
+            len += self.tail.len;
             len += return_data.map_or(0, Tail::return_data_len);
             len += memory.map_or(0, Tail::memory_len);
             if !self.budget.reserve(len) {
@@ -325,10 +339,6 @@ impl RawStructLogInspector {
                 return;
             }
             step.reserved = len;
-        }
-        self.tail.clear();
-        if let Some(stack) = stack {
-            self.tail.push_stack(stack);
         }
         if let Some(data) = return_data {
             self.tail.push_return_data(data);
@@ -578,6 +588,19 @@ impl<T: EvmTypes> Inspector<T> for RawStructLogInspector {
     }
 
     #[inline]
+    fn inspector_config(&self) -> InspectorConfig {
+        // A halting budget needs step hooks even after recording has stopped.
+        // The capture limit spans roots, so the JSON cutoff alone must not disable them. Neither
+        // must an exceeded budget above the geth limit, which `check_budget` can still clear.
+        let over_budget = self.budget.exceeded() && self.limit_below_budget().is_none();
+        if !self.budget.can_halt() && (self.steps_left == Some(0) || over_budget) {
+            InspectorConfig::without_steps()
+        } else {
+            InspectorConfig::new()
+        }
+    }
+
+    #[inline]
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         if let Some(left) = &mut self.steps_left {
             if *left == 0 {
@@ -822,7 +845,7 @@ impl Tail {
         const KEY: &[u8] = b",\"stack\":[";
         // The stack is the first field. Words below the operands usually survive the step.
         debug_assert_eq!(self.len, 0);
-        let common = self.stack.iter().zip(stack).take_while(|((old, _), new)| old == *new).count();
+        let common = common_prefix(&self.stack, stack);
         self.stack.truncate(common);
         let mut len = self.stack.last().map_or(KEY.len(), |&(_, end)| end);
         let capacity = len + (stack.len() - common) * (WORD_JSON_LEN + 1) + 1;
@@ -905,7 +928,8 @@ impl Patches {
         let start = self.bytes.len();
         write(&mut self.bytes);
         let replacement = start..self.bytes.len();
-        // Setting a sentry's cost to zero can remove digits, but its error field adds more.
+        // A halt sets the cost to zero, which removes at most 19 digits, and its error field is
+        // longer, see `error_text_fits_the_patch_size`.
         let added = replacement.len() - fields.len();
         self.entries.push((fields, replacement));
         added
@@ -1054,12 +1078,13 @@ const STATE_GAS_COST_KEY: &[u8] = b",\"stateGasCost\":";
 
 const ERROR_KEY: &[u8] = b",\"error\":";
 
+/// The JSON of the longest halt text, that of `ReentrancySentryOOG`.
+const LONGEST_ERROR_JSON: &[u8] = br#""out of gas: not enough gas for reentrancy sentry""#;
+
 /// A parent can gain a signed state gas cost and an error. Its gas cost can only shrink.
-/// `CreateContractStartingWithEF` is the longest halt name and `i64::MIN` takes 20 bytes.
-const MAX_PATCH_GROWTH: u64 = (STATE_GAS_COST_KEY.len()
-    + 20
-    + ERROR_KEY.len()
-    + br#""Some(CreateContractStartingWithEF)""#.len()) as u64;
+/// `i64::MIN` takes 20 bytes.
+const MAX_PATCH_GROWTH: u64 =
+    (STATE_GAS_COST_KEY.len() + 20 + ERROR_KEY.len() + LONGEST_ERROR_JSON.len()) as u64;
 
 const RETURN_DATA_KEY: &[u8] = b",\"returnData\":\"";
 
@@ -1078,7 +1103,7 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
 /// Returns the JSON string of the error a struct log reports for a step that halted with `status`.
 #[cold]
 fn error_json(status: InstrStop) -> Option<String> {
-    serde_json::to_string(&format!("{:?}", Some(status))).ok()
+    serde_json::to_string(&fmt_error_msg(status, TraceStyle::Geth)?).ok()
 }
 
 /// Writes the quoted `0x` prefixed hex of `word` without leading zeros at the start of `dst`,
@@ -1098,11 +1123,34 @@ fn write_word(dst: &mut [u8], word: &U256) -> usize {
     len + 4
 }
 
+/// Returns how many words at the bottom of `stack` are those of `cached`.
+fn common_prefix(cached: &[(U256, usize)], stack: &[U256]) -> usize {
+    const CHUNK: usize = 4;
+    let len = cached.len().min(stack.len());
+    let (cached, stack) = (&cached[..len], &stack[..len]);
+    // Usually all but the top words match. Comparing a chunk without exiting early at each word
+    // compiles to vector instructions.
+    let chunks = cached.as_chunks::<CHUNK>().0.iter().zip(stack.as_chunks::<CHUNK>().0);
+    let chunks = chunks
+        .take_while(|(old, new)| {
+            let diff = old.iter().zip(*new).fold(0, |diff, ((old, _), new)| {
+                let limbs = old.as_limbs().iter().zip(new.as_limbs());
+                limbs.fold(diff, |diff, (old, new)| diff | (old ^ new))
+            });
+            diff == 0
+        })
+        .count();
+    let start = chunks * CHUNK;
+    let rest = cached[start..].iter().zip(&stack[start..]);
+    start + rest.take_while(|((old, _), new)| old == *new).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tracing::utils::convert_memory;
     use alloc::string::ToString;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     #[test]
     fn patches_are_inserted_in_the_order_of_their_offsets() {
@@ -1121,6 +1169,39 @@ mod tests {
         patches.apply(&mut logs);
         assert_eq!(logs, b"aaa0123bb456c789d");
         assert!(patches.entries.is_empty() && patches.bytes.is_empty());
+    }
+
+    #[test]
+    fn error_text_fits_the_patch_size() {
+        for stop in [
+            InstrStop::OutOfGas,
+            InstrStop::MemoryOOG,
+            InstrStop::MemoryLimitOOG,
+            InstrStop::PrecompileOOG,
+            InstrStop::InvalidOperandOOG,
+            InstrStop::ReentrancySentryOOG,
+            InstrStop::CallNotAllowedInsideStatic,
+            InstrStop::StateChangeDuringStaticCall,
+            InstrStop::OpcodeNotFound,
+            InstrStop::InvalidFEOpcode,
+            InstrStop::InvalidJump,
+            InstrStop::NotActivated,
+            InstrStop::StackUnderflow,
+            InstrStop::StackOverflow,
+            InstrStop::OutOfOffset,
+            InstrStop::CreateCollision,
+            InstrStop::PrecompileError,
+            InstrStop::CreateContractSizeLimit,
+            InstrStop::CreateContractStartingWithEF,
+            InstrStop::CreateInitCodeSizeLimit,
+            InstrStop::FatalExternalError,
+            InstrStop::InvalidImmediateEncoding,
+            InstrStop::Reload,
+        ] {
+            let error = error_json(stop).unwrap().len();
+            assert!(error <= LONGEST_ERROR_JSON.len(), "{stop:?}");
+            assert!(ERROR_KEY.len() + error >= 19, "{stop:?}");
+        }
     }
 
     #[test]
@@ -1200,6 +1281,81 @@ mod tests {
     }
 
     #[test]
+    fn stack_is_written_like_a_fresh_encoding_across_random_steps() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut tail = Tail::default();
+        let mut stack = Vec::new();
+        for _ in 0..20_000 {
+            let top = stack.len().wrapping_sub(1);
+            match rng.random_range(0..12) {
+                0 | 1 if stack.len() < 1024 => stack.push(random_word(&mut rng)),
+                2 | 3 => {
+                    stack.pop();
+                }
+                // A binary operation.
+                4 if stack.len() >= 2 => {
+                    stack.pop();
+                    stack[top - 1] = random_word(&mut rng);
+                }
+                5 if !stack.is_empty() && stack.len() < 1024 => {
+                    stack.push(stack[top - rng.random_range(0..stack.len().min(16))]);
+                }
+                6 if stack.len() >= 2 => {
+                    stack.swap(top, top - 1 - rng.random_range(0..top.min(16)))
+                }
+                // A frame starts or returns.
+                7 if rng.random_range(0..8) == 0 => {
+                    let len = if rng.random_range(0..8) == 0 {
+                        rng.random_range(0..1025)
+                    } else {
+                        rng.random_range(0..40)
+                    };
+                    stack = (0..len).map(|_| random_word(&mut rng)).collect();
+                }
+                // An inspector edits a word.
+                8 if !stack.is_empty() => {
+                    let index = rng.random_range(0..stack.len());
+                    stack[index] = random_word(&mut rng);
+                }
+                // The stack is unchanged.
+                _ => {}
+            }
+            tail.clear();
+            tail.push_stack(&stack);
+            let json = serde_json::to_string(&stack).unwrap();
+            assert_eq!(tail.as_slice(), format!(",\"stack\":{json}").as_bytes());
+            assert_eq!(tail.len, struct_log_stack_len(&stack));
+            // The fields after the stack overwrite the bytes after it.
+            if rng.random_range(0..4) == 0 {
+                tail.push_return_data(&alloc::vec![0xab; rng.random_range(0..80)]);
+            }
+            if rng.random_range(0..4) == 0 {
+                tail.push_memory(&alloc::vec![0xcd; 1 + rng.random_range(0..80)]);
+            }
+        }
+    }
+
+    #[test]
+    fn common_prefix_is_that_of_a_word_by_word_comparison() {
+        let mut rng = StdRng::seed_from_u64(2);
+        // Few distinct values in every limb, so that words match and differ anywhere.
+        let sparse =
+            |rng: &mut StdRng| U256::from(rng.random_range(0..2)) << (64 * rng.random_range(0..4));
+        for _ in 0..20_000 {
+            let stack = (0..rng.random_range(0..40)).map(|_| sparse(&mut rng)).collect::<Vec<_>>();
+            let cached = (0..rng.random_range(0..40))
+                .map(|index| match stack.get(index) {
+                    Some(&word) if rng.random_range(0..16) != 0 => (word, index),
+                    _ => (sparse(&mut rng), index),
+                })
+                .collect::<Vec<_>>();
+            let expected =
+                cached.iter().zip(&stack).take_while(|((old, _), new)| old == *new).count();
+            assert_eq!(common_prefix(&cached, &stack), expected);
+        }
+    }
+
+    #[test]
     fn fuse_discards_initialized_tail_bytes() {
         let mut inspector = RawStructLogInspector::new(Default::default());
         inspector.tail.push_stack(&[U256::MAX]);
@@ -1208,5 +1364,10 @@ mod tests {
         assert!(inspector.tail.buf.is_empty());
         assert!(inspector.tail.stack.is_empty());
         assert_eq!(inspector.tail.len, 0);
+    }
+
+    /// Returns a word with a random number of significant bits, so that every hex length occurs.
+    fn random_word(rng: &mut StdRng) -> U256 {
+        U256::from_limbs(rng.random()) >> rng.random_range(0..257)
     }
 }

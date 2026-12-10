@@ -5,6 +5,7 @@ mod consistency;
 mod raw_struct_logs;
 mod refund_counter;
 mod runtime_oog;
+mod transaction_logs;
 
 use crate::utils::{
     AccountInfo, Bytecode, Context, ETH_TRANSFER_LOG_ADDRESS, SpecId, TransactTo, TxEnv,
@@ -1703,15 +1704,15 @@ fn test_geth_prestate_disable_code_in_diff_mode() {
 }
 
 #[test]
-fn test_geth_calltracer_null_bytes_revert_reason_omitted() {
+fn test_geth_calltracer_raw_null_bytes_revert_reason_omitted() {
     /*
-    Test that verifies revertReason field is omitted when revert data contains only null bytes.
-    This simulates scenarios where contract reverts with empty or null-byte-only data,
-    ensuring compatibility with Geth behavior of omitting such meaningless revert reasons.
+    Test that verifies revertReason field is omitted when revert data is raw null bytes without
+    the ABI Error(string) selector, so it does not decode as a reason.
+    This matches Geth, whose UnpackRevert fails on such data.
     */
     let mut evm = Context::mainnet().with_db(InMemoryDB::default()).build_mainnet();
 
-    // Deploy a simple contract that reverts with empty or null bytes
+    // Deploy a simple contract that reverts with raw null bytes
     // This bytecode reverts with 32 null bytes: revert(0, 32)
     // 60206000fd - PUSH1 32, PUSH1 0, REVERT
     let code = hex!(
@@ -1744,7 +1745,7 @@ fn test_geth_calltracer_null_bytes_revert_reason_omitted() {
 
     assert!(
         call_frame.revert_reason.is_none(),
-        "revertReason should be omitted for null-byte-only revert data"
+        "revertReason should be omitted for raw null-byte revert data"
     );
 
     // Test JSON serialization to ensure field is omitted
@@ -1754,7 +1755,7 @@ fn test_geth_calltracer_null_bytes_revert_reason_omitted() {
             .as_object()
             .unwrap()
             .contains_key("revertReason"),
-        "revertReason field should not be present in JSON when containing only null bytes"
+        "revertReason field should not be present in JSON when the revert data is raw null bytes"
     );
 }
 
@@ -2924,6 +2925,42 @@ fn keccak256_preimage_tracer_stops_recording_at_the_byte_limit() {
             }
             Err(_) => assert!(exceeded),
         }
+    }
+}
+
+#[test]
+fn failed_keccak256_charges_its_padding_every_time() {
+    // Two STATICCALLs with 5 gas to a child whose KECCAK256 of 64 bytes of empty memory runs out
+    // of gas. Both inspectors retain the preimage once but pad it twice.
+    let child = Address::with_last_byte(0x43);
+    let call = [&hex!("5f5f5f5f73")[..], child.as_slice(), &hex!("6005fa50")].concat();
+    let (contract, mut db) = contract_with_code(&[&call[..], &call, &[op::STOP]].concat());
+    db.insert_account_info(
+        &child,
+        AccountInfo::default().with_code(Bytecode::new_raw(hex!("60405f20").into())),
+    );
+    let tx = TxEnv { gas_limit: 1_000_000, kind: TransactTo::Call(contract), ..Default::default() };
+    for (limit, exceeded) in [(128, false), (127, true)] {
+        let limits = TraceLimits::default().set_max_recorded_bytes(Some(limit));
+        let mut keccak = Keccak256PreimageInspector::new(limits);
+        Context::mainnet()
+            .with_db(db.clone())
+            .build_mainnet_with_inspector(&mut keccak)
+            .inspect_tx(tx.clone())
+            .unwrap();
+        assert_eq!(keccak.limit_exceeded(), exceeded);
+        assert_eq!(
+            keccak.json_result().ok().map(|preimages| preimages.as_object().unwrap().len()),
+            (!exceeded).then_some(1)
+        );
+
+        let mut erc7562 = Erc7562Inspector::new(Erc7562Config::default()).with_limits(limits);
+        Context::mainnet()
+            .with_db(db.clone())
+            .build_mainnet_with_inspector(&mut erc7562)
+            .inspect_tx(tx.clone())
+            .unwrap();
+        assert_eq!(erc7562.limit_exceeded(), exceeded);
     }
 }
 

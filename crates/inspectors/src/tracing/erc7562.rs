@@ -11,7 +11,8 @@
 //!
 //! A frame that fails at a `KECCAK256` still leaves its preimage, and a preimage can reach 1 MiB of
 //! zero padding for a few hundred gas, so the [`TraceLimits`] of the inspector bound the bytes of
-//! the preimages it retains, which geth does not. [`DEFAULT_MAX_RECORDED_BYTES`] is the default.
+//! the preimages it retains, which geth does not. They also count the zero padding of every
+//! `KECCAK256`, retained or not. [`DEFAULT_MAX_RECORDED_BYTES`] is the default.
 //!
 //! See also <https://github.com/ethereum/go-ethereum/blob/a0cba163b1f17f6044df84502ff13036dffb5de1/eth/tracers/native/erc7562.go>
 
@@ -143,7 +144,7 @@ impl Erc7562Inspector {
         self.calls.recorded_bytes()
     }
 
-    /// Returns whether a preimage or a call input was omitted after reaching a byte limit.
+    /// Returns whether a byte limit was reached, which may have omitted a preimage or a call input.
     pub const fn limit_exceeded(&self) -> bool {
         self.budget.exceeded() || self.calls.limit_exceeded()
     }
@@ -191,7 +192,11 @@ impl Erc7562Inspector {
             let logs_visible = self.with_log
                 && !node.trace.is_error()
                 && node.parent.is_none_or(|parent| frames[parent].0);
-            let call = node.geth_empty_call_frame(logs_visible);
+            let call = if idx == 0 {
+                node.geth_call_frame_with_logs(self.with_log, logs_visible, false)
+            } else {
+                node.geth_empty_call_frame(logs_visible)
+            };
             let frame = Erc7562Frame {
                 call_frame_type: GethTraceBuilder::convert_call_kind(node.kind()),
                 from: call.from,
@@ -243,17 +248,19 @@ impl Erc7562Inspector {
         }
     }
 
-    /// Returns the data that a `KECCAK256` with these operands hashes, if geth records it.
+    /// Returns the data that a `KECCAK256` with these operands hashes, if geth records it, and the
+    /// number of its bytes that come from memory. Charges its zero padding to `budget`.
     fn preimage<'a, T: EvmTypes>(
+        budget: &mut TraceBudget,
         interp: &'a Interpreter<'_, '_, T>,
         offset: Option<U256>,
         length: Option<U256>,
-    ) -> Option<Cow<'a, [u8]>> {
+    ) -> Option<(Cow<'a, [u8]>, usize)> {
         // The operands are truncated to 64 bits, and geth fails on a negative one.
         let (offset, length) = (offset?.wrapping_to::<u64>(), length?.wrapping_to::<u64>());
         i64::try_from(offset).ok()?;
         i64::try_from(length).ok()?;
-        memory_copy_padded(interp.memory().as_slice(), offset, length)
+        memory_copy_padded(budget, interp.memory().as_slice(), offset, length)
     }
 
     /// Returns the size of the code of the account, without loading the account.
@@ -377,9 +384,10 @@ impl<T: EvmTypes> Inspector<T> for Erc7562Inspector {
             }
             op::KECCAK256 => {
                 if !self.budget.exceeded()
-                    && let Some(preimage) = Self::preimage(interp, top, second)
+                    && let Some((preimage, copied)) =
+                        Self::preimage(&mut self.budget, interp, top, second)
                     && !self.keccak.contains(&*preimage)
-                    && self.budget.reserve(preimage.len())
+                    && self.budget.reserve(copied)
                 {
                     self.keccak.insert(Bytes::from(preimage.into_owned()));
                 }
@@ -393,6 +401,10 @@ impl<T: EvmTypes> Inspector<T> for Erc7562Inspector {
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         Inspector::<T>::log(&mut self.calls, log, host);
+    }
+
+    fn logs_end(&mut self, count: usize) {
+        Inspector::<T>::logs_end(&mut self.calls, count);
     }
 
     fn call(

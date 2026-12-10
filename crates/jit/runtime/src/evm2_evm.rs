@@ -1,6 +1,6 @@
 //! evm2 JIT interpreter dispatch helpers.
 
-use crate::runtime::{JitBackend, LookupDecision, LookupRequest, RuntimeCacheKey};
+use crate::runtime::{JitBackend, LookupDecision, RuntimeCacheKey};
 use evm2::{
     EvmTypesHost, ExecutionConfig, InterpreterRunner,
     interpreter::{Host, InstrStop, Interpreter},
@@ -88,12 +88,11 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
         backend.count_interpreter_fallback();
         return None;
     }
-    let key = RuntimeCacheKey {
-        code_hash: interpreter.original_bytecode_hash(),
-        spec_id: host.execution_config().base_spec_id(),
-    };
     let decision =
-        backend.lookup(LookupRequest { key, code: interpreter.active_bytecode().into() });
+        backend.lookup_with_key(interpreter.active_bytecode().into(), || RuntimeCacheKey {
+            code_hash: interpreter.original_bytecode_hash(),
+            spec_id: host.execution_config().base_spec_id(),
+        });
 
     let program = match decision {
         LookupDecision::Compiled(program) => program,
@@ -107,6 +106,7 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::RuntimeConfig;
     use alloy_primitives::Bytes;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles, SpecId,
@@ -114,11 +114,11 @@ mod tests {
         env::BlockEnvExt,
         ethereum::ethereum_tx_registry,
         evm::EmptyDB,
-        interpreter::{MessageExt, op},
+        interpreter::{MessageExt, MessageKind, op},
     };
 
     #[cfg(feature = "llvm")]
-    use crate::runtime::RuntimeConfig;
+    use crate::runtime::LookupRequest;
     #[cfg(feature = "llvm")]
     use alloy_primitives::{Address, hex};
     #[cfg(feature = "llvm")]
@@ -127,7 +127,7 @@ mod tests {
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnv,
         evm::{AccountInfo, InMemoryDB, JournalEntry},
-        interpreter::{Host, MessageKind, Word},
+        interpreter::{Host, Word},
         utils::address_to_word,
         version::GasId,
     };
@@ -283,6 +283,38 @@ mod tests {
             op::SSTORE,
             op::STOP,
         ]
+    }
+
+    #[test]
+    fn ineligible_initcode_falls_back_without_hashing() {
+        let backend =
+            JitBackend::new(RuntimeConfig { enabled: true, ..Default::default() }).unwrap();
+        let runner = JitInterpreterRunner::new(backend);
+        let mut host = Evm::<BaseEvmTypes>::new(
+            SpecId::LONDON,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::LONDON),
+            EmptyDB::default(),
+            Precompiles::base(SpecId::LONDON),
+        );
+        for kind in [MessageKind::Create, MessageKind::Create2] {
+            let message = MessageExt {
+                kind,
+                gas_limit: 1_000_000,
+                code: Bytecode::new_legacy(Bytes::from(vec![op::STOP; 24 * 1024 + 1])),
+                ..Default::default()
+            };
+            // Debug exposes the hash cache without initializing it.
+            let before = format!("{:?}", message.code);
+            let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
+            assert_eq!(
+                InterpreterRunner::<BaseEvmTypes>::run(&runner, &mut interpreter, &mut host),
+                None
+            );
+            assert!(before == format!("{:?}", message.code), "ineligible initcode was hashed");
+            assert_eq!(interpreter.run(&mut host).unwrap(), InstrStop::Stop);
+            assert_eq!(interpreter.gas().spent(), 0);
+        }
     }
 
     #[test]
