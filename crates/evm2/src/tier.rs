@@ -352,7 +352,8 @@ pub(crate) fn enter<'a>(
     {
         return None;
     }
-    if code.len() > sx::MAX_LEN {
+    // Analyzed code may come with less padding than translation reads past an instruction.
+    if code.len() > sx::MAX_LEN || code.bytes_slice().len() < code.len() + sx::LOOKAHEAD {
         return None;
     }
     let translation = tier.superinstructions.get_or_init(|| {
@@ -556,6 +557,7 @@ mod tests {
         version::OpcodeConfig,
     };
     use alloc::{vec, vec::Vec};
+    use alloy_primitives::Bytes;
     use evm2_macros::instruction;
 
     const ALWAYS: TierConfig = TierConfig {
@@ -684,6 +686,36 @@ mod tests {
         assert!(!run(&fresh, &mut host, 1_000).1);
         // A clone shares the hotness and the copy.
         assert!(run(&code.clone(), &mut host, 1_000).1);
+    }
+
+    #[test]
+    fn analyzed_code_with_little_padding_runs_the_bytecode() {
+        let padded = legacy_bytecode([op::PUSH2, 0, 4, op::JUMP, op::JUMPDEST, op::STOP]);
+        // SAFETY: The padding is 4 bytes of zeros, which the interpreter needs.
+        let code = unsafe {
+            Bytecode::new_analyzed(
+                Bytes::from_static(&[
+                    op::PUSH2,
+                    0,
+                    4,
+                    op::JUMP,
+                    op::JUMPDEST,
+                    op::STOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]),
+                6,
+                padded.legacy_jump_table().unwrap().clone(),
+            )
+        };
+        let mut host = host(SpecId::OSAKA, TierConfig::eager());
+        for _ in 0..3 {
+            let (outcome, superinstructions) = run(&code, &mut host, 1_000);
+            assert_eq!(outcome.stop, InstrStop::Stop);
+            assert!(!superinstructions);
+        }
     }
 
     #[test]

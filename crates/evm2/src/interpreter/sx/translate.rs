@@ -45,7 +45,7 @@ impl Ops {
 const WINDOW: usize = 24;
 
 /// Bytes past an instruction translation reads: the window, or the opcode after a PUSH32.
-pub(super) const LOOKAHEAD: usize = 33;
+pub(crate) const LOOKAHEAD: usize = 33;
 
 /// The longest code [`translate`] translates.
 pub(crate) const MAX_LEN: usize = 1 << 21;

@@ -54,7 +54,7 @@ use crate::{
 };
 use core::{hint::cold_path, marker::PhantomData};
 pub(crate) use patterns::{PATTERNS, Sx};
-pub(crate) use translate::{MAX_LEN, Matcher, Ops, translate};
+pub(crate) use translate::{LOOKAHEAD, MAX_LEN, Matcher, Ops, translate};
 
 macro_rules! for_each_pattern {
     ($m:ident) => {
