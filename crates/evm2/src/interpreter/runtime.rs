@@ -714,9 +714,9 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         dispatch::run(self, instructions)
     }
 
-    /// Records the opcodes the inspector steps now and returns the table that the table loop runs.
-    /// The dispatch loop calls the hooks around the plain handlers. Not inlined, so that its
-    /// temporaries stay out of the frame of `run_inspected`.
+    /// Records the opcodes the inspector steps now and returns the table for the table loop, which
+    /// calls the hooks around the plain handlers. An empty set runs the plain loop instead. Not
+    /// inlined, so that its temporaries stay out of the frame of `run_inspected`.
     #[cfg(not(tco))]
     #[inline(never)]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {
@@ -729,8 +729,9 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         config.instructions
     }
 
-    /// Records the opcodes the inspector steps now and returns the table for them. Not inlined, so
-    /// that its temporaries stay out of the frame of `run_inspected`.
+    /// Records the opcodes the inspector steps now and returns the table for them. An empty set
+    /// runs the plain loop instead. Not inlined, so that its temporaries stay out of the frame of
+    /// `run_inspected`.
     #[cfg(tco)]
     #[inline(never)]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {
