@@ -1112,6 +1112,49 @@ mod tests {
 
     const TEST_TX_TYPE: u8 = 0x00;
 
+    #[derive(Clone, Copy, Debug)]
+    enum AsyncDispatch {
+        Transact,
+        SystemCall,
+    }
+
+    #[rstest::rstest]
+    #[case(AsyncDispatch::Transact)]
+    #[case(AsyncDispatch::SystemCall)]
+    #[should_panic = "transactions cannot be dispatched during EVM execution"]
+    fn async_dispatch_during_async_transaction_panics(#[case] dispatch: AsyncDispatch) {
+        let registry = TxRegistry::new().with_handler(
+            TEST_TX_TYPE,
+            crate::ethereum::TxEnvelope::as_legacy,
+            handler(
+                |_| Ok(()),
+                move |req: crate::registry::TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
+                    let tx = test_tx(1);
+                    let system_tx = SystemTx::new(Address::ZERO, Bytes::new());
+                    let _ = match dispatch {
+                        AsyncDispatch::Transact => {
+                            poll_ready(req.host.transact_async(&tx)).map(drop)
+                        }
+                        AsyncDispatch::SystemCall => {
+                            poll_ready(req.host.system_call_async(system_tx)).map(drop)
+                        }
+                    };
+                    handle_test_tx(req)
+                },
+            ),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            registry,
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let tx = test_tx(0);
+
+        let _ = poll_ready(evm.transact_async(&tx));
+    }
+
     fn poll_ready<F: Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);
         let waker = Waker::noop();

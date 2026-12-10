@@ -9,13 +9,14 @@ use crate::{
     interpreter::{
         dispatch::{self, InstrTable},
         opcode::OpCode,
+        private::HookToken,
     },
     trustme,
     version::{EvmFeatures, GasParams},
 };
 use alloc::{boxed::Box, format, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes};
-use core::{fmt, hint::cold_path, ops::Range, ptr::NonNull};
+use core::{fmt, hint::cold_path, mem::DropGuard, ops::Range, ptr::NonNull};
 use derive_where::derive_where;
 
 /// Instruction table for a sparse set of stepped opcodes.
@@ -52,13 +53,16 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     /// The number [`Evm`](crate::Evm) gave this frame when it entered it, which tells a range of
     /// this frame's memory from one of another frame. Zero for a frame that `Evm` does not run.
     frame: u64,
-    host: Option<NonNull<T::Host<'host>>>,
+    pub(in crate::interpreter) host: Option<NonNull<T::Host<'host>>>,
     inspector: Option<NonNull<dyn Inspector<T> + 'host>>,
     /// Opcodes the inspector steps on the table this frame runs on.
     steps: OpcodeSet,
     /// Whether the inspector's config changed while the last `hooked` instruction ran. The frame
     /// leaves the dispatch after the instruction and continues on the table for the new config.
     reload: bool,
+    /// Whether a hook took the host from this frame and marked it as running a hook, which the
+    /// frame clears when the hook returns or unwinds out of `run_inspect`.
+    lent_host: bool,
     /// The last sparse inspected run's step set, the config table it was built from, and the
     /// table.
     #[cfg(tco)]
@@ -125,6 +129,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             inspector: None,
             steps: OpcodeSet::EMPTY,
             reload: false,
+            lent_host: false,
             #[cfg(tco)]
             inspect_table: None,
             spec: SpecId::DEFAULT,
@@ -385,28 +390,58 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
 
     /// Borrows the operand stack, linear memory, and host independently for inspection.
     #[inline]
-    pub const fn stack_memory_host(&mut self) -> (StackRef<'_>, &[u8], &mut T::Host<'host>) {
+    pub fn stack_memory_host(&mut self) -> (StackRef<'_>, &[u8], &mut T::Host<'host>) {
         // SAFETY: As in `host`, the host pointer is initialized during execution and points
         // outside the interpreter's owned stack and memory.
-        let host = unsafe { self.host.unwrap_unchecked().as_mut() };
+        let host = unsafe { self.lend_host().as_mut() };
         (self.stack(), self.memory.as_slice(), host)
     }
 
     /// Borrows linear memory and the host independently, so memory can be passed to the host
     /// without copying.
     #[inline]
-    pub const fn memory_host(&mut self) -> (&Memory, &mut T::Host<'host>) {
+    pub fn memory_host(&mut self) -> (&Memory, &mut T::Host<'host>) {
         // SAFETY: As in `host`, the host pointer is initialized during execution and points
         // outside the interpreter's owned memory.
-        let host = unsafe { self.host.unwrap_unchecked().as_mut() };
+        let host = unsafe { self.lend_host().as_mut() };
         (&self.memory, host)
     }
 
     /// Returns the host implementation.
     #[inline]
-    pub const fn host(&mut self) -> &mut T::Host<'host> {
+    pub fn host(&mut self) -> &mut T::Host<'host> {
         // SAFETY: `host` is initialized at the beginning of inspected execution.
-        unsafe { self.host.unwrap_unchecked().as_mut() }
+        unsafe { self.lend_host().as_mut() }
+    }
+
+    /// Returns the host pointer for code outside the instructions, which under an inspector is a
+    /// hook: the host then runs the messages it sends uninspected.
+    ///
+    /// Marks the host only if no hook already runs on it, such as an outer hook that runs this
+    /// frame, so that the frame later clears only its own mark.
+    #[inline]
+    fn lend_host(&mut self) -> NonNull<T::Host<'host>> {
+        // SAFETY: `host` is initialized at the beginning of inspected execution.
+        let mut host = unsafe { self.host.unwrap_unchecked() };
+        if self.inspector.is_some() && !self.lent_host {
+            // SAFETY: As above.
+            let was_running =
+                unsafe { host.as_mut() }.replace_inspector_hook_running(true, HookToken(()));
+            self.lent_host = !was_running;
+        }
+        host
+    }
+
+    /// Clears the mark that [`Self::lend_host`] set, after the hook that took the host returned.
+    #[inline]
+    fn return_lent_host(&mut self) {
+        if self.lent_host {
+            cold_path();
+            self.lent_host = false;
+            // SAFETY: `lent_host` is only set while `host` is initialized.
+            unsafe { self.host.unwrap_unchecked().as_mut() }
+                .replace_inspector_hook_running(false, HookToken(()));
+        }
     }
 
     /// Returns the active base specification ID.
@@ -496,13 +531,20 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         host: &mut T::Host<'host>,
         inspector: &mut (dyn Inspector<T> + 'host),
     ) -> Result<InstrStop, ExecutionError> {
-        self.run_inner(host, Some(NonNull::from(inspector)))
+        let this: *mut Self = self;
+        // Clears the host's hook mark of a hook that unwinds out of the run. A hook that returns
+        // clears it itself.
+        // SAFETY: The run's borrow of the frame ends before the guard runs.
+        let _return = DropGuard::new(this, |this| unsafe { (*this).return_lent_host() });
+        // SAFETY: `this` comes from `self`, which outlives this call.
+        unsafe { (*this).run_inner(host, Some(NonNull::from(inspector))) }
     }
 
     /// Prepares this interpreter for external execution.
     #[inline]
     #[doc(hidden)]
     pub fn prepare_run(&mut self, host: &mut T::Host<'host>) {
+        self.lent_host = false;
         if self.bytecode_ref.is_none() {
             // SAFETY: The view borrows immutable allocations of the frame's `Bytecode`, which
             // outlives the interpreter's `'frame` borrow, so moving the interpreter does not
@@ -846,7 +888,8 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
     /// Returns the host implementation.
     #[inline]
     pub const fn host(&mut self) -> &mut T::Host<'host> {
-        self.0.host()
+        // SAFETY: `host` is initialized at the beginning of execution.
+        unsafe { self.0.host.unwrap_unchecked().as_mut() }
     }
 
     /// Returns the active runtime version data.
@@ -954,6 +997,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step(&mut self.0);
         }
+        self.0.return_lent_host();
     }
 
     #[inline]
@@ -970,6 +1014,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step_end(&mut self.0);
         }
+        self.0.return_lent_host();
         // A stop the hook set wins over the reload.
         if self.0.reload && self.0.result.is_ok() {
             cold_path();
@@ -985,10 +1030,12 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
         value: &Word,
     ) {
         if let Some(mut inspector) = self.0.inspector {
+            // SAFETY: The inspector and host are valid while the frame executes.
             unsafe {
-                let mut host = self.0.host.unwrap_unchecked();
+                let mut host = self.0.lend_host();
                 inspector.as_mut().selfdestruct(contract, target, value, host.as_mut());
             }
+            self.0.return_lent_host();
         }
     }
 }

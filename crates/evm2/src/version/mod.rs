@@ -113,11 +113,21 @@ impl Version {
     /// installs a version, so instructions can rely on these invariants:
     ///
     /// - [`GasId::MaxRefundQuotient`] is non-zero.
+    /// - [`GasId::MemoryQuadraticReduction`] is non-zero.
+    /// - [`GasId::CallStipendReduction`] is non-zero.
     #[inline]
     pub const fn assert_valid(&self) {
         assert!(
             self.gas_params.get(GasId::MaxRefundQuotient) != 0,
             "max refund quotient must be non-zero"
+        );
+        assert!(
+            self.gas_params.get(GasId::MemoryQuadraticReduction) != 0,
+            "memory quadratic reduction must be non-zero"
+        );
+        assert!(
+            self.gas_params.get(GasId::CallStipendReduction) != 0,
+            "call stipend reduction must be non-zero"
         );
     }
 }
@@ -444,6 +454,22 @@ mod tests {
     fn execution_config_rejects_zero_max_refund_quotient() {
         let mut version = Version::new(SpecId::CANCUN);
         version.gas_params.set(GasId::MaxRefundQuotient, 0);
+        crate::ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(SpecId::CANCUN, version);
+    }
+
+    #[test]
+    #[should_panic(expected = "memory quadratic reduction must be non-zero")]
+    fn execution_config_rejects_zero_memory_quadratic_reduction() {
+        let mut version = Version::new(SpecId::CANCUN);
+        version.gas_params.set(GasId::MemoryQuadraticReduction, 0);
+        crate::ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(SpecId::CANCUN, version);
+    }
+
+    #[test]
+    #[should_panic(expected = "call stipend reduction must be non-zero")]
+    fn execution_config_rejects_zero_call_stipend_reduction() {
+        let mut version = Version::new(SpecId::CANCUN);
+        version.gas_params.set(GasId::CallStipendReduction, 0);
         crate::ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(SpecId::CANCUN, version);
     }
 }

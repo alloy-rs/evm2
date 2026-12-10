@@ -173,7 +173,7 @@ impl<'ctx, 'frame, 'host, T: EvmTypesHost> EvmContext<'ctx, 'frame, 'host, T> {
 
     /// Returns host state consumed by host-touching builtins.
     #[inline]
-    pub const fn host(&mut self) -> &mut T::Host<'host> {
+    pub fn host(&mut self) -> &mut T::Host<'host> {
         self.interpreter_mut().host()
     }
 
