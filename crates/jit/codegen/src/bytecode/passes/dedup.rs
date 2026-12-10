@@ -36,6 +36,12 @@ struct DedupKey {
     is_multi_jump: bool,
 }
 
+/// The most rounds of merging that [`Bytecode::dedup_blocks`] runs.
+///
+/// A merge changes the successors of the duplicate's predecessors, so two identical chains of
+/// blocks merge one block per round. Contracts in `data/` need at most two rounds.
+const MAX_ROUNDS: usize = 8;
+
 impl<'a> Bytecode<'a> {
     /// Deduplicate structurally identical non-fallthrough blocks.
     ///
@@ -44,7 +50,8 @@ impl<'a> Bytecode<'a> {
     /// blocks, keeps one canonical copy while marking them as dead code.
     /// A redirect entry is stored in [`Bytecode::redirects`] so the translator can map
     /// dead instructions to the canonical block's IR block. The CFG is rebuilt after each
-    /// iteration so successor/predecessor lists stay consistent.
+    /// iteration so successor/predecessor lists stay consistent. The pass stops after
+    /// [`MAX_ROUNDS`] iterations that merged blocks, which leaves the remaining duplicates.
     ///
     /// `local_snapshots` are the block-local snapshots computed by `block_analysis_local`
     /// (before the global fixpoint). After merging, the canonical block's snapshots are
@@ -54,7 +61,11 @@ impl<'a> Bytecode<'a> {
     pub(crate) fn dedup_blocks(&mut self, local_snapshots: &Snapshots) {
         let mut key_to_blocks = HashMap::<DedupKey, SmallVec<[Block; 4]>>::default();
         let mut total_deduped = 0usize;
-        loop {
+        for round in 0.. {
+            if round == MAX_ROUNDS {
+                debug!(rounds = round, "stopped at the round limit");
+                break;
+            }
             key_to_blocks.clear();
             let deduped = self.dedup_blocks_once(&mut key_to_blocks, local_snapshots);
             total_deduped += deduped;
@@ -224,7 +235,7 @@ fn block_fingerprint(insts: &IndexVec<Inst, InstData>, block: &BlockData) -> Sma
 mod tests {
     use crate::bytecode::{
         AnalysisConfig, InstFlags,
-        passes::block_analysis::tests::{analyze_asm_with, fixture_entry_code},
+        passes::block_analysis::tests::{analyze_asm_with, analyze_code_with, fixture_entry_code},
     };
     use evm2::interpreter::op;
 
@@ -896,5 +907,39 @@ mod tests {
             bytecode.const_output(add_inst).is_none(),
             "canonical ADD should have no const_output after dedup (was stale)",
         );
+    }
+
+    /// Two identical chains of `depth` blocks behind a `JUMPI`. Each block jumps to the next
+    /// with a return address that it computes on the stack, and both chains end in
+    /// `JUMPDEST STOP`.
+    fn identical_chains(depth: usize) -> Vec<u8> {
+        let entry_b = 13;
+        let chain_a = entry_b + 8;
+        let chain_b = chain_a + 7 * depth + 2;
+        let push2 = |pc: usize| [op::PUSH2, (pc >> 8) as u8, pc as u8];
+        let mut code = vec![op::CALLDATASIZE, op::CALLVALUE];
+        code.extend(push2(entry_b));
+        code.push(op::JUMPI);
+        for start in [chain_a, chain_b] {
+            if start == chain_b {
+                code.push(op::JUMPDEST);
+            }
+            code.extend(push2(start + 7));
+            code.extend(push2(start));
+            code.push(op::JUMP);
+        }
+        for _ in [chain_a, chain_b] {
+            for _ in 0..depth {
+                code.extend([op::JUMPDEST, op::DUP1, op::PUSH1, 7, op::ADD, op::SWAP1, op::JUMP]);
+            }
+            code.extend([op::JUMPDEST, op::STOP]);
+        }
+        code
+    }
+
+    #[test]
+    fn dedup_stops_after_max_rounds() {
+        let bytecode = analyze_code_with(identical_chains(100), AnalysisConfig::DEDUP);
+        assert_eq!(bytecode.redirects.len(), super::MAX_ROUNDS);
     }
 }

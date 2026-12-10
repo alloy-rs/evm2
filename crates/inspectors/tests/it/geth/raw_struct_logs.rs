@@ -249,7 +249,7 @@ fn raw_struct_logs_match_typed_struct_logs_of_roots() {
     let halting = [vec![op::PUSH1, 1, op::PUSH1, 2, op::SSTORE], vec![op::INVALID]].concat();
     let trace = assert_modes_match(&db_with(halting), SpecId::OSAKA, &call_contract(), true);
     assert_eq!(trace["failed"], true);
-    assert_eq!(logs_of(&trace, "INVALID")[0]["error"], "Some(InvalidFEOpcode)");
+    assert_eq!(logs_of(&trace, "INVALID")[0]["error"], "invalid opcode: INVALID");
 
     // A root without code runs no step.
     let trace = assert_modes_match(&db_with(Vec::new()), SpecId::OSAKA, &call_contract(), true);
@@ -931,7 +931,7 @@ fn call_stopped_after_its_child_has_zero_sentry_cost() {
     assert_eq!(raw, run(StructLogMode::Typed));
     let call = logs_of(&raw, "CALL")[0];
     assert_eq!(call["gasCost"], 0);
-    assert_eq!(call["error"], "Some(ReentrancySentryOOG)");
+    assert_eq!(call["error"], "out of gas: not enough gas for reentrancy sentry");
 }
 
 #[test]
