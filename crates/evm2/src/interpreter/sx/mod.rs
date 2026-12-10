@@ -67,6 +67,14 @@ macro_rules! for_each_pattern {
     };
 }
 
+macro_rules! count {
+    ($($i:literal)*) => { 0 $(+ { let _ = $i; 1 })* };
+}
+
+// A pattern missing from the list would never get its instruction, and the matcher keeps the
+// patterns that apply in a `u128`.
+const _: () = assert!(for_each_pattern!(count) == PATTERNS.len() && PATTERNS.len() <= 128);
+
 /// Configuration `C` with the superinstructions that apply to it.
 pub(crate) struct SxConfig<C>(PhantomData<fn() -> C>);
 
@@ -392,11 +400,17 @@ const fn plan(sx: Sx) -> Plan {
 
 /// Reads the `n`-byte big-endian immediate at `p`. Code is padded past its end, so reading up to
 /// 32 bytes past an instruction stays in bounds.
+///
+/// # Safety
+///
+/// `p` must point into code that is padded by at least 32 bytes past the instruction, and `n`
+/// must be at most 32.
 #[inline(always)]
 unsafe fn immediate(p: *const u8, n: usize) -> Word {
     if n == 0 {
         return Word::ZERO;
     }
+    // SAFETY: The caller keeps 8 bytes from `p` in the padded code.
     let be = |p: *const u8| u64::from_be_bytes(unsafe { p.cast::<[u8; 8]>().read_unaligned() });
     if n <= 8 {
         return Word::from(be(p) >> (8 * (8 - n)));
@@ -405,6 +419,7 @@ unsafe fn immediate(p: *const u8, n: usize) -> Word {
     let mut rest = n;
     let mut i = 0;
     while rest >= 8 {
+        // SAFETY: `rest - 8` is below `n`, so the 8 bytes from there end within the padding.
         limbs[i] = be(unsafe { p.add(rest - 8) });
         rest -= 8;
         i += 1;
@@ -442,6 +457,7 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     let height = *stack_len;
     debug_assert!(height >= input && height + growth <= STACK_LIMIT);
     // The stack slots the sequence reads and writes, from `input` deep.
+    // SAFETY: The stack holds `input` words.
     let window = unsafe { base.add(height - input) };
     let code = pc.as_ptr();
     let mut v = [Word::ZERO; VALS];
