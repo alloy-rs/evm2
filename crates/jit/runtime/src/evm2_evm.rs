@@ -138,40 +138,46 @@ fn request_program<T: EvmTypesHost>(
     {
         return None;
     }
-    if tier.compile_state() == CompileState::Failed {
+    let program = ask(backend, bytecode, tier, spec_id, interpreter);
+    if program.is_none() {
         backend.count_interpreter_fallback();
+    }
+    program
+}
+
+/// Returns the program of a hot bytecode if the backend has it, and otherwise asks the backend for
+/// it, or waits for it in blocking mode.
+fn ask<T: EvmTypesHost>(
+    backend: &JitBackend,
+    bytecode: &Bytecode,
+    tier: &BytecodeTier,
+    spec_id: SpecId,
+    interpreter: &Interpreter<'_, '_, T>,
+) -> Option<Arc<CompiledProgram>> {
+    if tier.compile_state() == CompileState::Failed {
         return None;
     }
     // Compiled code cannot run this frame, such as one with more gas than a compiled program holds,
     // so the bytecode is not compiled for it.
     if !can_run_compiled(interpreter) {
-        backend.count_interpreter_fallback();
-        return None;
-    }
-    // The runtime may have a tighter limit than the host's.
-    if !backend.tier_config().compile_fits(len) {
-        tier.set_compile_state(CompileState::Failed);
-        backend.count_interpreter_fallback();
         return None;
     }
     let key = RuntimeCacheKey { code_hash: interpreter.original_bytecode_hash(), spec_id };
-    let blocking = backend.blocking();
     let mut status = backend.status(&key);
     // A frame that waits joins the compilation that is under way. If it ends without a program that
     // failed, the bytecode does not ask again. One that timed out or was dropped for a full queue
     // left nothing to run for this frame only, and the next one asks again.
-    if blocking && matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
+    if backend.blocking() && matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
         if let Err(error) = backend.compile_jit_sync(key, bytecode.original_bytes()) {
             warn!(code_hash = %key.code_hash, %error, "blocking compilation did not complete");
         }
         status = backend.status(&key);
         if matches!(status, CompileStatus::Pending | CompileStatus::Absent) {
             tier.set_compile_state(CompileState::Idle);
-            backend.count_interpreter_fallback();
             return None;
         }
     }
-    let program = match status {
+    match status {
         CompileStatus::Ready(program) => {
             tier.set_compile_state(CompileState::Idle);
             Some(program)
@@ -196,11 +202,7 @@ fn request_program<T: EvmTypesHost>(
             }
             None
         }
-    };
-    if program.is_none() {
-        backend.count_interpreter_fallback();
     }
-    program
 }
 
 /// Stores `program` as the compiled code of the bytecode that `tier` belongs to.
