@@ -655,18 +655,6 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.finish_run(stop)
     }
 
-    /// Runs the backend's plain dispatch loop until the frame stops or an inspector changes steps.
-    #[inline(always)]
-    fn run_without_steps(&mut self) -> InstrStop {
-        // SAFETY: `prepare_run` installed the host and the config of this frame's message.
-        let config = unsafe { self.execution_config_detached() };
-        core::cfg_select! {
-            // SAFETY: The frame is prepared and does not require opcode step hooks.
-            dispatch_match => unsafe { (config.match_loop)(self) },
-            _ => dispatch::run(self, config.instructions),
-        }
-    }
-
     /// Runs the frame for its inspector's config, and again for the new config each time a child
     /// message changes it. A config without step hooks runs the match loop, if the backend has
     /// one, and any other config runs a table.
@@ -701,6 +689,18 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             cold_path();
             self.result = Ok(());
             self.reload = false;
+        }
+    }
+
+    /// Runs the backend's plain dispatch loop until the frame stops or an inspector changes steps.
+    #[inline(always)]
+    fn run_without_steps(&mut self) -> InstrStop {
+        // SAFETY: `prepare_run` installed the host and the config of this frame's message.
+        let config = unsafe { self.execution_config_detached() };
+        core::cfg_select! {
+            // SAFETY: The frame is prepared and does not require opcode step hooks.
+            dispatch_match => unsafe { (config.match_loop)(self) },
+            _ => dispatch::run(self, config.instructions),
         }
     }
 
