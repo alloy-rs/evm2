@@ -375,17 +375,13 @@ impl BackendState {
             CompilationKind::Jit => "jit",
             CompilationKind::Aot => "aot",
         };
-        let opt_level = match kind {
-            CompilationKind::Jit => self.tuning.jit_opt_level,
-            CompilationKind::Aot => self.tuning.aot_opt_level,
-        };
         let symbol = format!("{prefix}_{:x}_{:?}", key.code_hash, key.spec_id);
         let job = CompileJob {
             kind,
             key,
             bytecode,
             symbol_name: symbol,
-            opt_level,
+            opt_level: self.tuning.opt_level,
             sync_notifier,
             generation: self.generation,
         };
@@ -888,7 +884,7 @@ impl BackendState {
 
     /// Returns the full key under which this backend persists and probes AOT artifacts.
     const fn artifact_key(&self, key: RuntimeCacheKey) -> ArtifactKey {
-        ArtifactKey::llvm(key, self.tuning.aot_opt_level, self.config_hash)
+        ArtifactKey::llvm(key, self.tuning.opt_level, self.config_hash)
     }
 }
 

@@ -646,11 +646,7 @@ impl CompilerProfile {
             resolver: config.host.resolver.map(|resolver| resolver as usize),
             symbol_suffix: config.host.symbol_suffix,
             opcode_view: config.host.opcodes.as_ref().map(|opcodes| opcodes.view.clone()),
-            opt_level: if target.is_aot_backend() {
-                config.tuning.aot_opt_level
-            } else {
-                config.tuning.jit_opt_level
-            },
+            opt_level: config.tuning.opt_level,
             gas_params: config.gas_params,
             debug_assertions: config.debug_assertions,
             single_error: config.single_error,
@@ -674,11 +670,7 @@ pub(super) fn create_compiler(
 ) -> Result<EvmCompiler<EvmLlvmBackend>, String> {
     let backend = EvmLlvmBackend::new(aot).map_err(|e| e.to_string())?;
     let mut compiler = EvmCompiler::new(backend);
-    compiler.set_opt_level(if aot {
-        config.tuning.aot_opt_level
-    } else {
-        config.tuning.jit_opt_level
-    });
+    compiler.set_opt_level(config.tuning.opt_level);
     compiler.set_debug_assertions(config.debug_assertions);
     compiler.set_single_error(config.single_error);
     compiler.set_dedup(!config.no_dedup);

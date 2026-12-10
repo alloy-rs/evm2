@@ -333,8 +333,7 @@ impl BackendConfig {
             tuning: Tuning {
                 jit_helper_memory_limit_bytes: config.helper_memory_limit_bytes,
                 jit_helper_cpu_count: config.helper_cpu_count,
-                jit_opt_level: config.opt_level,
-                aot_opt_level: config.opt_level,
+                opt_level: config.opt_level,
                 ..Default::default()
             },
             dump_dir: config.dump_dir,
@@ -419,11 +418,8 @@ pub(crate) struct Tuning {
     /// Maximum CPU count for the out-of-process JIT helper. `0` is no limit.
     pub(crate) jit_helper_cpu_count: usize,
 
-    /// Optimization level for JIT compilation.
-    pub(crate) jit_opt_level: OptimizationLevel,
-
-    /// Optimization level for AOT compilation.
-    pub(crate) aot_opt_level: OptimizationLevel,
+    /// Optimization level of compilation.
+    pub(crate) opt_level: OptimizationLevel,
 
     /// Number of compilations before recycling the compiler to reclaim accumulated memory. `0` is
     /// never.
@@ -437,8 +433,7 @@ impl Default for Tuning {
             shutdown_timeout: Duration::from_secs(5),
             jit_helper_memory_limit_bytes: 0,
             jit_helper_cpu_count: 0,
-            jit_opt_level: OptimizationLevel::default(),
-            aot_opt_level: OptimizationLevel::default(),
+            opt_level: OptimizationLevel::default(),
             compiler_recycle_threshold: 1000,
         }
     }

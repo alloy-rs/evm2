@@ -702,7 +702,7 @@ impl JitBackend {
 
         for (artifact_key, stored) in artifacts {
             let key = artifact_key.runtime;
-            let expected = ArtifactKey::llvm(key, config.tuning.aot_opt_level, config_hash);
+            let expected = ArtifactKey::llvm(key, config.tuning.opt_level, config_hash);
             if artifact_key != expected || stored.manifest.artifact_key != artifact_key {
                 debug!(
                     ?artifact_key,
