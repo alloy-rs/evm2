@@ -655,9 +655,9 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.finish_run(stop)
     }
 
-    /// Runs the frame for its inspector's config, and again for the new config each time a child
-    /// message changes it. A config without step hooks runs the match loop, if the backend has
-    /// one, and any other config runs a table.
+    /// Runs the frame on the loop for the inspector's current step set, and again after each
+    /// reload, which a child message can cause by changing the set. An empty set runs
+    /// [`Self::run_without_steps`], any other set a table.
     ///
     /// Only `self` is live across the dispatch call, which recurses once per nested frame.
     #[inline(always)]
@@ -711,7 +711,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         dispatch::run(self, instructions)
     }
 
-    /// Returns the plain table. The dispatch loop invokes the configured step hooks.
+    /// Returns the table for a nonempty step set. Without tco that is the plain table, and the
+    /// dispatch loop calls the step hooks.
     #[cfg(not(tco))]
     #[inline]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {
@@ -719,8 +720,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         unsafe { self.execution_config_detached().instructions }
     }
 
-    /// Selects the table for a nonempty step set. Keep the sparse table temporaries out of the
-    /// recursive dispatch frame.
+    /// Returns the table for the nonempty step set in `self.steps`. Not inlined, so that its
+    /// temporaries stay out of the frame of `run_inspected`.
     #[cfg(tco)]
     #[inline(never)]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {

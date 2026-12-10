@@ -1016,7 +1016,8 @@ fn reverted_create_reports_gas_and_revert_data() {
     }
 }
 
-/// The call depth limit nests 1025 frames, which needs more than the default test thread stack.
+/// The call depth limit nests 1025 frames, which needs about 2.1 MiB of stack with the match
+/// backend, more than the default test thread has.
 #[test]
 fn failed_frames_use_parity_labels() {
     std::thread::Builder::new()
