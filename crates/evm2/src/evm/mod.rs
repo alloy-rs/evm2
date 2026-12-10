@@ -466,19 +466,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     fn refresh_runner_support(&mut self) {
         self.runner_supported = None;
-        let supported = self
-            .interpreter_runner
-            .as_ref()
-            .is_some_and(|runner| runner.supports(&self.execution_config));
-        self.runner_supported = Some(supported);
-        match self.interpreter_runner.as_ref().and_then(|runner| runner.tier_config()) {
-            // Frames of an unsupported config never run compiled code, so they should not ask for
-            // it.
+        let tier = self.interpreter_runner.as_ref().and_then(|runner| runner.tier_config());
+        // The runner judges the config with its own tier config, which replaces the one of the
+        // execution config until the runner goes.
+        match tier {
             Some(tier) => {
                 self.config_tier.get_or_insert(*self.execution_config.tier_config());
-                let config = TierConfig { compile: tier.compile && supported, ..tier };
                 self.execution_config.tier =
-                    Policy::new(config, self.execution_config.opcode_config());
+                    Policy::new(tier, self.execution_config.opcode_config());
             }
             None => {
                 if let Some(own) = self.config_tier.take() {
@@ -487,6 +482,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 }
             }
         }
+        let supported = self
+            .interpreter_runner
+            .as_ref()
+            .is_some_and(|runner| runner.supports(&self.execution_config));
+        // Frames of an unsupported config never run compiled code, so they should not ask for it.
+        if let Some(tier) = tier.filter(|tier| tier.compile && !supported) {
+            let config = TierConfig { compile: false, ..tier };
+            self.execution_config.tier = Policy::new(config, self.execution_config.opcode_config());
+        }
+        self.runner_supported = Some(supported);
     }
 
     #[inline]
@@ -3919,6 +3924,42 @@ mod tests {
         fn tier_config(&self) -> Option<TierConfig> {
             Some(TierConfig::eager())
         }
+    }
+
+    /// A runner that supports only configs that carry its tier config.
+    #[derive(Debug)]
+    struct TierBoundRunner;
+
+    impl InterpreterRunner<BaseEvmTypes> for TierBoundRunner {
+        fn run<'frame, 'host>(
+            &self,
+            _interpreter: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+            _host: &mut Evm<'host, BaseEvmTypes>,
+        ) -> Option<InstrStop> {
+            None
+        }
+
+        fn supports(&self, config: &ExecutionConfig<BaseEvmTypes>) -> bool {
+            config.tier_config() == &TierConfig::eager()
+        }
+
+        fn tier_config(&self) -> Option<TierConfig> {
+            Some(TierConfig::eager())
+        }
+    }
+
+    #[test]
+    fn interpreter_runner_judges_the_config_with_its_tier_config() {
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_interpreter_runner(TierBoundRunner);
+        assert_eq!(evm.runner_supported, Some(true));
+        assert_eq!(evm.execution_config.tier_config(), &TierConfig::eager());
     }
 
     #[test]
