@@ -490,7 +490,7 @@ where
     F: EvmConfigSelector<T>,
 {
     const TABLE: &'static SxTable<T> = &sx_table::<T, F::Config<SPEC_ID, CUSTOM_SPEC_ID>>(
-        &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[SPEC_ID as usize],
+        SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[SPEC_ID as usize],
     );
     const SX: Option<&'static SxTable<T>> =
         if Self::TABLE.matcher.is_active() { Some(Self::TABLE) } else { None };
