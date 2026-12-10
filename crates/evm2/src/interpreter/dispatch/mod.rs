@@ -200,141 +200,95 @@ macro_rules! selector_spec_tables {
 
 crate::for_each_spec!([] selector_spec_tables);
 
-/// Returns the match loop of each spec of selector `F`, one per spec.
+/// A config as it is, for the match loops without superinstructions.
 #[cfg(dispatch_match)]
-const fn make_selector_match_loops<T, F, const CUSTOM_SPEC_ID: u32>()
--> [MatchLoop<T>; crate::SpecId::COUNT]
-where
-    T: EvmTypesHost,
-    F: EvmConfigSelector<T>,
-{
-    macro_rules! make_selector_match_loops {
-        ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
-            [$(
-                imp::loops::$name::run::<T, F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>>
-                    as MatchLoop<T>,
-            )*]
-        };
-    }
+type Plain<C> = C;
 
-    crate::for_each_spec!([] make_selector_match_loops)
-}
-
-/// Returns the match loop with superinstructions of each spec of selector `F`.
+/// Defines a function that returns the match loop of each spec of selector `F`, with each config
+/// wrapped in `$wrap`.
 #[cfg(dispatch_match)]
-const fn make_selector_sx_match_loops<T, F, const CUSTOM_SPEC_ID: u32>()
--> [MatchLoop<T>; crate::SpecId::COUNT]
-where
-    T: EvmTypesHost,
-    F: EvmConfigSelector<T>,
-{
-    macro_rules! make_selector_sx_match_loops {
-        ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
+macro_rules! make_selector_loops {
+    ([$wrap:ident, $make:ident] $($spec:ident $name:ident,)*) => {
+        /// Returns the match loop of each spec of selector `F`, one per spec.
+        const fn $make<T, F, const CUSTOM_SPEC_ID: u32>() -> [MatchLoop<T>; crate::SpecId::COUNT]
+        where
+            T: EvmTypesHost,
+            F: EvmConfigSelector<T>,
+        {
             [$(
                 imp::loops::$name::run::<
                     T,
-                    SxConfig<F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>>,
+                    $wrap<F::Config<{ crate::SpecId::$spec as u32 }, CUSTOM_SPEC_ID>>,
                 > as MatchLoop<T>,
             )*]
-        };
-    }
-
-    crate::for_each_spec!([] make_selector_sx_match_loops)
+        }
+    };
 }
 
-/// The match loops of the base configs for [`BaseEvmTypes`].
+#[cfg(dispatch_match)]
+crate::for_each_spec!([Plain, make_selector_match_loops] make_selector_loops);
+
+#[cfg(dispatch_match)]
+crate::for_each_spec!([SxConfig, make_selector_sx_match_loops] make_selector_loops);
+
+/// Defines the match loops of the base configs for [`BaseEvmTypes`], with each config wrapped in
+/// `$wrap`.
 ///
-/// The loops are instantiated here, inside non-generic functions, so that the crates that use the
-/// base types link to these copies instead of instantiating the loops themselves. The functions
-/// need not be public: the `evm2-cli` binary holds no copy of the loops with either visibility.
+/// The loops are instantiated inside non-generic functions, so that the crates that use the base
+/// types link to these copies instead of instantiating the loops themselves. The functions need not
+/// be public: the `evm2-cli` binary holds no copy of the loops with either visibility.
+#[cfg(dispatch_match)]
+macro_rules! base_loops {
+    ([$wrap:ident] $($spec:ident $name:ident,)*) => {
+        $(
+            /// Runs a frame without opcode step hooks to its stop or config reload.
+            ///
+            /// # Safety
+            ///
+            /// The interpreter must be prepared for a run, with its host and bytecode set, and
+            /// its message must use this spec.
+            #[inline(never)]
+            pub(crate) unsafe fn $name(
+                interpreter: &mut Interpreter<'_, '_, BaseEvmTypes>,
+            ) -> InstrStop {
+                // A spec that shares its predecessor's loop never uses its own.
+                if const { shares_loop(crate::SpecId::$spec as usize) } {
+                    unreachable!()
+                }
+                // SAFETY: The caller upholds the contract of this function.
+                unsafe {
+                    imp::loops::$name::run::<
+                        BaseEvmTypes,
+                        $wrap<BaseEvmConfig<{ crate::SpecId::$spec as u32 }>>,
+                    >(interpreter)
+                }
+            }
+        )*
+
+        /// Returns the loop of each base spec.
+        pub(crate) const fn all() -> [MatchLoop<BaseEvmTypes>; crate::SpecId::COUNT] {
+            share_equal_loops(
+                SelectorOpcodeConfig::<BaseEvmTypes, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG,
+                [$($name as MatchLoop<BaseEvmTypes>,)*],
+            )
+        }
+    };
+}
+
+/// The match loops of the base configs.
 #[cfg(dispatch_match)]
 pub(crate) mod base_match_loops {
     use super::*;
 
-    macro_rules! base_match_loops {
-        ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
-            $(
-                /// Runs a frame without opcode step hooks to its stop or config reload.
-                ///
-                /// # Safety
-                ///
-                /// The interpreter must be prepared for a run, with its host and bytecode set, and
-                /// its message must use this spec.
-                #[inline(never)]
-                pub(crate) unsafe fn $name(
-                    interpreter: &mut Interpreter<'_, '_, BaseEvmTypes>,
-                ) -> InstrStop {
-                    // A spec that shares its predecessor's loop never uses its own.
-                    if const { shares_loop(crate::SpecId::$spec as usize) } {
-                        unreachable!()
-                    }
-                    // SAFETY: The caller upholds the contract of this function.
-                    unsafe {
-                        imp::loops::$name::run::<
-                            BaseEvmTypes,
-                            BaseEvmConfig<{ crate::SpecId::$spec as u32 }>,
-                        >(interpreter)
-                    }
-                }
-            )*
-
-            /// Returns the loop of each base spec.
-            pub(crate) const fn all() -> [MatchLoop<BaseEvmTypes>; crate::SpecId::COUNT] {
-                share_equal_loops(
-                    SelectorOpcodeConfig::<BaseEvmTypes, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG,
-                    [$($name as MatchLoop<BaseEvmTypes>,)*],
-                )
-            }
-        };
-    }
-
-    crate::for_each_spec!([] base_match_loops);
+    crate::for_each_spec!([Plain] base_loops);
 }
 
-/// The match loops with superinstructions of the base configs for [`BaseEvmTypes`], instantiated
-/// here for the reason of [`base_match_loops`].
+/// The match loops with superinstructions of the base configs.
 #[cfg(dispatch_match)]
 pub(crate) mod base_sx_match_loops {
     use super::*;
 
-    macro_rules! base_sx_match_loops {
-        ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
-            $(
-                /// Runs a frame without an inspector to its stop.
-                ///
-                /// # Safety
-                ///
-                /// The interpreter must be prepared for a run, with its host and bytecode set, and
-                /// its message must use this spec.
-                #[inline(never)]
-                pub(crate) unsafe fn $name(
-                    interpreter: &mut Interpreter<'_, '_, BaseEvmTypes>,
-                ) -> InstrStop {
-                    // A spec that shares its predecessor's loop never uses its own.
-                    if const { shares_loop(crate::SpecId::$spec as usize) } {
-                        unreachable!()
-                    }
-                    // SAFETY: The caller upholds the contract of this function.
-                    unsafe {
-                        imp::loops::$name::run::<
-                            BaseEvmTypes,
-                            SxConfig<BaseEvmConfig<{ crate::SpecId::$spec as u32 }>>,
-                        >(interpreter)
-                    }
-                }
-            )*
-
-            /// Returns the loop with superinstructions of each base spec.
-            pub(crate) const fn all() -> [MatchLoop<BaseEvmTypes>; crate::SpecId::COUNT] {
-                share_equal_loops(
-                    SelectorOpcodeConfig::<BaseEvmTypes, BaseEvmConfigSelector, { u32::MAX }>::OPCODE_CONFIG,
-                    [$($name as MatchLoop<BaseEvmTypes>,)*],
-                )
-            }
-        };
-    }
-
-    crate::for_each_spec!([] base_sx_match_loops);
+    crate::for_each_spec!([SxConfig] base_loops);
 }
 
 /// Returns whether the base spec `i` shares the loop of spec `i - 1`.
