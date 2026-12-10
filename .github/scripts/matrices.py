@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import json
+import os
 
 
 # A runner target.
@@ -170,11 +171,15 @@ targets = [
     # t_macos_arm,
     # t_linux_arm,
     # t_windows,
+    # t_linux_i686,
+    # t_linux_armv7,
+]
+
+# Targets that run only on pushes to main.
+push_targets = [
     t_wasm_unknown,
     t_wasm_wasi,
     t_wasm_wasi_tail,
-    # t_linux_i686,
-    # t_linux_armv7,
 ]
 
 config = [
@@ -188,7 +193,10 @@ config = [
 
 def main():
     expanded = []
-    for target in targets:
+    selected = targets
+    if os.environ.get("GITHUB_EVENT_NAME") == "push":
+        selected = targets + push_targets
+    for target in selected:
         for case in target_cases(target):
             flags = target.flags if target.tier == 2 else case.flags
             obj = Expanded(
