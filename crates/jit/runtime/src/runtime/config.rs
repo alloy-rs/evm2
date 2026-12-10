@@ -361,9 +361,23 @@ pub struct RuntimeTuning {
     ///
     /// Defaults to `1000`.
     pub compiler_recycle_threshold: usize,
+
+    #[cfg(test)]
+    pub(crate) native_mapping_watermarks: Option<(usize, usize)>,
 }
 
 impl RuntimeTuning {
+    pub(crate) const fn native_mapping_watermarks(&self) -> Option<(usize, usize)> {
+        #[cfg(test)]
+        {
+            self.native_mapping_watermarks
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
     /// Returns whether `bytecode` is eligible for JIT/AOT compilation.
     #[inline]
     pub const fn should_compile(&self, bytecode: &[u8]) -> bool {
@@ -402,6 +416,8 @@ impl Default for RuntimeTuning {
             idle_evict_duration: Some(Duration::from_secs(600)),
             eviction_sweep_interval: Duration::from_secs(60),
             compiler_recycle_threshold: 1000,
+            #[cfg(test)]
+            native_mapping_watermarks: None,
         }
     }
 }
