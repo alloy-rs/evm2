@@ -12,7 +12,7 @@ use analysis::pad_legacy;
 use core::{cmp::Ordering, fmt, hash};
 use thiserror::Error;
 
-mod analysis;
+pub(crate) mod analysis;
 mod jump_table;
 
 #[cfg(feature = "serde")]

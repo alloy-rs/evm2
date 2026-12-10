@@ -29,11 +29,11 @@ const END_OFFSETS16: __m128i =
 const LANES16X2: __m256i = unsafe { core::mem::transmute(lanes::<32>(16, BIAS as u8)) };
 const END_OFFSETS16X2: __m256i =
     unsafe { core::mem::transmute(lanes::<32>(16, (BIAS as u8).wrapping_sub(END_OFFSET))) };
-const LANES64: __m512i = unsafe { core::mem::transmute(lanes::<64>(64, 0)) };
-const END_OFFSETS64: __m512i =
+pub(crate) const LANES64: __m512i = unsafe { core::mem::transmute(lanes::<64>(64, 0)) };
+pub(crate) const END_OFFSETS64: __m512i =
     unsafe { core::mem::transmute(lanes::<64>(64, 0u8.wrapping_sub(END_OFFSET))) };
 /// Second table of `vpermt2b`, which keeps offsets past the block.
-const EXITS64: __m512i = unsafe { core::mem::transmute(lanes::<64>(64, 64)) };
+pub(crate) const EXITS64: __m512i = unsafe { core::mem::transmute(lanes::<64>(64, 64)) };
 
 pub(super) fn analyze(code: &[u8], table: &mut [u8]) -> usize {
     // SAFETY: the required target features are available.
@@ -302,7 +302,7 @@ impl Entry for __m512i {
 /// Returns the successor maps of `ops` for 1, 2, 4, ..., 64 instructions.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-fn successors64(ops: __m512i) -> [__m512i; 7] {
+pub(crate) fn successors64(ops: __m512i) -> [__m512i; 7] {
     let mut n = [_mm512_add_epi8(_mm512_max_epi8(ops, _mm512_set1_epi8(PUSHX)), END_OFFSETS64); 7];
     for i in 1..7 {
         n[i] = _mm512_permutex2var_epi8(n[i - 1], n[i - 1], EXITS64);
@@ -313,7 +313,7 @@ fn successors64(ops: __m512i) -> [__m512i; 7] {
 /// Returns the lanes of the block with successor maps `n` that start an instruction.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-fn starts64(n: &[__m512i; 7], entry: __m512i) -> u64 {
+pub(crate) fn starts64(n: &[__m512i; 7], entry: __m512i) -> u64 {
     let mut position = entry;
     for i in (1..6).rev() {
         position = descend64(n[i], position);
@@ -327,7 +327,7 @@ fn starts64(n: &[__m512i; 7], entry: __m512i) -> u64 {
 /// Returns the entry of the next block, given the entry of the block with successor maps `n`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-fn next_entry64(n: &[__m512i; 7], entry: __m512i) -> __m512i {
+pub(crate) fn next_entry64(n: &[__m512i; 7], entry: __m512i) -> __m512i {
     _mm512_sub_epi8(_mm512_permutexvar_epi8(entry, n[6]), _mm512_set1_epi8(64))
 }
 
