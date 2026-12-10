@@ -250,6 +250,9 @@ pub struct Evm<'a, T: EvmTypesHost> {
     /// `None` invalidates the cached verdict until the next frame.
     #[derive_where(skip)]
     runner_supported: Option<bool>,
+    /// The tier config of the execution config, while the one of the runner replaces it.
+    #[derive_where(skip)]
+    config_tier: Option<TierConfig>,
     /// The currently running interpreter frame, if any.
     ///
     /// This is passed to the inspector call and create hooks as the parent frame.
@@ -396,6 +399,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             initial_call_depth: 0,
             interpreter_runner: None,
             runner_supported: Some(false),
+            config_tier: None,
             current_frame: None,
             suspended_frames: 0,
             frames_entered: 0,
@@ -467,11 +471,21 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             .as_ref()
             .is_some_and(|runner| runner.supports(&self.execution_config));
         self.runner_supported = Some(supported);
-        // Frames of an unsupported config never run compiled code, so they should not ask for it.
-        if let Some(tier) = self.interpreter_runner.as_ref().and_then(|runner| runner.tier_config())
-        {
-            let config = TierConfig { compile: tier.compile && supported, ..tier };
-            self.execution_config.tier = Policy::new(config, self.execution_config.opcode_config());
+        match self.interpreter_runner.as_ref().and_then(|runner| runner.tier_config()) {
+            // Frames of an unsupported config never run compiled code, so they should not ask for
+            // it.
+            Some(tier) => {
+                self.config_tier.get_or_insert(*self.execution_config.tier_config());
+                let config = TierConfig { compile: tier.compile && supported, ..tier };
+                self.execution_config.tier =
+                    Policy::new(config, self.execution_config.opcode_config());
+            }
+            None => {
+                if let Some(own) = self.config_tier.take() {
+                    self.execution_config.tier =
+                        Policy::new(own, self.execution_config.opcode_config());
+                }
+            }
         }
     }
 
@@ -661,6 +675,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.set_block(block);
         self.features = execution_config.version().features;
         self.execution_config = execution_config;
+        self.config_tier = None;
         self.refresh_runner_support();
     }
 
@@ -675,6 +690,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.spec_id = spec_id;
         self.features = execution_config.version().features;
         self.execution_config = execution_config;
+        self.config_tier = None;
         // Refresh before the old registry and precompiles drop, so an unwinding destructor
         // cannot leave a stale verdict.
         self.refresh_runner_support();
@@ -1186,9 +1202,25 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// integrator gives it to the runner only, once.
     #[inline]
     pub fn set_interpreter_runner<R: InterpreterRunner<T>>(&mut self, runner: R) {
+        self.set_shared_interpreter_runner(Arc::new(runner));
+    }
+
+    /// Sets the optional shared external interpreter runner.
+    #[inline]
+    pub fn set_shared_interpreter_runner(&mut self, runner: Arc<dyn InterpreterRunner<T>>) {
         self.assert_interpreter_runner_mutable();
-        self.interpreter_runner = Some(Arc::new(runner));
+        self.interpreter_runner = Some(runner);
         self.refresh_runner_support();
+    }
+
+    /// Removes the optional external interpreter runner, and with it the tier config that the
+    /// runner replaced.
+    #[inline]
+    pub fn clear_interpreter_runner(&mut self) -> Option<Arc<dyn InterpreterRunner<T>>> {
+        self.assert_interpreter_runner_mutable();
+        let runner = self.interpreter_runner.take();
+        self.refresh_runner_support();
+        runner
     }
 
     /// Returns the active EVM version.
@@ -3919,6 +3951,12 @@ mod tests {
         );
         assert_eq!(evm.execution_config.tier_config(), &TierConfig::eager());
 
+        // Clearing the runner restores the tier config of the execution config.
+        let runner = evm.clear_interpreter_runner().unwrap();
+        assert_eq!(evm.execution_config.tier_config(), &TierConfig::tempo());
+        evm.set_shared_interpreter_runner(runner);
+        assert_eq!(evm.execution_config.tier_config(), &TierConfig::eager());
+
         // A runner that cannot run the config does not get asked for compiled code.
         evm.set_interpreter_runner(TieredRunner { supports: false });
         assert_eq!(
@@ -3983,13 +4021,13 @@ mod tests {
             );
         };
 
-        evm.set_interpreter_runner(SpecBoundRunner {
+        evm.set_shared_interpreter_runner(Arc::new(SpecBoundRunner {
             spec_id: SpecId::PRAGUE,
             chain_id: Version::new(SpecId::PRAGUE).chain_id,
             gas_params: Version::new(SpecId::PRAGUE).gas_params,
             calls: Arc::clone(&calls),
             support_checks: Arc::clone(&support_checks),
-        });
+        }));
         assert_eq!(run(&mut evm), (InstrStop::Stop, 0));
 
         set_spec(&mut evm, SpecId::PRAGUE);
@@ -4015,6 +4053,10 @@ mod tests {
         );
         assert_eq!(run(&mut evm), (InstrStop::Return, 3));
 
+        let runner = evm.clear_interpreter_runner().unwrap();
+        assert_eq!(run(&mut evm), (InstrStop::Stop, 3));
+
+        evm.set_shared_interpreter_runner(runner);
         assert_eq!(run(&mut evm), (InstrStop::Return, 4));
 
         let checks = support_checks.load(Ordering::Relaxed);
