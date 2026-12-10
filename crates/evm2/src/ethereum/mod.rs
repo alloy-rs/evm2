@@ -614,6 +614,8 @@ pub fn prepare_initial_frame<'a, T: EvmTypes>(
                     // cold premium after the load. The load is skipped when the cold premium is
                     // unaffordable, keeping a cold, unafforded target out of the block access
                     // list.
+                    // Both costs come from the active schedule, as for nested calls, so a custom
+                    // warm cost also moves the cold-load gate.
                     let gas_params = &host.version().gas_params;
                     let warm = gas_params.get(GasId::WarmStorageReadCost);
                     let cold_additional = gas_params.cold_account_additional_cost();
