@@ -155,7 +155,7 @@ fn request_program<T: EvmTypesHost>(
         return None;
     }
     let key = RuntimeCacheKey { code_hash: interpreter.original_bytecode_hash(), spec_id };
-    let blocking = backend.tier_config().is_blocking();
+    let blocking = backend.blocking();
     let mut status = backend.status(&key);
     // A frame that waits joins the compilation that is under way. If it ends without a program that
     // failed, the bytecode does not ask again. One that timed out or was dropped for a full queue
@@ -265,6 +265,8 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for Tier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "llvm")]
+    use crate::runtime::{CompileMode, Limits};
     use alloy_primitives::Bytes;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles, SpecId,
@@ -296,13 +298,19 @@ mod tests {
     const BYTECODE_RET42: &[u8] =
         &[op::PUSH1, 0x42, op::PUSH0, op::MSTORE, op::PUSH1, 0x20, op::PUSH0, op::RETURN];
 
+    /// A backend config that compiles every bytecode at its first frame and waits for it.
+    #[cfg(feature = "llvm")]
+    pub(super) fn eager() -> BackendConfig {
+        BackendConfig {
+            tier: TierConfig::eager(),
+            limits: Limits { compile_mode: CompileMode::Blocking, ..Limits::default() },
+            ..BackendConfig::default()
+        }
+    }
+
     #[cfg(feature = "llvm")]
     pub(super) fn blocking_backend() -> JitBackend {
-        JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
-            ..BackendConfig::default()
-        })
-        .unwrap()
+        JitBackend::from_config(BackendConfig { ..eager() }).unwrap()
     }
 
     /// Runs `code` under `version` over `spec`, returning the stop reason, output, and gas spent.
@@ -316,9 +324,8 @@ mod tests {
         with_jit: bool,
     ) -> (InstrStop, Bytes, u64) {
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..BackendConfig::default()
+            ..eager()
         })
         .unwrap();
         let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
@@ -524,9 +531,8 @@ mod tests {
         assert_eq!(base.stats().interpreter_fallbacks, 1);
 
         let matching = JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..BackendConfig::default()
+            ..eager()
         })
         .unwrap();
         assert!(supports(&matching));
@@ -548,7 +554,7 @@ mod tests {
         version.gas_params.set(GasId::SstoreStatic, 800);
         let custom = exec(SpecId::CANCUN, version);
         let backend = |exec: &ExecutionConfig<BaseEvmTypes>| {
-            let config = RuntimeConfig { tier: TierConfig::eager(), ..Default::default() };
+            let config = RuntimeConfig::eager();
             JitBackend::new(config, exec).unwrap()
         };
         let supports = |backend: &JitBackend, exec: &ExecutionConfig<BaseEvmTypes>| {
@@ -998,9 +1004,8 @@ mod tests {
         let mut version = Version::new(spec);
         version.gas_params.set(GasId::ExpByte, u32::MAX);
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..BackendConfig::default()
+            ..eager()
         })
         .unwrap();
         let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
@@ -1161,8 +1166,11 @@ mod tests {
 
 #[cfg(all(test, feature = "llvm"))]
 mod slot_tests {
-    use super::{tests::blocking_backend, *};
-    use crate::runtime::BackendConfig;
+    use super::{
+        tests::{blocking_backend, eager},
+        *,
+    };
+    use crate::runtime::{BackendConfig, Limits};
     use alloy_primitives::Bytes;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles,
@@ -1170,7 +1178,7 @@ mod slot_tests {
         ethereum::ethereum_tx_registry,
         evm::EmptyDB,
         interpreter::{MessageExt, op},
-        tier::{CompileMode, TierConfig},
+        tier::TierConfig,
     };
     use std::time::{Duration, Instant};
 
@@ -1207,14 +1215,11 @@ mod slot_tests {
         run_interpreter(backend, &mut interpreter, host)
     }
 
-    /// A tier config that asks for the compilation at the first frame, without waiting.
-    const fn background() -> TierConfig {
-        TierConfig { compile_mode: CompileMode::Background, ..TierConfig::eager() }
-    }
-
+    /// A backend that asks for the compilation at the first frame, without waiting.
     fn background_backend() -> JitBackend {
         JitBackend::from_config(BackendConfig {
-            tier: TierConfig { worker_count: 1, ..background() },
+            tier: TierConfig::eager(),
+            limits: Limits { worker_count: 1, ..Limits::default() },
             ..Default::default()
         })
         .unwrap()
@@ -1296,7 +1301,8 @@ mod slot_tests {
     #[test]
     fn code_that_is_cold_or_cannot_compile_is_not_hashed() {
         let backend = background_backend();
-        let limit = TierConfig { compile_max_bytecode_len: RET42.len() as u32 - 1, ..background() };
+        let limit =
+            TierConfig { compile_max_bytecode_len: RET42.len() as u32 - 1, ..TierConfig::eager() };
         for tier in [TierConfig::reth(), limit] {
             let mut host = host(SpecId::CANCUN, tier);
             let message = MessageExt { gas_limit: 1_000_000, code: code(), ..Default::default() };
@@ -1311,7 +1317,7 @@ mod slot_tests {
     #[test]
     fn a_hot_frame_asks_once_runs_the_interpreter_and_a_later_one_fills_the_slot() {
         let backend = background_backend();
-        let mut host = host(SpecId::CANCUN, background());
+        let mut host = host(SpecId::CANCUN, TierConfig::eager());
         let code = code();
 
         assert_eq!(run_frame(&backend, &mut host, &code), None);
@@ -1344,8 +1350,8 @@ mod slot_tests {
     fn a_blocking_request_that_the_backend_drops_is_asked_again() {
         // The pending-job cap drops every request, and the wait ends with nothing to run.
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig { max_pending_jobs: 0, ..TierConfig::eager() },
-            ..Default::default()
+            limits: Limits { max_pending_jobs: 0, ..eager().limits },
+            ..eager()
         })
         .unwrap();
         let mut host = host(SpecId::CANCUN, TierConfig::eager());
@@ -1376,9 +1382,8 @@ mod slot_tests {
         code.extend([op::PUSH0, op::EXP, op::STOP]);
         let code = Bytecode::new_legacy(code.into());
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
             gas_params: Some(version.gas_params),
-            ..Default::default()
+            ..eager()
         })
         .unwrap();
 
@@ -1436,12 +1441,12 @@ mod slot_tests {
     #[test]
     fn running_a_program_stores_the_epoch() {
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig {
+            limits: Limits {
                 eviction_sweep_interval: Duration::from_millis(5),
                 idle_evict: None,
-                ..TierConfig::eager()
+                ..eager().limits
             },
-            ..Default::default()
+            ..eager()
         })
         .unwrap();
         let mut host = host(SpecId::CANCUN, TierConfig::eager());
@@ -1470,7 +1475,10 @@ mod slot_tests {
 
 #[cfg(all(test, feature = "llvm"))]
 mod custom_host_tests {
-    use super::{tests::blocking_backend, *};
+    use super::{
+        tests::{blocking_backend, eager},
+        *,
+    };
     use crate::runtime::{BackendConfig, HostConfig};
     use alloy_primitives::{Address, B256, Bytes, U256};
     use evm2::{
@@ -1505,10 +1513,9 @@ mod custom_host_tests {
     #[test]
     fn custom_layout_matches_interpreter_and_rejects_wrong_backend() {
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
             single_error: false,
             host: HostConfig::for_types::<CustomTypes>(),
-            ..Default::default()
+            ..eager()
         })
         .unwrap();
         let mut host = Evm::<CustomTypes>::new(
@@ -1708,10 +1715,9 @@ mod custom_host_tests {
     ) {
         let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).try_init();
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
             single_error: false,
             host: host_config,
-            ..Default::default()
+            ..eager()
         })
         .unwrap();
         let new_host = || {
@@ -1744,10 +1750,9 @@ mod custom_host_tests {
         code: &'static [u8],
     ) -> Result<MessageResult<TableTypes>, ExecutionError> {
         let backend = JitBackend::from_config(BackendConfig {
-            tier: TierConfig::eager(),
             single_error: false,
             host: host_config,
-            ..Default::default()
+            ..eager()
         })
         .unwrap();
         let mut host = Evm::<TableTypes>::new(

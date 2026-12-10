@@ -47,7 +47,7 @@ Without the JIT, the interpreter and superinstructions need only `ExecutionConfi
 
 ## Compiled code
 
-One `evm2::tier::TierConfig` configures the whole path. `evm2` reads its policy fields (`compile`, `entry_cost`, `frame_gas_cap`, `compile_threshold`, `compile_per_byte`, `compile_max_bytecode_len`) and this crate reads its resource fields (`compile_mode`, `worker_count`, `worker_queue_capacity`, `max_pending_jobs`, `code_cache_bytes`, `idle_evict`, `eviction_sweep_interval`, `compile_timeout`, `sync_compile_timeout`) from `RuntimeConfig::tier`. `TierConfig::reth()` and `TierConfig::tempo()` are presets, and `TierConfig::eager()` compiles every bytecode at its first frame and waits for it, for tests and debugging. With `compile` off, the backend spawns no threads and its runner runs nothing.
+One `RuntimeConfig` configures the whole path. Its `tier` (`evm2::tier::TierConfig`) is the policy that `evm2` reads: `compile`, `entry_cost`, `frame_gas_cap`, the thresholds and the length limit. The EVM applies it when the runner is set. The other fields (`compile_mode`, `worker_count`, `worker_queue_capacity`, `max_pending_jobs`, `code_cache_bytes`, `idle_evict`, `eviction_sweep_interval`, `compile_timeout`, `sync_compile_timeout`) are the compile pool and cache, which this crate reads. `RuntimeConfig::default()` suits `reth`, `RuntimeConfig::tempo()` is the preset for `tempo`, and `RuntimeConfig::eager()` compiles every bytecode at its first frame and waits for it, for tests and debugging. With `compile` off, the backend spawns no threads and its runner runs nothing.
 
 The runner of a frame:
 

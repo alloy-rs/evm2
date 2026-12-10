@@ -224,7 +224,7 @@ impl WorkerPool {
         stats: Arc<RuntimeStats>,
         worker_count: usize,
     ) -> Self {
-        let queue_capacity = worker_count.saturating_mul(config.tier.worker_queue_capacity);
+        let queue_capacity = worker_count.saturating_mul(config.limits.worker_queue_capacity);
         let out_of_process_helper = create_out_of_process_helper(&config, stats);
         let mut threads = Vec::with_capacity(worker_count);
         let pool = (worker_count > 0).then(|| {

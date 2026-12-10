@@ -135,7 +135,7 @@ impl ExecutionResources {
         ExecutionConfig::for_spec_and_version(spec, Version::new(spec)).with_tier(self.tier())
     }
 
-    fn tier(&self) -> TierConfig {
+    const fn tier(&self) -> TierConfig {
         match self.mode {
             ExecutionMode::Interpreter => {
                 TierConfig { superinstructions: false, compile: false, ..TierConfig::reth() }

@@ -3,7 +3,7 @@ use crate::{
     eyre::{self, WrapErr},
     runtime::{
         api::{CompiledProgram, ProgramKind},
-        config::{BackendConfig, CompilationKind, Tuning},
+        config::{BackendConfig, CompilationKind, Limits, Tuning},
         storage::{
             ArtifactKey, ArtifactManifest, ArtifactStore, RuntimeCacheKey, StoredArtifact,
             compile_config_hash,
@@ -241,6 +241,8 @@ struct BackendState {
     tuning: Tuning,
     /// The tier config the runtime was built with.
     tier: TierConfig,
+    /// The compile pool and cache settings.
+    limits: Limits,
     /// Digest of the compile-time configuration, see [`compile_config_hash`].
     config_hash: B256,
     /// Whether requests compile AOT artifacts instead of JIT code.
@@ -288,8 +290,7 @@ impl BackendState {
     ///
     /// A caller that waits on compilation, as in blocking mode, never pauses the helper.
     fn apply_pause(&mut self) {
-        let paused =
-            !self.tier.is_blocking() && self.inner.pause_depth.load(Ordering::Relaxed) != 0;
+        let paused = !self.limits.blocking() && self.inner.pause_depth.load(Ordering::Relaxed) != 0;
         if paused == self.paused {
             return;
         }
@@ -364,7 +365,7 @@ impl BackendState {
             }
         }
 
-        if self.pending_jobs >= self.tier.max_pending_jobs {
+        if self.pending_jobs >= self.limits.max_pending_jobs {
             self.inner.jobs.remove(&key);
             sync_notifier.notify();
             return;
@@ -730,8 +731,8 @@ impl BackendState {
     /// Runs an eviction sweep: advances the epoch, removes idle programs and failure records, and
     /// enforces the memory budget.
     fn run_eviction_sweep(&mut self) {
-        let interval_elapsed = self.last_sweep.elapsed() >= self.tier.eviction_sweep_interval;
-        let budget = self.tier.code_cache_bytes;
+        let interval_elapsed = self.last_sweep.elapsed() >= self.limits.eviction_sweep_interval;
+        let budget = self.limits.code_cache_bytes;
         let over_budget = budget > 0 && jit_total_bytes() > budget;
         // Programs that a slot holds stay over the budget when evicted, so a sweep for the budget
         // alone waits, instead of scanning the maps after every command.
@@ -754,8 +755,8 @@ impl BackendState {
 
         // Phase 1: evict programs that no frame ran for the idle time, at the resolution of the
         // sweep interval.
-        if let Some(idle) = self.tier.idle_evict {
-            let interval = self.tier.eviction_sweep_interval.as_nanos().max(1);
+        if let Some(idle) = self.limits.idle_evict {
+            let interval = self.limits.eviction_sweep_interval.as_nanos().max(1);
             let idle_epochs = idle.as_nanos().div_ceil(interval);
             let idle_keys = self
                 .inner
@@ -858,7 +859,7 @@ impl BackendState {
     /// that failed again, does not forget the newer record.
     fn forget_old_failures(&mut self, key: RuntimeCacheKey, at: Instant) {
         self.failed.push_back((key, at));
-        let cap = self.tier.max_pending_jobs.saturating_mul(10).max(1);
+        let cap = self.limits.max_pending_jobs.saturating_mul(10).max(1);
         while self.failed.len() > cap {
             let Some((oldest, failed_at)) = self.failed.pop_front() else { break };
             if self.entries.get(&oldest).is_some_and(|entry| {
@@ -901,10 +902,14 @@ pub(crate) fn run(
 
     let (result_tx, result_rx) = chan::unbounded::<WorkerResult>();
 
-    let workers =
-        WorkerPool::new(result_tx, config.clone(), Arc::clone(&inner.stats), config.worker_count());
+    let workers = WorkerPool::new(
+        result_tx,
+        config.clone(),
+        Arc::clone(&inner.stats),
+        config.limits.workers(),
+    );
 
-    let sweep_interval = config.tier.eviction_sweep_interval;
+    let sweep_interval = config.limits.eviction_sweep_interval;
     let config_hash = compile_config_hash(&config);
     let now = Instant::now();
 
@@ -917,6 +922,7 @@ pub(crate) fn run(
         store: config.store,
         tuning: config.tuning,
         tier: config.tier,
+        limits: config.limits,
         config_hash,
         aot: config.aot,
         pending_jobs: 0,
@@ -965,13 +971,13 @@ pub(crate) fn run(
 #[cfg(test)]
 mod notifier_tests {
     use super::*;
-    use crate::runtime::{BackendShared, stats::RuntimeStats};
-    use evm2::{SpecId, tier::CompileMode};
+    use crate::runtime::{BackendShared, CompileMode, stats::RuntimeStats};
+    use evm2::SpecId;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
 
     /// Creates backend state without starting compiler workers.
-    fn new_state(tier: TierConfig) -> BackendState {
-        let config = BackendConfig { tier, ..BackendConfig::default() };
+    fn new_state(tier: TierConfig, limits: Limits) -> BackendState {
+        let config = BackendConfig { tier, limits, ..BackendConfig::default() };
         let inner = Arc::new(BackendShared {
             resident: ResidentMap::default(),
             jobs: JobMap::default(),
@@ -991,6 +997,7 @@ mod notifier_tests {
             store: config.store,
             tuning: config.tuning,
             tier: config.tier,
+            limits: config.limits,
             aot: false,
             pending_jobs: 0,
             failed: VecDeque::new(),
@@ -1036,7 +1043,7 @@ mod notifier_tests {
     fn working_entry_retains_only_real_waiters_and_notifies_on_completion() {
         // Seed an in-flight entry without starting a compiler: its completion must
         // not race the repeated requests or require an LLVM backend.
-        let mut state = new_state(TierConfig::reth());
+        let mut state = new_state(TierConfig::reth(), Limits::default());
         let bytecode = Bytes::from_static(&[0x00]);
         let key = key_of(&bytecode);
         seed_working(&mut state, key);
@@ -1085,7 +1092,7 @@ mod notifier_tests {
 
     #[test]
     fn stale_result_leaves_current_generation_working_entry() {
-        let mut state = new_state(TierConfig::reth());
+        let mut state = new_state(TierConfig::reth(), Limits::default());
         let key = key_of(&Bytes::from_static(&[0x00]));
         let (waiter, waiter_rx) = chan::bounded(1);
         state.generation = 1;
@@ -1108,7 +1115,7 @@ mod notifier_tests {
 
     #[test]
     fn the_pause_depth_decides_when_a_signal_is_lost() {
-        let mut state = new_state(TierConfig::reth());
+        let mut state = new_state(TierConfig::reth(), Limits::default());
         assert!(!state.paused);
         // A guard exists, and its pause signal never arrived.
         state.inner.pause_depth.store(1, Ordering::Relaxed);
@@ -1120,8 +1127,10 @@ mod notifier_tests {
         assert!(!state.paused);
 
         // A caller that waits on compilation never pauses the helper.
-        let mut blocking =
-            new_state(TierConfig { compile_mode: CompileMode::Blocking, ..TierConfig::reth() });
+        let mut blocking = new_state(
+            TierConfig::reth(),
+            Limits { compile_mode: CompileMode::Blocking, ..Limits::default() },
+        );
         blocking.inner.pause_depth.store(1, Ordering::Relaxed);
         blocking.tick();
         assert!(!blocking.paused);
@@ -1129,8 +1138,10 @@ mod notifier_tests {
 
     #[test]
     fn failure_records_are_capped_and_the_oldest_go_first() {
-        let mut state =
-            new_state(TierConfig { max_pending_jobs: 1, idle_evict: None, ..TierConfig::reth() });
+        let mut state = new_state(
+            TierConfig::reth(),
+            Limits { max_pending_jobs: 1, idle_evict: None, ..Limits::default() },
+        );
         let keys = (0..25u8).map(|i| key_of(&Bytes::from(vec![0x60, i]))).collect::<Vec<_>>();
         for &key in &keys {
             seed_working(&mut state, key);
@@ -1148,8 +1159,10 @@ mod notifier_tests {
 
     #[test]
     fn a_stale_record_does_not_forget_the_newer_failure_of_its_key() {
-        let mut state =
-            new_state(TierConfig { max_pending_jobs: 1, idle_evict: None, ..TierConfig::reth() });
+        let mut state = new_state(
+            TierConfig::reth(),
+            Limits { max_pending_jobs: 1, idle_evict: None, ..Limits::default() },
+        );
         // The first key fails transiently, is dispatched again, and fails for good.
         let first = key_of(&Bytes::from_static(&[0x60, 0xff]));
         seed_working(&mut state, first);
@@ -1170,8 +1183,10 @@ mod notifier_tests {
 
     #[test]
     fn records_of_retries_count_against_the_cap() {
-        let mut state =
-            new_state(TierConfig { max_pending_jobs: 1, idle_evict: None, ..TierConfig::reth() });
+        let mut state = new_state(
+            TierConfig::reth(),
+            Limits { max_pending_jobs: 1, idle_evict: None, ..Limits::default() },
+        );
         for i in 0..25u8 {
             let key = key_of(&Bytes::from(vec![0x60, i]));
             seed_working(&mut state, key);
@@ -1183,11 +1198,14 @@ mod notifier_tests {
 
     #[test]
     fn failed_key_is_not_requested_again_until_the_sweep_forgets_it() {
-        let mut state = new_state(TierConfig {
-            idle_evict: Some(Duration::ZERO),
-            eviction_sweep_interval: Duration::ZERO,
-            ..TierConfig::reth()
-        });
+        let mut state = new_state(
+            TierConfig::reth(),
+            Limits {
+                idle_evict: Some(Duration::ZERO),
+                eviction_sweep_interval: Duration::ZERO,
+                ..Limits::default()
+            },
+        );
         let bytecode = Bytes::from_static(&[0x00]);
         let key = key_of(&bytecode);
         seed_working(&mut state, key);
@@ -1213,7 +1231,7 @@ mod notifier_tests {
 
     #[test]
     fn a_transient_failure_is_tried_once_more() {
-        let mut state = new_state(TierConfig::reth());
+        let mut state = new_state(TierConfig::reth(), Limits::default());
         let key = key_of(&Bytes::from_static(&[0x00]));
         seed_working(&mut state, key);
         state.handle_worker_result(failure(key, SyncNotifier::none(), true));
@@ -1233,13 +1251,13 @@ mod notifier_tests {
     fn requests_over_the_limits_leave_no_job() {
         let bytecode = Bytes::from_static(&[0x00, 0x00]);
         let key = key_of(&bytecode);
-        for tier in [
-            TierConfig { max_pending_jobs: 0, ..TierConfig::reth() },
-            TierConfig { compile_max_bytecode_len: 1, ..TierConfig::reth() },
+        for (tier, limits) in [
+            (TierConfig::reth(), Limits { max_pending_jobs: 0, ..Limits::default() }),
+            (TierConfig { compile_max_bytecode_len: 1, ..TierConfig::reth() }, Limits::default()),
             // No worker has room: the pool has none.
-            TierConfig::reth(),
+            (TierConfig::reth(), Limits::default()),
         ] {
-            let mut state = new_state(tier);
+            let mut state = new_state(tier, limits);
             state.inner.jobs.insert(key, JobPhase::Queued);
             let (sender, receiver) = chan::bounded(1);
             state.handle_compile_jit(CompileJitRequest {
@@ -1257,21 +1275,23 @@ mod notifier_tests {
 
     #[test]
     fn each_sweep_advances_the_epoch() {
-        let mut state =
-            new_state(TierConfig { eviction_sweep_interval: Duration::ZERO, ..TierConfig::reth() });
+        let mut state = new_state(
+            TierConfig::reth(),
+            Limits { eviction_sweep_interval: Duration::ZERO, ..Limits::default() },
+        );
         for epoch in 1..=3 {
             state.run_eviction_sweep();
             assert_eq!(state.epoch(), epoch);
         }
         // Not due: the epoch stays.
-        let mut state = new_state(TierConfig::reth());
+        let mut state = new_state(TierConfig::reth(), Limits::default());
         state.run_eviction_sweep();
         assert_eq!(state.epoch(), 0);
     }
 
     #[test]
     fn clear_forgets_jobs_and_wakes_waiters() {
-        let mut state = new_state(TierConfig::reth());
+        let mut state = new_state(TierConfig::reth(), Limits::default());
         let key = key_of(&Bytes::from_static(&[0x00]));
         seed_working(&mut state, key);
         let (waiter, receiver) = chan::bounded(1);

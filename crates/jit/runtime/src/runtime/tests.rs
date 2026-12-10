@@ -4,8 +4,6 @@ use super::{config::Tuning, *};
 #[cfg(feature = "llvm")]
 use alloy_primitives::B256;
 use alloy_primitives::Bytes;
-#[cfg(feature = "llvm")]
-use evm2::tier::CompileMode;
 use evm2::{SpecId, tier::TierConfig};
 use std::sync::Arc;
 #[cfg(feature = "llvm")]
@@ -45,7 +43,12 @@ fn poll_until<T>(timeout: std::time::Duration, mut f: impl FnMut() -> Option<T>)
 
 /// The tier config of an enabled backend with one worker.
 fn on() -> TierConfig {
-    TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() }
+    TierConfig { compile: true, ..TierConfig::reth() }
+}
+
+/// The limits of a backend with one worker.
+fn one_worker() -> Limits {
+    Limits { worker_count: 1, ..Limits::default() }
 }
 
 /// A compile request: the key and the bytecode.
@@ -68,14 +71,19 @@ impl TestBackend {
         Self { backend: JitBackend::from_config(config).unwrap() }
     }
 
-    /// Creates a backend with the given tier config.
+    /// Creates a backend with the given tier config and one worker.
     fn with_tier(tier: TierConfig) -> Self {
-        Self::new(BackendConfig { tier, ..Default::default() })
+        Self::with_limits(tier, one_worker())
+    }
+
+    /// Creates a backend with the given tier config and limits.
+    fn with_limits(tier: TierConfig, limits: Limits) -> Self {
+        Self::new(BackendConfig { tier, limits, ..Default::default() })
     }
 
     /// Creates a backend with the given tier config and tuning.
     fn with_tier_tuning(tier: TierConfig, tuning: Tuning) -> Self {
-        Self::new(BackendConfig { tier, tuning, ..Default::default() })
+        Self::new(BackendConfig { tier, limits: one_worker(), tuning, ..Default::default() })
     }
 
     /// Creates a backend with the given store and tier config.
@@ -406,7 +414,7 @@ fn aot_out_of_process_is_rejected() {
 
 #[test]
 fn sync_compile_over_the_pending_cap_completes_without_a_program() {
-    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
+    let tb = TestBackend::with_limits(on(), Limits { max_pending_jobs: 0, ..one_worker() });
 
     tb.compile_sync(BYTECODE_RET42).unwrap();
 
@@ -472,7 +480,7 @@ fn set_enabled_toggle() {
 #[test]
 fn requests_are_handled_while_paused() {
     // The backend drops each request at its cap of zero jobs, which a pause does not delay.
-    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
+    let tb = TestBackend::with_limits(on(), Limits { max_pending_jobs: 0, ..one_worker() });
     let Request { key, code } = TestBackend::req_cancun(&[0x00]);
 
     assert!(!tb.stats().paused);
@@ -497,7 +505,7 @@ fn requests_are_handled_while_paused() {
 #[test]
 fn a_pending_request_is_asked_once() {
     // No worker takes the job: the first request stays pending, and the repeats send nothing.
-    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
+    let tb = TestBackend::with_limits(on(), Limits { max_pending_jobs: 0, ..one_worker() });
     let Request { key, code } = TestBackend::req_cancun(&[0x00]);
     tb.inner.shared.jobs.insert(key, backend::JobPhase::Working);
 
@@ -540,7 +548,7 @@ fn backend_clone_shares_state() {
 
 #[test]
 fn compile_jit_enqueue() {
-    let tb = TestBackend::with_tier(TierConfig { max_pending_jobs: 0, ..on() });
+    let tb = TestBackend::with_limits(on(), Limits { max_pending_jobs: 0, ..one_worker() });
     assert!(tb.request(BYTECODE_RET42));
 }
 
@@ -581,8 +589,10 @@ fn compile_jit_never_blocks_when_startup_fails() {
 
 #[test]
 fn prepare_aot_enqueue() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 0, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 0, ..Limits::default() },
+    );
     tb.prepare_aot(AotRequest {
         code_hash: alloy_primitives::keccak256(BYTECODE_RET42),
         code: Bytes::from_static(BYTECODE_RET42),
@@ -592,8 +602,10 @@ fn prepare_aot_enqueue() {
 
 #[test]
 fn prepare_aot_batch_enqueue() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 0, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 0, ..Limits::default() },
+    );
     let reqs = vec![
         AotRequest {
             code_hash: alloy_primitives::keccak256(BYTECODE_RET42),
@@ -865,11 +877,11 @@ fn pause_resume_depth_tracking_with_backend_thread() {
 fn blocking_out_of_process_pause_resume_does_not_stop_helper() {
     // The caller waits on compilation in blocking mode, so stopping the helper would hang it.
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig {
-            compile: true,
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits {
             compile_mode: CompileMode::Blocking,
             worker_count: 1,
-            ..TierConfig::reth()
+            ..Limits::default()
         },
         jit_mode: JitMode::OutOfProcess,
         jit_helper_path: Some("/nonexistent/evm2-jit-helper".into()),
@@ -898,7 +910,8 @@ fn blocking_out_of_process_pause_resume_does_not_stop_helper() {
 #[cfg(all(unix, feature = "llvm"))]
 fn failed_compile_is_not_retried_until_cleared() {
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig { compile: true, worker_count: 1, idle_evict: None, ..TierConfig::reth() },
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits { worker_count: 1, idle_evict: None, ..Limits::default() },
         jit_mode: JitMode::OutOfProcess,
         jit_helper_path: Some("/nonexistent/evm2-jit-helper".into()),
         ..Default::default()
@@ -938,7 +951,11 @@ fn clear_resident_discards_inflight_jit() {
         let (release_tx, release_rx) = chan::bounded(1);
         *STALE_RESULT_GATE.lock().unwrap() = Some((entered_tx, release_rx));
         let tb = TestBackend::new(BackendConfig {
-            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() }, /* SAFETY: the resolver returns the base host's unchanged builtin addresses. */
+            tier: TierConfig { compile: true, ..TierConfig::reth() }, /* SAFETY: the resolver
+                                                                       * returns the base host's
+                                                                       * unchanged builtin
+                                                                       * addresses. */
+            limits: Limits { worker_count: 1, ..Limits::default() },
             host: unsafe {
                 HostConfig::for_types::<evm2::BaseEvmTypes>().with_resolver(gated_builtin_address)
             },
@@ -983,8 +1000,10 @@ fn clear_resident_discards_inflight_jit() {
 #[test]
 #[cfg(feature = "llvm")]
 fn jit_memory_tracks_compilation() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 1, ..Limits::default() },
+    );
 
     let baseline = tb.stats().jit_code_bytes;
 
@@ -1010,11 +1029,10 @@ fn compile_jit_sync_blocks() {
 
 #[test]
 fn sync_compile_wait_times_out() {
-    let tb = TestBackend::with_tier(TierConfig {
-        compile: false,
-        sync_compile_timeout: std::time::Duration::from_millis(1),
-        ..TierConfig::reth()
-    });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: false, ..TierConfig::reth() },
+        Limits { sync_compile_timeout: std::time::Duration::from_millis(1), ..Limits::default() },
+    );
     let (_tx, rx) = chan::bounded(1);
 
     let err = tb.recv_compile_completion(&rx).unwrap_err();
@@ -1024,8 +1042,10 @@ fn sync_compile_wait_times_out() {
 #[test]
 #[cfg(feature = "llvm")]
 fn compile_jit_sync_deduplicates() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 1, ..Limits::default() },
+    );
 
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
@@ -1059,8 +1079,10 @@ fn compile_jit_sync_deduplicates() {
 #[test]
 #[cfg(feature = "llvm")]
 fn multiple_spec_ids() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 2, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 2, ..Limits::default() },
+    );
 
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
@@ -1083,13 +1105,15 @@ fn multiple_spec_ids() {
 #[test]
 #[cfg(feature = "llvm")]
 fn idle_eviction() {
-    let tb = TestBackend::with_tier(TierConfig {
-        compile: true,
-        worker_count: 1,
-        idle_evict: Some(std::time::Duration::from_millis(100)),
-        eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..TierConfig::reth()
-    });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits {
+            worker_count: 1,
+            idle_evict: Some(std::time::Duration::from_millis(100)),
+            eviction_sweep_interval: std::time::Duration::from_millis(50),
+            ..Limits::default()
+        },
+    );
 
     tb.trigger_jit_cancun(BYTECODE_RET42);
     assert_eq!(tb.stats().resident_entries, 1);
@@ -1102,13 +1126,15 @@ fn idle_eviction() {
 #[test]
 #[cfg(feature = "llvm")]
 fn eviction_frees_jit_memory() {
-    let tb = TestBackend::with_tier(TierConfig {
-        compile: true,
-        worker_count: 1,
-        idle_evict: Some(std::time::Duration::from_millis(100)),
-        eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..TierConfig::reth()
-    });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits {
+            worker_count: 1,
+            idle_evict: Some(std::time::Duration::from_millis(100)),
+            eviction_sweep_interval: std::time::Duration::from_millis(50),
+            ..Limits::default()
+        },
+    );
 
     let baseline = tb.stats().jit_code_bytes;
 
@@ -1134,12 +1160,15 @@ fn eviction_frees_jit_memory() {
 #[test]
 #[cfg(feature = "llvm")]
 fn memory_budget_eviction() {
-    let tb = TestBackend::with_tier(TierConfig {
-        // Tiny budget: 1 byte — any entry should be evicted.
-        code_cache_bytes: 1,
-        eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..on()
-    });
+    // Tiny budget: 1 byte, so any entry should be evicted.
+    let tb = TestBackend::with_limits(
+        on(),
+        Limits {
+            code_cache_bytes: 1,
+            eviction_sweep_interval: std::time::Duration::from_millis(50),
+            ..one_worker()
+        },
+    );
 
     // Ask until the program compiles; we can't observe it as ready (eviction races with
     // insertion under budget pressure), so wait on the evictions counter instead.
@@ -1158,11 +1187,14 @@ fn memory_budget_eviction_leaves_programs_that_something_holds() {
     let one = backend::jit_total_bytes();
 
     // The budget fits two programs of that size.
-    let tb = TestBackend::with_tier(TierConfig {
-        code_cache_bytes: one * 2 + one / 4,
-        eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..on()
-    });
+    let tb = TestBackend::with_limits(
+        on(),
+        Limits {
+            code_cache_bytes: one * 2 + one / 4,
+            eviction_sweep_interval: std::time::Duration::from_millis(50),
+            ..one_worker()
+        },
+    );
     let _held = tb.trigger_jit_cancun(BYTECODE_RET42);
     assert_eq!(tb.stats().evictions, 0);
 
@@ -1179,12 +1211,12 @@ fn memory_budget_eviction_leaves_programs_that_something_holds() {
 #[cfg(feature = "llvm")]
 fn memory_budget_evicts_aot_entries() {
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig {
-            compile: true,
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits {
             worker_count: 1,
             code_cache_bytes: 1,
             eviction_sweep_interval: std::time::Duration::from_millis(50),
-            ..TierConfig::reth()
+            ..Limits::default()
         },
         store: Some(Arc::new(RuntimeArtifactStore::new().unwrap())),
         ..Default::default()
@@ -1207,7 +1239,7 @@ fn memory_budget_evicts_aot_entries() {
 #[test]
 #[cfg(feature = "llvm")]
 fn concurrent_status_reads_of_one_key() {
-    let tb = TestBackend::with_tier(TierConfig { worker_count: 2, ..on() });
+    let tb = TestBackend::with_limits(on(), Limits { worker_count: 2, ..Limits::default() });
 
     tb.trigger_jit_cancun(BYTECODE_RET42);
 
@@ -1232,8 +1264,10 @@ fn concurrent_status_reads_of_one_key() {
 #[test]
 #[cfg(feature = "llvm")]
 fn single_jit_admission_per_key() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 2, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 2, ..Limits::default() },
+    );
 
     // Many requests to trigger admission multiple times.
     for _ in 0..50 {
@@ -1255,8 +1289,10 @@ fn single_jit_admission_per_key() {
 #[test]
 #[cfg(feature = "llvm")]
 fn clear_during_active_work() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 1, ..Limits::default() },
+    );
 
     // Fire many JIT requests to keep workers busy.
     for i in 0u8..20 {
@@ -1276,8 +1312,10 @@ fn clear_during_active_work() {
 #[test]
 #[cfg(feature = "llvm")]
 fn set_enabled_during_compilation() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 1, ..Limits::default() },
+    );
 
     // Trigger JIT.
     tb.request(BYTECODE_RET42);
@@ -1298,8 +1336,10 @@ fn set_enabled_during_compilation() {
 #[test]
 #[cfg(feature = "llvm")]
 fn compilation_is_counted_and_timed() {
-    let tb =
-        TestBackend::with_tier(TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() });
+    let tb = TestBackend::with_limits(
+        TierConfig { compile: true, ..TierConfig::reth() },
+        Limits { worker_count: 1, ..Limits::default() },
+    );
     assert_eq!(tb.stats().compile_time, std::time::Duration::ZERO);
 
     tb.trigger_jit_cancun(BYTECODE_RET42);
@@ -1319,7 +1359,8 @@ fn compilation_is_counted_and_timed() {
 fn prepare_aot_persist_and_load() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits { worker_count: 1, ..Limits::default() },
         store: Some(store.clone()),
         ..Default::default()
     });
@@ -1353,12 +1394,8 @@ fn failed_aot_persist_is_not_retried_until_cleared() {
                 as Arc<dyn ArtifactStore>
         });
         let tb = TestBackend::new(BackendConfig {
-            tier: TierConfig {
-                compile: true,
-                worker_count: 1,
-                idle_evict: None,
-                ..TierConfig::reth()
-            },
+            tier: TierConfig { compile: true, ..TierConfig::reth() },
+            limits: Limits { worker_count: 1, idle_evict: None, ..Limits::default() },
             aot: store.is_some(),
             store,
             ..Default::default()
@@ -1408,7 +1445,8 @@ fn failed_aot_persist_allows_jit_retry() {
         [AotFailure::Persist, AotFailure::ReloadMissing, AotFailure::ReloadError, AotFailure::Link]
     {
         let tb = TestBackend::new(BackendConfig {
-            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+            tier: TierConfig { compile: true, ..TierConfig::reth() },
+            limits: Limits { worker_count: 1, ..Limits::default() },
             store: Some(Arc::new(AotFailureStore {
                 inner: RuntimeArtifactStore::new().unwrap(),
                 failure,
@@ -1439,11 +1477,11 @@ fn failed_aot_persist_allows_jit_retry() {
 fn aot_mode_compiles_requests_to_aot() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig {
-            compile: true,
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits {
             compile_mode: CompileMode::Blocking,
             worker_count: 1,
-            ..TierConfig::reth()
+            ..Limits::default()
         },
         aot: true,
         store: Some(store.clone()),
@@ -1461,7 +1499,8 @@ fn aot_mode_compiles_requests_to_aot() {
 fn prepare_aot_batch_persist_and_load() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits { worker_count: 1, ..Limits::default() },
         store: Some(store.clone()),
         ..Default::default()
     });
@@ -1498,7 +1537,8 @@ fn aot_artifacts_survive_restart() {
     // First backend: compile and persist an AOT artifact.
     {
         let tb = TestBackend::new(BackendConfig {
-            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+            tier: TierConfig { compile: true, ..TierConfig::reth() },
+            limits: Limits { worker_count: 1, ..Limits::default() },
             store: Some(store.clone()),
             ..Default::default()
         });
@@ -1535,7 +1575,8 @@ fn preload_aot_seeds_resident() {
     // First backend: compile and persist.
     {
         let tb = TestBackend::new(BackendConfig {
-            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+            tier: TierConfig { compile: true, ..TierConfig::reth() },
+            limits: Limits { worker_count: 1, ..Limits::default() },
             store: Some(store.clone()),
             ..Default::default()
         });
@@ -1563,7 +1604,8 @@ fn preload_aot_skips_stale_abi_version() {
 
     {
         let tb = TestBackend::new(BackendConfig {
-            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+            tier: TierConfig { compile: true, ..TierConfig::reth() },
+            limits: Limits { worker_count: 1, ..Limits::default() },
             store: Some(store.clone()),
             ..Default::default()
         });
@@ -1601,7 +1643,8 @@ fn preload_aot_skips_manifest_key_mismatch() {
 
     {
         let tb = TestBackend::new(BackendConfig {
-            tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+            tier: TierConfig { compile: true, ..TierConfig::reth() },
+            limits: Limits { worker_count: 1, ..Limits::default() },
             store: Some(store.clone()),
             ..Default::default()
         });
@@ -1667,7 +1710,8 @@ fn artifacts_are_scoped_to_compile_config() {
         spec_id: SpecId::CANCUN,
     };
     let config = |gas_params| BackendConfig {
-        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits { worker_count: 1, ..Limits::default() },
         store: Some(store.clone()),
         gas_params,
         ..Default::default()
@@ -1701,7 +1745,8 @@ fn prepare_aot_already_persisted_not_resident() {
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits { worker_count: 1, ..Limits::default() },
         store: Some(store.clone()),
         ..Default::default()
     });
@@ -1748,7 +1793,8 @@ fn prepare_aot_persists_jit_resident() {
     let code_hash = alloy_primitives::keccak256(BYTECODE_RET42);
 
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits { worker_count: 1, ..Limits::default() },
         store: Some(store.clone()),
         ..Default::default()
     });
@@ -1793,7 +1839,8 @@ fn prepare_aot_persists_jit_resident() {
 #[cfg(feature = "llvm")]
 fn prepare_aot_preserves_jit_resident_on_failure() {
     let tb = TestBackend::new(BackendConfig {
-        tier: TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        tier: TierConfig { compile: true, ..TierConfig::reth() },
+        limits: Limits { worker_count: 1, ..Limits::default() },
         store: Some(Arc::new(EmptyStore)),
         ..Default::default()
     });
@@ -1824,11 +1871,14 @@ fn prepare_aot_preserves_jit_resident_on_failure() {
 #[cfg(feature = "llvm")]
 fn a_program_that_runs_survives_idle_eviction_and_an_idle_one_does_not() {
     // Idle for two sweep intervals, which the sweeps count in epochs.
-    let tb = TestBackend::with_tier(TierConfig {
-        idle_evict: Some(std::time::Duration::from_millis(100)),
-        eviction_sweep_interval: std::time::Duration::from_millis(50),
-        ..on()
-    });
+    let tb = TestBackend::with_limits(
+        on(),
+        Limits {
+            idle_evict: Some(std::time::Duration::from_millis(100)),
+            eviction_sweep_interval: std::time::Duration::from_millis(50),
+            ..one_worker()
+        },
+    );
     let kept = tb.trigger_jit_cancun(BYTECODE_RET42);
     tb.trigger_jit_cancun(BYTECODE_ADD);
 
@@ -1856,7 +1906,7 @@ fn a_program_that_runs_survives_idle_eviction_and_an_idle_one_does_not() {
 fn compiler_recycle_every_compilation() {
     let n = 5u8;
     let tb = TestBackend::with_tier_tuning(
-        TierConfig { compile: true, worker_count: 1, ..TierConfig::reth() },
+        on(),
         Tuning { compiler_recycle_threshold: 1, ..Default::default() },
     );
 

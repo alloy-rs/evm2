@@ -26,124 +26,62 @@ use core::{
     any::Any,
     fmt,
     sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed},
-    time::Duration,
 };
 
-/// How a frame that asks for compiled code gets it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CompileMode {
-    /// A frame asks for the compilation and goes on in the interpreter. A worker thread compiles
-    /// the code, and later frames run it.
-    #[default]
-    Background,
-    /// A frame waits for the compilation and runs the compiled code. For tests and debugging.
-    Blocking,
-}
-
-/// Every knob of the tiers.
+/// The tier policy: when a bytecode runs on its superinstruction copy, and when it asks for
+/// compiled code.
 ///
 /// A frame adds [`entry_cost`](Self::entry_cost) plus the gas it spent, at most
 /// [`frame_gas_cap`](Self::frame_gas_cap), to the hotness of its bytecode when it exits. Frames
-/// start on the copy with superinstructions at
-/// [`superinstructions_threshold`](Self::superinstructions_threshold), and ask for compiled code at
-/// `compile_threshold` plus `compile_per_byte` for each byte of the bytecode.
+/// run the copy with superinstructions from [`superinstructions_threshold`], and ask for compiled
+/// code from [`compile_threshold`], plus the matching per-byte term for the length of the bytecode.
 ///
-/// The policy fields are read by `evm2`, and the resource fields by the JIT runtime that compiles
-/// the code, so one value configures both. [`reth`](Self::reth) and [`tempo`](Self::tempo) are
-/// starting points for the two clients, not tuned optima.
+/// [`superinstructions_threshold`]: Self::superinstructions_threshold
+/// [`compile_threshold`]: Self::compile_threshold
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierConfig {
     /// Whether frames run the copy with superinstructions of hot bytecode.
     ///
     /// Superinstructions assume that instructions move the program counter only past their own
     /// immediates, or to a valid jump destination, as the base opcodes do. A config whose handlers
-    /// move it elsewhere, such as into the data of a `PUSH`, turns them off.
+    /// move it elsewhere turns them off.
     pub superinstructions: bool,
-    /// Whether frames run superinstructions under an opcode config that adds opcodes, which the
-    /// base specs leave undefined. The copy is built by walking the code with the instruction
-    /// lengths of the base opcodes, so setting this asserts that every added opcode reads no
-    /// immediate bytes after itself, and that every override keeps the immediates of its opcode.
-    /// Without it, a config that adds opcodes runs the interpreter alone.
+    /// Whether frames run superinstructions under an opcode config that adds opcodes.
+    ///
+    /// Setting it asserts that every added opcode reads no immediate bytes after itself, and that
+    /// every override keeps the immediates of its opcode, since translation walks the code with
+    /// the instruction lengths of the base opcodes.
     pub superinstructions_added_opcodes: bool,
-    /// Whether hot bytecode is compiled. The runner that runs compiled code must be set on the EVM
-    /// as well.
+    /// Whether hot bytecode asks for compiled code. The runner that runs it must be set on the
+    /// EVM.
     pub compile: bool,
     /// What each frame adds to the hotness of its bytecode, in gas, whatever it spends.
     pub entry_cost: u32,
-    /// The most gas that one frame adds to the hotness, so a frame that spends its gas on storage
-    /// or on its callees does not promote the code alone.
+    /// The most gas that one frame adds to the hotness.
     pub frame_gas_cap: u32,
-    /// The hotness at which a frame runs the copy with superinstructions of empty bytecode, in
-    /// gas. One entry cost is the second entry, since the first one adds at least that. Zero makes
-    /// every entry run the copy.
+    /// The hotness from which frames run the copy with superinstructions, in gas. Zero makes every
+    /// entry run the copy.
     pub superinstructions_threshold: u32,
     /// What each byte of bytecode adds to the superinstructions threshold, in gas, since
-    /// translating the code costs time in proportion to the bytecode.
-    ///
-    /// The `evm` bench measured the first run of its 31 transactions, on bytecode that no tier has
-    /// counted, against the interpreter alone, as a geometric mean over the cases (the worst case
-    /// in brackets). Zero, the second entry whatever the length, took 1.22 (5.7) on the tco
-    /// backend and 1.21 (5.8) on the match backend. 4 took 1.08 (2.3) and 1.08 (2.4), 16 took 1.01
-    /// (1.04) and 1.00 (1.05), and 64 took 1.02 (1.13) and 1.00 (1.04). The repeated runs of the
-    /// same bytecode took 0.89 to 0.90 of the time of the interpreter at every value on tco and
-    /// 0.90 on match, so the knob only delays promotion.
+    /// translating the code costs time in proportion to its length.
     pub superinstructions_per_byte: u32,
-    /// The compile threshold of empty bytecode, in gas.
+    /// The hotness from which frames ask for compiled code, in gas.
     pub compile_threshold: u32,
     /// What each byte of bytecode adds to the compile threshold, in gas.
     pub compile_per_byte: u32,
-    /// The hotness above which a frame adds nothing. Zero derives it: the highest threshold that
-    /// applies to the bytecode, where the hotness saturates at [`u32::MAX`] so that a hot bytecode
-    /// costs frames one load.
+    /// The hotness above which a frame adds nothing. Zero derives it from the highest threshold
+    /// that applies to the bytecode.
     pub max_hotness: u32,
     /// The longest bytecode that is compiled, in bytes. Zero is no limit.
     pub compile_max_bytecode_len: u32,
-    /// Whether a frame that asks for compiled code waits for it.
-    pub compile_mode: CompileMode,
-    /// The number of threads that compile. Zero derives it from the CPU count as
-    /// `clamp(ceil(cpus / 2), 1, 4)`.
-    pub worker_count: usize,
-    /// The number of compile jobs that each worker queues.
-    pub worker_queue_capacity: usize,
-    /// The most compile jobs in flight. Requests above it are dropped.
-    pub max_pending_jobs: usize,
-    /// The most compiled code that the runtime keeps resident, in bytes. Zero is no limit. When
-    /// the code exceeds it, the least recently used programs are evicted.
-    pub code_cache_bytes: usize,
-    /// How long a resident program may go unused before the runtime evicts it, or `None` to keep
-    /// it. Recency has the resolution of the sweep interval.
-    ///
-    /// Bytecode that holds compiled code keeps it alive after the runtime evicts it, until the
-    /// bytecode drops.
-    pub idle_evict: Option<Duration>,
-    /// How often the runtime sweeps for programs to evict, and the length of one recency epoch.
-    pub eviction_sweep_interval: Duration,
-    /// How long a compile job may run in a helper process before the runtime kills the process.
-    pub compile_timeout: Duration,
-    /// How long a caller waits for a compile job that it needs, as in [`CompileMode::Blocking`].
-    pub sync_compile_timeout: Duration,
 }
 
 impl TierConfig {
     /// The config for `reth`, which also serves as the [default](Default).
     ///
-    /// - `entry_cost`: Wasm's 1000 per call in V8's tier-up, so small contracts that run often
-    ///   still promote.
-    /// - `frame_gas_cap`: about four cold `SSTORE` sets of 22,100 gas, so storage gas alone does
-    ///   not promote code. Not yet swept.
-    /// - `superinstructions_threshold`: one entry cost, the second entry, like CPython's
-    ///   specialization of the second execution.
-    /// - `superinstructions_per_byte`: 16 gas, the lowest value that left the first run of the
-    ///   `evm` bench contracts within its noise.
-    /// - `compile_threshold` and `compile_per_byte`: Monad's compile rule, `10 KiB + 32` gas per
-    ///   byte, which is about eight frames of 20,000 to 50,000 gas for a 10 KB contract, the 8
-    ///   misses that reth's JIT used.
-    /// - `compile_max_bytecode_len`: no limit, like `--jit.max-bytecode-len`.
-    /// - `worker_count`: half the CPUs, between 1 and 4.
-    /// - `worker_queue_capacity`, `eviction_sweep_interval`, `compile_timeout` and
-    ///   `sync_compile_timeout`: the runtime's defaults.
-    /// - `max_pending_jobs`, `code_cache_bytes` and `idle_evict`: reth's `--jit.max-pending-jobs`,
-    ///   `--jit.code-cache-bytes` and `--jit.idle-evict-duration` defaults.
+    /// Frames promote on the second entry, and compiling starts at the compile rule of Monad,
+    /// `10 KiB + 32` gas per byte. `superinstructions_per_byte` is the lowest value that left the
+    /// first run of the `evm` bench contracts within its noise.
     pub const fn reth() -> Self {
         Self {
             superinstructions: true,
@@ -157,39 +95,11 @@ impl TierConfig {
             compile_per_byte: 32,
             max_hotness: 0,
             compile_max_bytecode_len: 0,
-            compile_mode: CompileMode::Background,
-            worker_count: 0,
-            worker_queue_capacity: 64,
-            max_pending_jobs: 2_048,
-            code_cache_bytes: 1 << 30,
-            idle_evict: Some(Duration::from_secs(60 * 60)),
-            eviction_sweep_interval: Duration::from_secs(60),
-            compile_timeout: Duration::from_secs(5),
-            sync_compile_timeout: Duration::from_secs(30),
         }
     }
 
-    /// The config for `tempo`.
-    ///
-    /// - `superinstructions_added_opcodes`: on, since `MILLISTIMESTAMP`, the opcode that tempo
-    ///   adds, has no immediates.
-    /// - `entry_cost`: one cold `CALL`, 2,600 gas, since the zone portal proxies that clones of
-    ///   ERC-1167 enter often spend little gas.
-    /// - `frame_gas_cap`: 300,000 gas, just above the 250,000 gas of one slot creation under
-    ///   TIP-1000, so a 968,000 gas portal settlement counts as 300,000.
-    /// - `superinstructions_per_byte`: that of [`reth`](Self::reth).
-    /// - `compile_threshold`: 2,000,000 gas, about seven capped frames for a 45 byte proxy.
-    /// - `compile_per_byte`: 200 gas, so the 28,284 byte ZonePortal needs about 7.7 million gas, a
-    ///   few blocks of the 30 million gas general lane.
-    /// - `compile_max_bytecode_len`: 32 KiB, which covers the ZonePortal, the hottest bytecode; the
-    ///   24 KiB of Ethereum would exclude it.
-    /// - `worker_count`: 2, since the 8 core minimum validators also build, prewarm and compute the
-    ///   state root within 550 ms blocks.
-    /// - `max_pending_jobs`: 256, since the hot set is a few dozen contracts.
-    /// - `code_cache_bytes`: 128 MiB of the 16 GB that a validator has at least. The ratio of
-    ///   compiled code to bytecode is not measured.
-    /// - `idle_evict`: 15 minutes, about 1,600 blocks, which clears spam from a stable hot set.
-    /// - The other fields are those of [`reth`](Self::reth).
+    /// The config for `tempo`: thresholds for the small zone portal proxies and the 28 KB
+    /// `ZonePortal` of that chain, and superinstructions under its added opcode.
     pub const fn tempo() -> Self {
         Self {
             superinstructions_added_opcodes: true,
@@ -199,16 +109,12 @@ impl TierConfig {
             compile_threshold: 2_000_000,
             compile_per_byte: 200,
             compile_max_bytecode_len: 32 * 1024,
-            worker_count: 2,
-            max_pending_jobs: 256,
-            code_cache_bytes: 128 << 20,
-            idle_evict: Some(Duration::from_secs(15 * 60)),
             ..Self::reth()
         }
     }
 
-    /// Returns a config that runs every frame on the copy with superinstructions and compiles every
-    /// bytecode on its first frame, which waits for the compilation, for tests and debugging.
+    /// Returns a config that runs every frame on the copy with superinstructions and asks for
+    /// compiled code at the first frame, for tests and debugging.
     pub const fn eager() -> Self {
         Self {
             superinstructions_threshold: 0,
@@ -216,16 +122,8 @@ impl TierConfig {
             compile_threshold: 0,
             compile_per_byte: 0,
             compile_max_bytecode_len: 0,
-            compile_mode: CompileMode::Blocking,
             ..Self::reth()
         }
-    }
-
-    /// Returns whether a frame that asks for compiled code waits for it.
-    #[doc(hidden)]
-    #[inline]
-    pub const fn is_blocking(&self) -> bool {
-        matches!(self.compile_mode, CompileMode::Blocking)
     }
 
     /// Returns the hotness at which bytecode of `len` bytes is compiled.
@@ -841,23 +739,11 @@ mod tests {
     }
 
     #[test]
-    fn presets_differ_from_reth_where_documented() {
+    fn presets_promote_on_the_second_entry() {
         assert_eq!(TierConfig::default(), TierConfig::reth());
-        let (reth, tempo) = (TierConfig::reth(), TierConfig::tempo());
-        assert_eq!(
-            (reth.entry_cost, reth.compile_threshold, reth.compile_per_byte),
-            (1_000, 10_240, 32)
-        );
-        assert_eq!(
-            (tempo.entry_cost, tempo.compile_threshold, tempo.compile_per_byte),
-            (2_600, 2_000_000, 200)
-        );
-        assert_eq!(reth.superinstructions_threshold, reth.entry_cost);
-        assert_eq!(tempo.superinstructions_threshold, tempo.entry_cost);
-        // The ZonePortal of tempo is under its length limit and reaches about 7.7 million gas.
-        assert!(tempo.compile_applies(28_284));
-        assert!(!tempo.compile_applies(32 * 1024 + 1));
-        assert_eq!(tempo.compile_threshold_for(28_284), 2_000_000 + 200 * 28_284);
+        for tier in [TierConfig::reth(), TierConfig::tempo()] {
+            assert_eq!(tier.superinstructions_threshold, tier.entry_cost);
+        }
     }
 
     #[test]

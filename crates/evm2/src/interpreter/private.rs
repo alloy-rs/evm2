@@ -43,7 +43,7 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
 
 /// An instruction's effect on the stack slots it reads and writes, without the stack.
 ///
-/// [`Self::run`] gets the `max(inputs, outputs)` slots the instruction uses, deepest first, in the
+/// `run` gets the `max(inputs, outputs)` slots the instruction uses, deepest first, in the
 /// stack's own layout: the inputs fill the first `inputs` slots with the top of the stack last,
 /// and the instruction leaves its outputs in the first `outputs` slots the same way. It does
 /// everything else the instruction does, such as charging dynamic gas or moving `pc`, but checks
@@ -71,7 +71,7 @@ impl<T: EvmTypesHost> InstructionLogic<T> {
     }
 }
 
-/// Function signature of [`InstructionLogic::run`].
+/// Function signature of the `run` of an [`InstructionLogic`].
 ///
 /// # Safety
 ///

@@ -7,7 +7,6 @@ use evm2::{
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
     evm::InMemoryDB,
     interpreter::{InstrStop, Interpreter},
-    tier::TierConfig,
 };
 use evm2_cli::evm_bench::{BenchCase, JitBench};
 use evm2_jit_context::{EvmCompilerFn, can_run_compiled};
@@ -153,11 +152,8 @@ impl PreparedBench {
                 self.spec,
                 Version::new(self.spec),
             );
-            let backend = JitBackend::new(
-                RuntimeConfig { tier: TierConfig::eager(), ..Default::default() },
-                &exec,
-            )
-            .expect("benchmark JIT backend must start");
+            let backend = JitBackend::new(RuntimeConfig::eager(), &exec)
+                .expect("benchmark JIT backend must start");
             let runner = || {
                 let mut evm = new_evm(self.spec, self.block, self.db.clone());
                 evm.set_interpreter_runner(backend.runner());

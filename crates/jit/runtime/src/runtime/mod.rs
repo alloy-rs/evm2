@@ -36,9 +36,9 @@ pub(crate) use api::{CompileStatus, CompiledProgram};
 
 mod config;
 pub(crate) use config::BackendConfig;
+pub use config::{CompileMode, JitMode, RuntimeConfig};
 #[cfg(all(test, feature = "llvm"))]
-pub(crate) use config::HostConfig;
-pub use config::{JitMode, RuntimeConfig};
+pub(crate) use config::{HostConfig, Limits};
 
 mod backend;
 
@@ -117,6 +117,8 @@ pub(crate) struct BackendInner {
     started: AtomicBool,
     /// The tier config the backend was built with.
     tier: TierConfig,
+    /// The compile pool and cache settings.
+    limits: config::Limits,
     /// What tells programs of this backend from those of others in a `CompiledCode`: never
     /// reused, unlike the address of this allocation.
     owner: usize,
@@ -204,7 +206,7 @@ impl JitBackend {
     /// Compiled code still runs, and requests still queue. Pausing is a scheduling signal for
     /// moments when the machine has no CPU to spare for compiling, such as validating a payload.
     /// In in-process mode, and in
-    /// [`CompileMode::Blocking`](evm2::tier::CompileMode::Blocking) mode, where the caller
+    /// [`CompileMode::Blocking`] mode, where the caller
     /// itself waits on compilation, the pause is only counted: [`stats`](Self::stats) reports it.
     ///
     /// Never blocks: if the backend thread is not running or its command channel is full, the
@@ -247,6 +249,7 @@ impl JitBackend {
                 enabled: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 tier: config.tier,
+                limits: config.limits,
                 owner: next_owner(),
                 host: config.host.clone(),
                 gas_params: config.gas_params,
@@ -416,7 +419,7 @@ impl JitBackend {
     ///
     /// Returns `Ok(())` when the compiled function is available in the resident map,
     /// or when the compilation fails. Use [`status`](Self::status) to retrieve the result after
-    /// this returns. Waits at most [`sync_compile_timeout`](TierConfig::sync_compile_timeout).
+    /// this returns. Waits at most [`sync_compile_timeout`](RuntimeConfig::sync_compile_timeout).
     pub(crate) fn compile_jit_sync(&self, key: RuntimeCacheKey, code: Bytes) -> eyre::Result<()> {
         self.ensure_started()?;
         let (tx, rx) = chan::bounded(1);
@@ -430,7 +433,7 @@ impl JitBackend {
     }
 
     fn recv_compile_completion(&self, rx: &chan::Receiver<()>) -> eyre::Result<()> {
-        match rx.recv_timeout(self.inner.tier.sync_compile_timeout) {
+        match rx.recv_timeout(self.inner.limits.sync_compile_timeout) {
             Ok(()) => Ok(()),
             Err(chan::RecvTimeoutError::Timeout) => {
                 eyre::bail!("timed out waiting for compilation to complete");
@@ -545,7 +548,7 @@ impl JitBackend {
 
     /// Returns whether callers wait for each compilation.
     pub(crate) fn blocking(&self) -> bool {
-        self.inner.tier.is_blocking()
+        self.inner.limits.blocking()
     }
 
     /// Returns whether the runtime is enabled.
@@ -623,8 +626,8 @@ impl JitBackend {
         let LazySpawnState { rx, config } = lazy;
 
         debug!(
-            blocking = config.blocking(),
-            workers = config.worker_count(),
+            blocking = config.limits.blocking(),
+            workers = config.limits.workers(),
             jit_mode = ?config.jit_mode,
             channel_capacity = config.tuning.channel_capacity,
             "spawning backend thread",

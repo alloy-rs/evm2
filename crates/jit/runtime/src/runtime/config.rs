@@ -17,15 +17,62 @@ use std::{any::TypeId, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 /// Plain data, given once at startup: nothing changes it afterwards.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
-    /// When code is compiled, and the resources that compiling may use. The EVM applies the same
-    /// value to its frames when the runner of the backend is set on it, so it is given once.
+    /// When code is compiled. The EVM applies the same value to its frames when the runner of the
+    /// backend is set on it, so it is given once.
     ///
-    /// With [`compile`](TierConfig::compile) off the backend spawns no threads and
-    /// compiles nothing. With [`CompileMode::Blocking`](evm2::tier::CompileMode::Blocking) the
-    /// caller waits for each compilation, for tests and debugging.
+    /// With [`compile`](TierConfig::compile) off the backend spawns no threads and compiles
+    /// nothing.
     ///
     /// Defaults to [`TierConfig::default`].
     pub tier: TierConfig,
+
+    /// Whether a frame that asks for compiled code waits for it.
+    ///
+    /// Defaults to [`CompileMode::Background`].
+    pub compile_mode: CompileMode,
+
+    /// The number of compile threads. Zero derives it as `clamp(ceil(cpus / 2), 1, 4)`.
+    ///
+    /// Defaults to `0`.
+    pub worker_count: usize,
+
+    /// The number of compile jobs that each worker queues.
+    ///
+    /// Defaults to `64`.
+    pub worker_queue_capacity: usize,
+
+    /// The most compile jobs in flight. Requests above it are dropped.
+    ///
+    /// Defaults to `2048`.
+    pub max_pending_jobs: usize,
+
+    /// The most compiled code that the runtime keeps resident, in bytes, with the least recently
+    /// used programs evicted above it. Zero is no limit. Bytecode that holds compiled code keeps
+    /// it alive after the runtime evicts it.
+    ///
+    /// Defaults to 1 GiB.
+    pub code_cache_bytes: usize,
+
+    /// How long a resident program may go unused before the runtime evicts it, or `None` to keep
+    /// it.
+    ///
+    /// Defaults to one hour.
+    pub idle_evict: Option<Duration>,
+
+    /// How often the runtime sweeps for programs to evict, and the length of one recency epoch.
+    ///
+    /// Defaults to one minute.
+    pub eviction_sweep_interval: Duration,
+
+    /// How long a compile job may run in a helper process before the runtime kills the process.
+    ///
+    /// Defaults to five seconds.
+    pub compile_timeout: Duration,
+
+    /// How long a caller waits for a compile job that it needs, in [`CompileMode::Blocking`].
+    ///
+    /// Defaults to 30 seconds.
+    pub sync_compile_timeout: Duration,
 
     /// Where compiling runs.
     ///
@@ -92,10 +139,41 @@ pub struct RuntimeConfig {
     pub single_error: bool,
 }
 
+impl RuntimeConfig {
+    /// The config for `tempo`: [`TierConfig::tempo`], and a pool for the 8 core minimum
+    /// validators, which also build blocks and compute the state root, and for a hot set of a few
+    /// dozen contracts.
+    pub fn tempo() -> Self {
+        Self {
+            tier: TierConfig::tempo(),
+            worker_count: 2,
+            max_pending_jobs: 256,
+            code_cache_bytes: 128 << 20,
+            idle_evict: Some(Duration::from_secs(15 * 60)),
+            ..Self::default()
+        }
+    }
+
+    /// A config that compiles every bytecode at its first frame and waits for it, for tests and
+    /// debugging.
+    pub fn eager() -> Self {
+        Self { tier: TierConfig::eager(), compile_mode: CompileMode::Blocking, ..Self::default() }
+    }
+}
+
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             tier: TierConfig::default(),
+            compile_mode: CompileMode::Background,
+            worker_count: 0,
+            worker_queue_capacity: 64,
+            max_pending_jobs: 2_048,
+            code_cache_bytes: 1 << 30,
+            idle_evict: Some(Duration::from_secs(60 * 60)),
+            eviction_sweep_interval: Duration::from_secs(60),
+            compile_timeout: Duration::from_secs(5),
+            sync_compile_timeout: Duration::from_secs(30),
             mode: JitMode::InProcess,
             helper_path: None,
             helper_memory_limit_bytes: 0,
@@ -109,6 +187,66 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// How a frame that asks for compiled code gets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompileMode {
+    /// A frame asks for the compilation and goes on in the interpreter. A worker thread compiles
+    /// the code, and later frames run it.
+    #[default]
+    Background,
+    /// A frame waits for the compilation and runs the compiled code.
+    Blocking,
+}
+
+/// The compile pool and cache settings of a [`RuntimeConfig`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub(crate) compile_mode: CompileMode,
+    pub(crate) worker_count: usize,
+    pub(crate) worker_queue_capacity: usize,
+    pub(crate) max_pending_jobs: usize,
+    pub(crate) code_cache_bytes: usize,
+    pub(crate) idle_evict: Option<Duration>,
+    pub(crate) eviction_sweep_interval: Duration,
+    pub(crate) compile_timeout: Duration,
+    pub(crate) sync_compile_timeout: Duration,
+}
+
+impl Limits {
+    /// Returns the number of compile worker threads: `worker_count`, or `clamp(ceil(cpus / 2), 1,
+    /// 4)` if that is zero.
+    pub(crate) fn workers(&self) -> usize {
+        match self.worker_count {
+            0 => {
+                std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(2).clamp(1, 4)
+            }
+            count => count,
+        }
+    }
+
+    /// Returns whether callers wait for each compilation.
+    pub(crate) const fn blocking(&self) -> bool {
+        matches!(self.compile_mode, CompileMode::Blocking)
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        let config = RuntimeConfig::default();
+        Self {
+            compile_mode: config.compile_mode,
+            worker_count: config.worker_count,
+            worker_queue_capacity: config.worker_queue_capacity,
+            max_pending_jobs: config.max_pending_jobs,
+            code_cache_bytes: config.code_cache_bytes,
+            idle_evict: config.idle_evict,
+            eviction_sweep_interval: config.eviction_sweep_interval,
+            compile_timeout: config.compile_timeout,
+            sync_compile_timeout: config.sync_compile_timeout,
+        }
+    }
+}
+
 /// The settings of a backend: the [`RuntimeConfig`] and what the backend derives from the host.
 ///
 /// Tests set the fields that `RuntimeConfig` does not expose.
@@ -118,6 +256,9 @@ pub(crate) struct BackendConfig {
     /// The tier config that the backend was built with, which decides when code is compiled and
     /// bounds the compiled code.
     pub(crate) tier: TierConfig,
+
+    /// The compile pool and cache settings.
+    pub(crate) limits: Limits,
 
     /// Name for the backend thread.
     pub(crate) thread_name: String,
@@ -177,6 +318,17 @@ impl BackendConfig {
             .transpose()?;
         Ok(Self {
             tier: config.tier,
+            limits: Limits {
+                compile_mode: config.compile_mode,
+                worker_count: config.worker_count,
+                worker_queue_capacity: config.worker_queue_capacity,
+                max_pending_jobs: config.max_pending_jobs,
+                code_cache_bytes: config.code_cache_bytes,
+                idle_evict: config.idle_evict,
+                eviction_sweep_interval: config.eviction_sweep_interval,
+                compile_timeout: config.compile_timeout,
+                sync_compile_timeout: config.sync_compile_timeout,
+            },
             store,
             tuning: Tuning {
                 jit_helper_memory_limit_bytes: config.helper_memory_limit_bytes,
@@ -233,6 +385,7 @@ impl Default for BackendConfig {
     fn default() -> Self {
         Self {
             tier: TierConfig { compile: false, ..TierConfig::reth() },
+            limits: Limits::default(),
             thread_name: "evm2-jit-backend".into(),
             store: None,
             tuning: Tuning::default(),
@@ -275,24 +428,6 @@ pub(crate) struct Tuning {
     /// Number of compilations before recycling the compiler to reclaim accumulated memory. `0` is
     /// never.
     pub(crate) compiler_recycle_threshold: usize,
-}
-
-impl BackendConfig {
-    /// Returns the number of compile worker threads: the tier config's, or `clamp(ceil(cpus / 2),
-    /// 1, 4)` if that is zero.
-    pub(crate) fn worker_count(&self) -> usize {
-        match self.tier.worker_count {
-            0 => {
-                std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(2).clamp(1, 4)
-            }
-            count => count,
-        }
-    }
-
-    /// Returns whether callers wait for each compilation.
-    pub(crate) const fn blocking(&self) -> bool {
-        self.tier.is_blocking()
-    }
 }
 
 impl Default for Tuning {
