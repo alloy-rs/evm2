@@ -165,11 +165,7 @@ pub(crate) fn maybe_revert_reason(output: &[u8]) -> Option<String> {
                 err => err.to_string(),
             };
 
-            if reason.is_empty() || reason.trim_matches('\0').is_empty() {
-                None
-            } else {
-                Some(reason)
-            }
+            if reason.is_empty() { None } else { Some(reason) }
         }
         _ => None,
     }
@@ -261,7 +257,7 @@ mod tests {
         let null_bytes_err =
             GenericContractError::Revert(String::from_utf8(vec![0u8; 32]).unwrap().into());
         let encoded = null_bytes_err.abi_encode();
-        assert!(maybe_revert_reason(&encoded).is_none());
+        assert_eq!(maybe_revert_reason(&encoded), Some("\0".repeat(32)));
     }
 
     #[test]
