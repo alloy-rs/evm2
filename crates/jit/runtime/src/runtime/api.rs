@@ -9,11 +9,6 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-#[cfg(test)]
-use alloy_primitives::{B256, Bytes};
-#[cfg(test)]
-use evm2::SpecId;
-
 /// Where the compilation of one program is.
 #[derive(Clone, Debug)]
 pub(crate) enum CompileStatus {
@@ -99,18 +94,6 @@ impl CompiledProgram {
 fn next_serial() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Request to prepare an AOT artifact.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct AotRequest {
-    /// The code hash of the contract bytecode.
-    pub code_hash: B256,
-    /// The raw contract bytecode.
-    pub code: Bytes,
-    /// The EVM spec (hardfork) for compilation.
-    pub spec_id: SpecId,
 }
 
 /// Whether this program was compiled AOT or JIT.

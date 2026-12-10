@@ -1413,14 +1413,16 @@ mod slot_tests {
 
     #[test]
     fn a_disabled_backend_runs_no_compiled_code() {
-        let backend = blocking_backend();
         let mut host = host(SpecId::CANCUN, TierConfig::eager());
         let code = code();
-        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
-        backend.set_enabled(false).unwrap();
-        assert_eq!(run_frame(&backend, &mut host, &code), None);
-        backend.set_enabled(true).unwrap();
-        assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
+        let enabled = blocking_backend();
+        assert_eq!(run_frame(&enabled, &mut host, &code), Some(InstrStop::Return));
+        let disabled = JitBackend::from_config(BackendConfig {
+            tier: TierConfig { compile: false, ..TierConfig::eager() },
+            ..eager()
+        })
+        .unwrap();
+        assert_eq!(run_frame(&disabled, &mut host, &code), None);
     }
 
     #[test]

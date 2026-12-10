@@ -14,22 +14,13 @@ use std::{
     ops::ControlFlow,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use worker::SyncNotifier;
 
-#[cfg(test)]
-use alloy_primitives::B256;
-#[cfg(test)]
-use backend::PrepareAotRequest;
-#[cfg(all(test, feature = "llvm"))]
-use evm2::SpecId;
-
 mod api;
-#[cfg(test)]
-pub(crate) use api::AotRequest;
 #[cfg(all(test, feature = "llvm"))]
 pub(crate) use api::ProgramKind;
 pub(crate) use api::{CompileStatus, CompiledProgram};
@@ -111,10 +102,6 @@ pub(crate) struct BackendShared {
 pub(crate) struct BackendInner {
     /// State shared with the backend thread.
     shared: Arc<BackendShared>,
-    /// Global enable flag.
-    enabled: AtomicBool,
-    /// Whether the backend thread has been spawned and is draining the command channel.
-    started: AtomicBool,
     /// The tier config the backend was built with.
     tier: TierConfig,
     /// The compile pool and cache settings.
@@ -132,21 +119,12 @@ pub(crate) struct BackendInner {
     thread: std::sync::Mutex<Option<BackendThread>>,
     /// Shutdown timeout.
     shutdown_timeout: Duration,
-    /// State for lazily spawning the backend thread.
-    #[debug(skip)]
-    lazy_spawn: std::sync::Mutex<Option<LazySpawnState>>,
 }
 
 /// Returns an owner id that no other backend of this process has.
 fn next_owner() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// State kept around for lazily spawning the backend thread.
-struct LazySpawnState {
-    rx: chan::Receiver<Command>,
-    config: BackendConfig,
 }
 
 /// Backend thread handle and its completion signal.
@@ -234,7 +212,6 @@ impl JitBackend {
             config.host.is_default() || (!config.aot && config.store.is_none()),
             "custom hosts require JIT without an artifact store"
         );
-        let enabled = config.tier.compile;
         let (tx, rx) = chan::bounded::<Command>(config.tuning.channel_capacity);
         let shared = Arc::new(BackendShared {
             resident: ResidentMap::default(),
@@ -243,24 +220,22 @@ impl JitBackend {
             pause_depth: AtomicUsize::new(0),
             stats: Arc::new(RuntimeStats::default()),
         });
-        let this = Self {
+        // A backend that does not compile has no thread, and drops the receiver, so that commands
+        // sent to it fail at once.
+        let thread = config.tier.compile.then(|| Self::start(&shared, rx, &config)).transpose()?;
+        Ok(Self {
             inner: Arc::new(BackendInner {
                 shared,
-                enabled: AtomicBool::new(false),
-                started: AtomicBool::new(false),
                 tier: config.tier,
                 limits: config.limits,
                 owner: next_owner(),
-                host: config.host.clone(),
+                host: config.host,
                 gas_params: config.gas_params,
                 tx,
-                thread: std::sync::Mutex::new(None),
+                thread: std::sync::Mutex::new(thread),
                 shutdown_timeout: config.tuning.shutdown_timeout,
-                lazy_spawn: std::sync::Mutex::new(Some(LazySpawnState { rx, config })),
             }),
-        };
-        this.set_enabled(enabled)?;
-        Ok(this)
+        })
     }
 
     /// Counts a frame that ran compiled code.
@@ -353,17 +328,6 @@ impl JitBackend {
         }
     }
 
-    /// Returns the compiled program of `code_hash` for `spec_id`, if it is resident.
-    #[cfg(all(test, feature = "llvm"))]
-    pub(crate) fn get_compiled(
-        &self,
-        code_hash: B256,
-        spec_id: SpecId,
-    ) -> Option<Arc<CompiledProgram>> {
-        let key = RuntimeCacheKey { code_hash, spec_id };
-        self.inner.shared.resident.get(&key).map(|entry| Arc::clone(&entry))
-    }
-
     /// Returns what tells programs of this backend from those of others in a
     /// [`CompiledCode`](evm2::tier::CompiledCode).
     #[inline]
@@ -393,7 +357,7 @@ impl JitBackend {
     /// pending-job cap, and compiles AOT instead of JIT in AOT mode.
     pub(crate) fn compile_jit(&self, key: RuntimeCacheKey, code: Bytes) -> bool {
         let shared = &*self.inner.shared;
-        if !self.ensure_started_for_enqueue() {
+        if !self.enabled() {
             return false;
         }
         match shared.jobs.entry(key) {
@@ -421,7 +385,7 @@ impl JitBackend {
     /// or when the compilation fails. Use [`status`](Self::status) to retrieve the result after
     /// this returns. Waits at most [`sync_compile_timeout`](RuntimeConfig::sync_compile_timeout).
     pub(crate) fn compile_jit_sync(&self, key: RuntimeCacheKey, code: Bytes) -> eyre::Result<()> {
-        self.ensure_started()?;
+        eyre::ensure!(self.enabled(), "the backend does not compile");
         let (tx, rx) = chan::bounded(1);
         let cmd = Command::CompileJit(CompileJitRequest {
             key,
@@ -444,108 +408,6 @@ impl JitBackend {
         }
     }
 
-    /// Enqueues a single AOT preparation request.
-    ///
-    /// Compilation happens asynchronously on the worker pool. The resulting artifact is
-    /// persisted via [`ArtifactStore::store`] and loaded into the resident map.
-    /// May block during startup or when the command channel is full. If startup fails,
-    /// the request is dropped and a warning is logged.
-    #[cfg(test)]
-    pub(crate) fn prepare_aot(&self, req: AotRequest) {
-        self.prepare_aot_batch(vec![req]);
-    }
-
-    /// Enqueues a single AOT preparation request and blocks until it completes.
-    ///
-    /// Returns `Ok(())` when the preparation attempt completed, whether it
-    /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
-    /// the result after this returns.
-    #[cfg(all(test, feature = "llvm"))]
-    pub(crate) fn prepare_aot_sync(&self, req: AotRequest) -> eyre::Result<()> {
-        self.prepare_aot_batch_sync(vec![req])
-    }
-
-    /// Enqueues a batch of AOT preparation requests.
-    ///
-    /// Blocks if the command channel is full to guarantee delivery. If the backend
-    /// could not be started, the requests are dropped and a warning is logged.
-    #[cfg(test)]
-    pub(crate) fn prepare_aot_batch(&self, reqs: Vec<AotRequest>) {
-        if !self.ensure_started_for_enqueue() {
-            return;
-        }
-        let owned: Vec<PrepareAotRequest> = reqs
-            .into_iter()
-            .map(|r| PrepareAotRequest {
-                key: RuntimeCacheKey { code_hash: r.code_hash, spec_id: r.spec_id },
-                bytecode: r.code,
-                sync_notifier: SyncNotifier::none(),
-            })
-            .collect();
-        let cmd = Command::PrepareAot(owned);
-        let _ = self.inner.tx.send(cmd);
-    }
-
-    /// Enqueues a batch of AOT preparation requests and blocks until they complete.
-    ///
-    /// Returns `Ok(())` when all preparation attempts completed, whether they
-    /// succeeded or failed. Use [`get_compiled`](Self::get_compiled) to retrieve
-    /// the results after this returns.
-    #[cfg(all(test, feature = "llvm"))]
-    pub(crate) fn prepare_aot_batch_sync(&self, reqs: Vec<AotRequest>) -> eyre::Result<()> {
-        self.ensure_started()?;
-        if reqs.is_empty() {
-            return Ok(());
-        }
-
-        let (tx, rx) = chan::bounded(reqs.len());
-        let owned: Vec<PrepareAotRequest> = reqs
-            .into_iter()
-            .map(|r| PrepareAotRequest {
-                key: RuntimeCacheKey { code_hash: r.code_hash, spec_id: r.spec_id },
-                bytecode: r.code,
-                sync_notifier: SyncNotifier::new(tx.clone()),
-            })
-            .collect();
-        let completions = owned.len();
-        let cmd = Command::PrepareAot(owned);
-        self.inner.tx.send(cmd).map_err(|_| eyre::eyre!("backend channel closed"))?;
-        for _ in 0..completions {
-            self.recv_compile_completion(&rx)?;
-        }
-        Ok(())
-    }
-
-    /// Clears the in-memory resident compiled map.
-    ///
-    /// All compiled programs are removed from the map. Active references
-    /// held by callers remain valid until dropped.
-    ///
-    /// Before startup, clears the map in place instead of queueing an undrained command.
-    /// May block waiting for startup or for space in the running backend's command channel.
-    #[cfg(test)]
-    pub(crate) fn clear_resident(&self) {
-        self.send_clear(Command::ClearResident);
-    }
-
-    /// Clears persisted artifacts from the artifact store.
-    ///
-    /// Before startup, clears the store in place instead of queueing an undrained command.
-    /// May block on store I/O, startup, or the running backend's command channel.
-    #[cfg(test)]
-    pub(crate) fn clear_persisted(&self) {
-        self.send_clear(Command::ClearPersisted);
-    }
-
-    /// Clears both the resident map and persisted artifacts.
-    ///
-    /// Before startup, clears both in place instead of queueing an undrained command.
-    /// May block on store I/O, startup, or the running backend's command channel.
-    #[cfg(test)]
-    pub(crate) fn clear_all(&self) {
-        self.send_clear(Command::ClearAll);
-    }
-
     /// Returns whether callers wait for each compilation.
     pub(crate) fn blocking(&self) -> bool {
         self.inner.limits.blocking()
@@ -553,7 +415,7 @@ impl JitBackend {
 
     /// Returns whether the runtime is enabled.
     pub(crate) fn enabled(&self) -> bool {
-        self.inner.enabled.load(Ordering::Relaxed)
+        self.inner.tier.compile
     }
 
     /// Ends one pause, and resumes the helper once all pauses have ended.
@@ -586,7 +448,7 @@ impl JitBackend {
     ///   [`commands_dropped`](RuntimeStatsSnapshot::commands_dropped). Pause/resume signals are
     ///   idempotent and re-issued on the next pause cycle, so a dropped command self-heals.
     fn try_send_control(&self, cmd: Command) {
-        if self.blocking() || !self.inner.started.load(Ordering::Relaxed) {
+        if self.blocking() || !self.enabled() {
             return;
         }
         if self.inner.tx.try_send(cmd).is_err() {
@@ -594,37 +456,17 @@ impl JitBackend {
         }
     }
 
-    /// Sets whether the runtime is enabled, spawning the backend thread on first enable.
-    ///
-    /// When `enabled` is `true` and the backend thread has not been spawned yet, this
-    /// lazily starts it using the config provided at construction time.
-    pub(crate) fn set_enabled(&self, enabled: bool) -> eyre::Result<()> {
-        debug!(enabled, "set_enabled");
-        if enabled {
-            self.ensure_started()?;
-        }
-        self.inner.enabled.store(enabled, Ordering::Relaxed);
-        Ok(())
-    }
-
     /// Returns a point-in-time snapshot of runtime statistics.
     pub fn stats(&self) -> RuntimeStatsSnapshot {
         self.inner.stats()
     }
 
-    /// Spawns the backend thread if it hasn't been started yet.
-    fn ensure_started(&self) -> eyre::Result<()> {
-        self.ensure_started_with(std::thread::Builder::new())
-    }
-
-    fn ensure_started_with(&self, builder: std::thread::Builder) -> eyre::Result<()> {
-        let mut guard = self.inner.lazy_spawn.lock().unwrap();
-        let Some(lazy) = guard.take() else {
-            return Ok(());
-        };
-
-        let LazySpawnState { rx, config } = lazy;
-
+    /// Preloads the AOT artifacts and spawns the backend thread.
+    fn start(
+        shared: &Arc<BackendShared>,
+        rx: chan::Receiver<Command>,
+        config: &BackendConfig,
+    ) -> eyre::Result<BackendThread> {
         debug!(
             blocking = config.limits.blocking(),
             workers = config.limits.workers(),
@@ -634,44 +476,21 @@ impl JitBackend {
         );
 
         // Preload AOT artifacts into the already-allocated resident map.
-        match Self::preload_aot(&config) {
-            Ok(entries) => {
-                for (key, prog) in entries {
-                    self.inner.shared.resident.insert(key, prog);
-                }
-            }
-            Err(e) => {
-                // Restore lazy_spawn so a subsequent attempt can retry.
-                *guard = Some(LazySpawnState { rx, config });
-                return Err(e);
-            }
+        for (key, prog) in Self::preload_aot(config)? {
+            shared.resident.insert(key, prog);
         }
 
         let (done_tx, done_rx) = chan::bounded::<()>(1);
-        let shared = Arc::clone(&self.inner.shared);
-        let backend_rx = rx.clone();
-        let backend_config = config.clone();
-
-        let thread = match builder
+        let (shared, config) = (Arc::clone(shared), config.clone());
+        let handle = std::thread::Builder::new()
             .name(config.thread_name.clone())
             .spawn(move || {
-                let result = backend::run(shared, backend_rx, backend_config);
+                let result = backend::run(shared, rx, config);
                 let _ = done_tx.send(());
                 result
             })
-            .wrap_err("failed to spawn backend thread")
-        {
-            Ok(thread) => thread,
-            Err(error) => {
-                *guard = Some(LazySpawnState { rx, config });
-                return Err(error);
-            }
-        };
-
-        *self.inner.thread.lock().unwrap() = Some(BackendThread { handle: thread, done_rx });
-        self.inner.started.store(true, Ordering::Relaxed);
-        drop(guard);
-        Ok(())
+            .wrap_err("failed to spawn backend thread")?;
+        Ok(BackendThread { handle, done_rx })
     }
 
     /// Preloads AOT artifacts from the store as `Arc<CompiledProgram>`s ready to insert.
@@ -732,39 +551,6 @@ impl JitBackend {
 
         info!(loaded, failed, skipped, "AOT preload complete");
         Ok(out)
-    }
-
-    /// Applies a clear before startup, or queues it after the backend takes ownership.
-    /// The startup lock serializes this decision with AOT preload and thread creation.
-    #[cfg(test)]
-    fn send_clear(&self, command: Command) {
-        let guard = self.inner.lazy_spawn.lock().unwrap();
-        let Some(lazy) = guard.as_ref() else {
-            drop(guard);
-            let _ = self.inner.tx.send(command);
-            return;
-        };
-
-        if matches!(command, Command::ClearResident | Command::ClearAll) {
-            self.inner.shared.resident.clear();
-        }
-        if matches!(command, Command::ClearPersisted | Command::ClearAll)
-            && let Some(store) = lazy.config.store.as_deref()
-            && let Err(error) = store.clear()
-        {
-            warn!(%error, "failed to clear artifact store");
-        }
-    }
-
-    /// Starts the backend before enqueueing a command, logging startup failures.
-    /// Failed startup retains an undrained receiver, so callers must not send to the
-    /// bounded command channel until startup succeeds.
-    fn ensure_started_for_enqueue(&self) -> bool {
-        if let Err(err) = self.ensure_started() {
-            warn!(%err, "failed to start JIT backend, dropping command");
-            return false;
-        }
-        true
     }
 }
 
