@@ -46,7 +46,9 @@
 //! Some instructions also call hooks in the middle of their work, where they hold values that
 //! are not on the stack: [`Hooks::before_message`] and [`Hooks::after_message`] around the child
 //! message of `CALL`, `CALLCODE`, `DELEGATECALL`, `STATICCALL`, `CREATE` and `CREATE2`, and
-//! [`Hooks::after_sstore_write`] between the storage write of `SSTORE` and its gas.
+//! [`Hooks::after_sstore_write`] between the storage write of `SSTORE` and its gas. An instruction
+//! of your own runs them where it wants by passing `hook!()` to a helper generic over
+//! [`HookPoints`].
 //!
 //! This charges 100 more gas for each `SLOAD` that reads an empty slot:
 //!
@@ -85,10 +87,17 @@
 //!
 //! The interpreter runs inspector step hooks around a wrapped opcode. Compiled code runs a
 //! wrapped opcode by calling its instruction, or leaves the frame to the interpreter.
+//!
+//! # Picking logic at runtime
+//!
+//! [`SlotLogic`] is the logic of an instruction as a function pointer over its stack slots, for a
+//! dispatch that picks instructions from a table at runtime, such as one that fuses opcodes into
+//! one handler. [`SlotLogic::new`] builds it for any instruction with logic, wrapped or not, that
+//! runs no child messages.
 
 use super::{
     Gas, InterpreterState, Message, MessageResult, Pc, Result, StackMut, Word,
-    private::{GasInstructionCx, Instruction, InstructionFlags, RawLogic, hooked_result},
+    private::{Instruction, InstructionFlags, split_gas_state},
 };
 use crate::{EvmTypesHost, evm::SStore};
 use alloy_primitives::Address;
@@ -132,6 +141,30 @@ impl<const N: usize> Words for [Word; N] {
             // SAFETY: The caller guarantees `N` writable slots.
             unsafe { *slots.add(N - 1 - i) = word };
         }
+    }
+}
+
+/// What an instruction body, its logic and its hooks run with: the program counter, the gas and the
+/// interpreter state, and through the state the host.
+///
+/// `#[instruction]` gives one to `dynamic_gas` and `hooked` bodies as `cx`, and [`Hooks`] get it
+/// too. A body that reuses another instruction passes it on to that instruction's
+/// [`InstructionLogic::logic`].
+pub struct GasInstructionCx<'a, 'state, 'host, T: EvmTypesHost> {
+    /// Program counter state.
+    pub pc: &'a mut Pc,
+    /// Gas state.
+    pub gas: &'a mut Gas,
+    /// Interpreter state.
+    pub state: &'a mut InterpreterState<'state, 'host, T>,
+    #[doc(hidden)] // Not public API. Please use an existing constructor.
+    pub _non_exhaustive: (),
+}
+
+impl<T: EvmTypesHost> core::fmt::Debug for GasInstructionCx<'_, '_, '_, T> {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GasInstructionCx").finish_non_exhaustive()
     }
 }
 
@@ -299,9 +332,12 @@ impl<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>> Instruction<T> for H
         .union(InstructionFlags::DYNAMIC_GAS)
         .union(if H::HOOKED { InstructionFlags::HOOKED } else { InstructionFlags::empty() });
 
-    // Raw logic carries no flags, so hooks that run child messages get none.
-    const LOGIC: Option<RawLogic<T>> =
-        if I::LOGIC.is_some() && !H::HOOKED { Some(RawLogic::new::<I, H>()) } else { None };
+    // Slot logic carries no flags, so hooks that run child messages get none.
+    const SLOT_LOGIC: Option<SlotLogic<T>> = if I::SLOT_LOGIC.is_some() && !H::HOOKED {
+        Some(SlotLogic::new_unchecked::<I, H>())
+    } else {
+        None
+    };
 
     #[inline(always)]
     fn execute(
@@ -364,11 +400,11 @@ impl<T: EvmTypesHost, I: Hookable<T>, Outer: Hooks<T, I>, Inner: Hooks<T, I>> Ho
                 stop = outputs.map(drop);
                 outputs
             });
-            let outputs = hooked_result(stop, outputs);
+            let outputs = combine_results(stop, outputs);
             stop = outputs.map(drop);
             outputs
         });
-        hooked_result(stop, outputs)
+        combine_results(stop, outputs)
     }
 
     #[inline(always)]
@@ -401,5 +437,241 @@ impl<T: EvmTypesHost, I: Hookable<T>, Outer: Hooks<T, I>, Inner: Hooks<T, I>> Ho
     ) -> Result {
         Inner::after_sstore_write(gas, state, address, sstore)?;
         Outer::after_sstore_write(gas, state, address, sstore)
+    }
+}
+
+/// An instruction's logic over the stack slots it reads and writes, as a function pointer, for
+/// callers that pick instructions from a table at runtime, such as a dispatch that fuses opcodes.
+/// [`InstructionLogic::logic`] is the same logic for callers that know the instruction when they
+/// compile.
+///
+/// [`Self::run`] gets the `max(inputs, outputs)` slots the instruction uses, deepest first, in the
+/// stack's own layout: the inputs fill the first `inputs` slots with the top of the stack last,
+/// and the instruction leaves its outputs in the first `outputs` slots the same way. It does
+/// everything else the instruction does, such as charging dynamic gas or moving `pc`, but checks
+/// no stack bounds and charges no static gas, which the dispatch does. Its caller must keep the
+/// gas in `state` current, as a `dynamic_gas` instruction does. It carries no instruction
+/// flags, so it cannot ask the dispatch to store the interpreter first, as instructions that run
+/// child messages need: [`Self::new`] rejects them.
+pub struct SlotLogic<T: EvmTypesHost> {
+    /// Stack words the instruction reads.
+    pub inputs: u8,
+    /// Stack words the instruction writes.
+    pub outputs: u8,
+    /// Runs the instruction on its slots.
+    pub run: SlotLogicFn<T>,
+}
+
+/// Function signature of [`SlotLogic::run`].
+///
+/// # Safety
+///
+/// The slots must hold the `max(inputs, outputs)` words of the instruction.
+pub type SlotLogicFn<T> =
+    unsafe fn(pc: &mut Pc, state: &mut InterpreterState<'_, '_, T>, slots: &mut [Word]) -> Result;
+
+impl<T: EvmTypesHost> SlotLogic<T> {
+    /// Returns the logic of `I` with hooks `H`.
+    ///
+    /// Fails to compile if `I` or `H` run child messages (`hooked` or [`Hooks::HOOKED`]):
+    ///
+    /// ```compile_fail
+    /// use evm2::{
+    ///     BaseEvmTypes, EvmTypesHost,
+    ///     interpreter::{Hooks, SlotLogic, instructions::sload},
+    /// };
+    ///
+    /// struct RunsMessages;
+    ///
+    /// impl<T: EvmTypesHost> Hooks<T, sload<T>> for RunsMessages {
+    ///     const HOOKED: bool = true;
+    /// }
+    ///
+    /// const LOGIC: SlotLogic<BaseEvmTypes> = SlotLogic::new::<sload<BaseEvmTypes>, RunsMessages>();
+    /// ```
+    pub const fn new<I: InstructionLogic<T>, H: Hooks<T, I::Base>>() -> Self {
+        assert!(
+            !I::FLAGS.contains(InstructionFlags::HOOKED) && !H::HOOKED,
+            "instructions that run child messages have no slot logic"
+        );
+        Self::new_unchecked::<I, H>()
+    }
+
+    /// [`Self::new`] for any instruction with automatic stack handling. The caller checks that it
+    /// runs no child messages.
+    pub(crate) const fn new_unchecked<I: Hookable<T>, H: Hooks<T, I::Base>>() -> Self {
+        assert!(I::Inputs::LEN <= u8::MAX as usize && I::Outputs::LEN <= u8::MAX as usize);
+        Self {
+            inputs: I::Inputs::LEN as u8,
+            outputs: I::Outputs::LEN as u8,
+            run: run_slot_logic::<T, I, H>,
+        }
+    }
+}
+
+impl<T: EvmTypesHost> Clone for SlotLogic<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: EvmTypesHost> Copy for SlotLogic<T> {}
+
+impl<T: EvmTypesHost> core::fmt::Debug for SlotLogic<T> {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotLogic")
+            .field("inputs", &self.inputs)
+            .field("outputs", &self.outputs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The body of [`SlotLogic::run`].
+///
+/// # Safety
+///
+/// See [`SlotLogicFn`].
+unsafe fn run_slot_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
+    pc: &mut Pc,
+    state: &mut InterpreterState<'_, '_, T>,
+    slots: &mut [Word],
+) -> Result {
+    debug_assert!(slots.len() >= I::Inputs::LEN.max(I::Outputs::LEN));
+    let slots = slots.as_mut_ptr();
+    // SAFETY: The caller passes the instruction's slots.
+    let inputs = unsafe { I::Inputs::read(slots) };
+    // SAFETY: `gas` is only used through `cx`.
+    let (gas, state) = unsafe { split_gas_state(state) };
+    let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
+    let outputs = I::logic_hooked::<H>(&mut cx, inputs)?;
+    // SAFETY: The caller passes the instruction's slots.
+    unsafe { outputs.write(slots) };
+    Ok(())
+}
+
+/// The result of an instruction whose body returned `stop` and whose hooks returned `result`.
+///
+/// A failure of the body wins, as it may leave the interpreter state half updated. A successful
+/// halt, such as `STOP`, stays unless the hooks fail.
+#[inline(always)]
+pub(crate) fn combine_results<O>(stop: Result, result: Result<O>) -> Result<O> {
+    match stop {
+        Ok(()) => result,
+        Err(stop) if stop.is_success() => Err(result.err().unwrap_or(stop)),
+        Err(stop) => Err(stop),
+    }
+}
+
+/// The hook points inside an instruction body: the [`Hooks`] that run in the middle of its work,
+/// where it holds values that are not on the stack.
+///
+/// A body passes `hook!()` to a helper generic over `P: HookPoints<T>`, as `SSTORE` does with
+/// `sstore_inner::<_, hook!()>(..)`. In the stack handler `hook!()` is `()`, which runs nothing,
+/// and in the hooked copy of the body it is [`HookPointsOf<Self, H>`](HookPointsOf), which runs
+/// the hooks `H`:
+///
+/// ```
+/// use evm2::{
+///     BaseEvmTypes, EvmTypesHost,
+///     interpreter::{Gas, HookPoints, InterpreterState, Message, Result},
+/// };
+/// use evm2_macros::instruction;
+///
+/// fn send<T: EvmTypesHost, P: HookPoints<T>>(
+///     gas: &mut Gas,
+///     state: &mut InterpreterState<'_, '_, T>,
+///     message: &mut Message<T>,
+/// ) -> Result {
+///     P::before_message(gas, state, message)?;
+///     // Run the message through the host, then `P::after_message`.
+///     Ok(())
+/// }
+///
+/// #[instruction(hooked, EvmTypes = BaseEvmTypes)]
+/// fn custom_call(cx: _) -> Result {
+///     let mut message = Message::<BaseEvmTypes>::default();
+///     send::<_, hook!()>(cx.gas, cx.state, &mut message)
+/// }
+/// ```
+pub trait HookPoints<T: EvmTypesHost> {
+    /// See [`Hooks::before_message`].
+    #[inline(always)]
+    fn before_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Result {
+        let _ = (gas, state, message);
+        Ok(())
+    }
+
+    /// See [`Hooks::after_message`].
+    #[inline(always)]
+    fn after_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &Message<T>,
+        result: &MessageResult<T>,
+    ) -> Result {
+        let _ = (gas, state, message, result);
+        Ok(())
+    }
+
+    /// See [`Hooks::after_sstore_write`].
+    #[inline(always)]
+    fn after_sstore_write(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        address: &Address,
+        sstore: &SStore,
+    ) -> Result {
+        let _ = (gas, state, address, sstore);
+        Ok(())
+    }
+}
+
+/// No hook points: what `hook!()` is in the stack handler.
+impl<T: EvmTypesHost> HookPoints<T> for () {}
+
+/// The hook points of hooks `H` on instruction `I`, which run `H`'s [`Hooks::before_message`],
+/// [`Hooks::after_message`] and [`Hooks::after_sstore_write`].
+pub struct HookPointsOf<I, H>(PhantomData<fn() -> (I, H)>);
+
+impl<I, H> core::fmt::Debug for HookPointsOf<I, H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HookPointsOf").finish_non_exhaustive()
+    }
+}
+
+impl<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I>> HookPoints<T> for HookPointsOf<I, H> {
+    #[inline(always)]
+    fn before_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Result {
+        H::before_message(gas, state, message)
+    }
+
+    #[inline(always)]
+    fn after_message(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        message: &Message<T>,
+        result: &MessageResult<T>,
+    ) -> Result {
+        H::after_message(gas, state, message, result)
+    }
+
+    #[inline(always)]
+    fn after_sstore_write(
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, T>,
+        address: &Address,
+        sstore: &SStore,
+    ) -> Result {
+        H::after_sstore_write(gas, state, address, sstore)
     }
 }
