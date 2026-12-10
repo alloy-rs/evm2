@@ -649,25 +649,34 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             // across setup, which makes the dispatch loop spill the stack pointer.
             match inspector {
                 Some(_) => self.run_inspected(),
-                None => {
-                    // SAFETY: `prepare_run` initialized the host, and the config is only read
-                    // here.
-                    let config = unsafe { self.execution_config_detached() };
-                    core::cfg_select! {
-                        // SAFETY: `prepare_run` prepared the interpreter, and the config is the one
-                        // of its message.
-                        dispatch_match => unsafe { (config.match_loop)(self) },
-                        _ => dispatch::run(self, config.instructions),
-                    }
-                }
+                // SAFETY: `prepare_run` prepared the interpreter.
+                None => unsafe { self.run_plain() },
             }
         };
         self.finish_run(stop)
     }
 
+    /// Runs the frame on the plain loop of its config, which calls no step hooks. A hooked
+    /// instruction still requests a reload when it changes the config of an installed inspector.
+    ///
+    /// # Safety
+    ///
+    /// `prepare_run` must have prepared the interpreter.
+    #[inline(always)]
+    unsafe fn run_plain(&mut self) -> InstrStop {
+        // SAFETY: `prepare_run` initialized the host, and the config is only read here.
+        let config = unsafe { self.execution_config_detached() };
+        core::cfg_select! {
+            // SAFETY: The caller prepared the interpreter, and the config is the one of its
+            // message.
+            dispatch_match => unsafe { (config.match_loop)(self) },
+            _ => dispatch::run(self, config.instructions),
+        }
+    }
+
     /// Runs the frame for its inspector's config, and again for the new config each time a child
-    /// message changes it. A config without step hooks runs the match loop, if the backend has
-    /// one, and any other config runs a table.
+    /// message changes it. A config without step hooks runs the plain loop, and any other config
+    /// runs a table.
     ///
     /// Only `self` is live across the dispatch call, which recurses once per nested frame.
     #[inline(always)]
@@ -683,20 +692,11 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             let instructions = unsafe { &*instructions };
             let stop = if self.steps == OpcodeSet::ALL {
                 dispatch::run(self, instructions)
+            } else if self.steps == OpcodeSet::EMPTY {
+                // SAFETY: `prepare_run` prepared the interpreter.
+                unsafe { self.run_plain() }
             } else {
-                core::cfg_select! {
-                    dispatch_match => {
-                        if self.steps == OpcodeSet::EMPTY {
-                            // SAFETY: prepare_run installed this frame and its config. Hooked
-                            // opcodes still request a reload when a callback changes the inspector
-                            // config.
-                            unsafe { (self.execution_config_detached().match_loop)(self) }
-                        } else {
-                            self.run_inspected_table(instructions)
-                        }
-                    }
-                    _ => self.run_inspected_table(instructions),
-                }
+                self.run_inspected_table(instructions)
             };
             if stop != InstrStop::Reload {
                 return stop;
@@ -707,9 +707,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         }
     }
 
-    /// Runs a frame that steps some opcodes, or none unless the match loop runs those. Behind a
-    /// call, so that its loops are not copies inlined into `run_inner`, where they compile worse
-    /// than the loop for no inspector.
+    /// Runs a frame that steps some opcodes. Behind a call, so that its loops are not copies
+    /// inlined into `run_inner`, where they compile worse than the loop for no inspector.
     #[inline(never)]
     fn run_inspected_table(&mut self, instructions: &InstrTable<T>) -> InstrStop {
         dispatch::run(self, instructions)
