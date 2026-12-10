@@ -607,20 +607,22 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             // across setup, which makes the dispatch loop spill the stack pointer.
             match inspector {
                 Some(_) => self.run_inspected(),
-                None => {
-                    // SAFETY: `prepare_run` initialized the host, and the config is only read
-                    // here.
-                    let config = unsafe { self.execution_config_detached() };
-                    core::cfg_select! {
-                        // SAFETY: `prepare_run` prepared the interpreter, and the config is the one
-                        // of its message.
-                        dispatch_match => unsafe { (config.match_loop)(self) },
-                        _ => dispatch::run(self, config.instructions),
-                    }
-                }
+                None => self.run_without_steps(),
             }
         };
         self.finish_run(stop)
+    }
+
+    /// Runs the backend's plain dispatch loop until the frame stops or an inspector changes steps.
+    #[inline(always)]
+    fn run_without_steps(&mut self) -> InstrStop {
+        // SAFETY: `prepare_run` installed the host and the config of this frame's message.
+        let config = unsafe { self.execution_config_detached() };
+        core::cfg_select! {
+            // SAFETY: The frame is prepared and does not require opcode step hooks.
+            dispatch_match => unsafe { (config.match_loop)(self) },
+            _ => dispatch::run(self, config.instructions),
+        }
     }
 
     /// Runs the frame for its inspector's config, and again for the new config each time a child
@@ -636,24 +638,19 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                 cold_path();
                 return stop;
             }
-            let instructions = self.select_inspect_table();
-            // SAFETY: The table is a static one, or the one `self` holds until the next selection.
-            let instructions = unsafe { &*instructions };
-            let stop = if self.steps == OpcodeSet::ALL {
-                dispatch::run(self, instructions)
+            // SAFETY: `run_inner` installed the inspector for the duration of this run.
+            let inspector = unsafe { self.inspector.unwrap_unchecked().as_ref() };
+            self.steps = inspector.inspector_config().steps();
+            let stop = if self.steps == OpcodeSet::EMPTY {
+                self.run_without_steps()
             } else {
-                core::cfg_select! {
-                    dispatch_match => {
-                        if self.steps == OpcodeSet::EMPTY {
-                            // SAFETY: prepare_run installed this frame and its config. Hooked
-                            // opcodes still request a reload when a callback changes the inspector
-                            // config.
-                            unsafe { (self.execution_config_detached().match_loop)(self) }
-                        } else {
-                            self.run_inspected_table(instructions)
-                        }
-                    }
-                    _ => self.run_inspected_table(instructions),
+                let instructions = self.select_inspect_table();
+                // SAFETY: The table is static or held by `self` until the next selection.
+                let instructions = unsafe { &*instructions };
+                if self.steps == OpcodeSet::ALL {
+                    dispatch::run(self, instructions)
+                } else {
+                    self.run_inspected_table(instructions)
                 }
             };
             if stop != InstrStop::Reload {
@@ -665,43 +662,29 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         }
     }
 
-    /// Runs a frame that steps some opcodes, or none unless the match loop runs those. Behind a
-    /// call, so that its loops are not copies inlined into `run_inner`, where they compile worse
-    /// than the loop for no inspector.
+    /// Runs a frame that steps a sparse set of opcodes. Behind a call, so that its loops are not
+    /// copies inlined into `run_inner`, where they compile worse than the loop for no inspector.
     #[inline(never)]
     fn run_inspected_table(&mut self, instructions: &InstrTable<T>) -> InstrStop {
         dispatch::run(self, instructions)
     }
 
-    /// Records the opcodes the inspector steps now and returns the table that the table loop runs.
-    /// The dispatch loop calls the hooks around the plain handlers. Not inlined, so that its
-    /// temporaries stay out of the frame of `run_inspected`.
+    /// Returns the plain table. The dispatch loop invokes the configured step hooks.
     #[cfg(not(tco))]
-    #[inline(never)]
+    #[inline]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {
-        // SAFETY: `prepare_run` initialized the host. The config is read again on each reload and
-        // only its static tables are used, so nothing outlives a replaced config.
-        let config = unsafe { self.execution_config_detached() };
-        // SAFETY: `run_inner` installed the inspector, which is valid for this run.
-        let inspector = unsafe { self.inspector.unwrap_unchecked().as_ref() };
-        self.steps = inspector.inspector_config().steps();
-        config.instructions
+        // SAFETY: `prepare_run` initialized the host. Only the static table escapes.
+        unsafe { self.execution_config_detached().instructions }
     }
 
-    /// Records the opcodes the inspector steps now and returns the table for them. Not inlined, so
-    /// that its temporaries stay out of the frame of `run_inspected`.
+    /// Selects the table for a nonempty step set. Keep the sparse table temporaries out of the
+    /// recursive dispatch frame.
     #[cfg(tco)]
     #[inline(never)]
     fn select_inspect_table(&mut self) -> *const InstrTable<T> {
         // SAFETY: `prepare_run` initialized the host. The config is read again on each reload and
         // only its static tables are used, so nothing outlives a replaced config.
         let config = unsafe { self.execution_config_detached() };
-        // SAFETY: `run_inner` installed the inspector, which is valid for this run.
-        let inspector = unsafe { self.inspector.unwrap_unchecked().as_ref() };
-        self.steps = inspector.inspector_config().steps();
-        if self.steps == OpcodeSet::EMPTY {
-            return config.instructions;
-        }
         if self.steps == OpcodeSet::ALL {
             return config.inspect_instructions;
         }
