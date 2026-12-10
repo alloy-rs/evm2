@@ -19,7 +19,7 @@ use crate::{
     bytecode::Bytecode,
     evm::{
         AccountInfo,
-        handler::{DefaultTxHandlerHooks, GasSettlement},
+        handler::{DefaultTxHandlerHooks, GasSettlement, TxHandlerHooks},
     },
     interpreter::{
         GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult,
@@ -864,6 +864,19 @@ pub fn finalize_gas<'a, T: EvmTypes>(
     })
 }
 
+// Record the validation minimum independently of any refunds applied by the settlement hook.
+#[inline]
+fn settle_transaction<T: EvmTypes, H: TxHandlerHooks<T>>(
+    host: &mut Evm<'_, T>,
+    envelope: &T::Tx,
+    settlement: GasSettlement<T>,
+    intrinsic_gas_required: u64,
+) -> HandlerResult<TxResult<T>> {
+    let mut result = H::settle_transaction(host, envelope, settlement)?;
+    result.intrinsic_gas_required = intrinsic_gas_required;
+    Ok(result)
+}
+
 /// Returns `(total_gas_spent, state_gas_spent)` for a settled transaction-level gas tracker.
 ///
 /// `tx_gas_limit` is the execution gas limit plus the state-gas reservoir the transaction started
@@ -983,7 +996,7 @@ mod tests {
         BaseEvmTypes, ExecutionConfig, Precompiles,
         constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM,
         env::BlockEnvExt,
-        evm::{InMemoryDB, handler::TxHandlerHooks},
+        evm::InMemoryDB,
         interpreter::{Host, InstrStop, op},
         registry::TxRegistry,
     };
@@ -1056,6 +1069,67 @@ mod tests {
             assert_eq!(result.floor_gas, 31_050);
             assert_eq!(result.tx_gas_used(), 31_050);
         }
+    }
+
+    #[test]
+    fn intrinsic_gas_required_keeps_upfront_state_gas_after_refund() {
+        struct StateSurcharge;
+
+        impl TxHandlerHooks<BaseEvmTypes> for StateSurcharge {
+            fn adjust_intrinsic_gas(
+                _host: &mut Evm<'_, BaseEvmTypes>,
+                _envelope: &TxEnvelope,
+                _intrinsic: &mut u64,
+                initial_state_gas: &mut u64,
+                _floor_gas: &mut u64,
+            ) -> HandlerResult<()> {
+                *initial_state_gas = 100;
+                Ok(())
+            }
+
+            fn settle_transaction(
+                host: &mut Evm<'_, BaseEvmTypes>,
+                _envelope: &TxEnvelope,
+                mut gas: GasSettlement<BaseEvmTypes>,
+            ) -> HandlerResult<TxResult<BaseEvmTypes>> {
+                // Simulate a handler returning part of an upfront state charge after validation.
+                gas.initial_state_gas -= 40;
+                let reservoir = gas.result.gas.reservoir();
+                gas.result.gas.set_reservoir(reservoir + 40);
+                default_settle_gas(host, gas)
+            }
+        }
+
+        let caller = Address::with_last_byte(0xaa);
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 12_100,
+                to: TxKind::Call(caller),
+                ..TxLegacy::default()
+            }),
+            caller,
+        );
+        let registry = TxRegistry::new().with_handler(
+            0,
+            TxEnvelope::as_legacy,
+            handler(
+                legacy::prepare_with_hooks::<BaseEvmTypes, StateSurcharge>,
+                legacy::execute_prepared::<BaseEvmTypes, StateSurcharge>,
+            ),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::AMSTERDAM,
+            BlockEnvExt::default(),
+            registry,
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::AMSTERDAM),
+        );
+
+        let result = evm.call_tx(&tx).unwrap();
+        assert!(result.is_success());
+        assert_eq!(result.intrinsic_gas_required, 12_100);
+        assert_eq!(result.state_gas_spent, 60);
+        assert_eq!(result.tx_gas_used(), 12_060);
     }
 
     #[test]

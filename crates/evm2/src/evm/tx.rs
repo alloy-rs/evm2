@@ -56,13 +56,6 @@ pub struct TxResultExt<E = ()> {
 }
 
 impl<E> TxResultExt<E> {
-    /// Records the gas limit required by intrinsic validation without changing settled gas usage.
-    #[inline]
-    pub const fn with_intrinsic_gas_required(mut self, intrinsic_gas_required: u64) -> Self {
-        self.intrinsic_gas_required = intrinsic_gas_required;
-        self
-    }
-
     /// Replaces the extension, preserving all other transaction result fields.
     #[inline]
     pub fn with_ext<F>(self, ext: F) -> TxResultExt<F> {
