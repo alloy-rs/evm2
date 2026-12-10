@@ -1116,9 +1116,7 @@ impl JsEvmContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracing::js::builtins::{
-        bytes_from_value, json_stringify, register_builtins, to_serde_value,
-    };
+    use crate::tracing::js::builtins::{bytes_from_value, register_builtins, to_serde_value};
     use alloc::vec;
     use boa_engine::{Source, object::builtins::JsUint8Array};
     use core::convert::Infallible;
@@ -1481,9 +1479,6 @@ mod tests {
         });
 
         let res = result_fn.call(&eval, &[], &mut context).unwrap();
-        let val = json_stringify(res.clone(), &mut context).unwrap().to_std_string().unwrap();
-        assert_eq!(val, r#"[{"value":"35000"}]"#);
-
         let val = to_serde_value(res, &mut context).unwrap();
         assert!(val.is_array());
         let s = val.to_string();
@@ -1554,8 +1549,8 @@ mod tests {
         });
 
         let res = result_fn.call(&eval, &[], &mut context).unwrap();
-        let val = json_stringify(res, &mut context).unwrap().to_std_string().unwrap();
-        assert_eq!(val, r#"["0000000000000000000000000000000000000000:88b8;88b8"]"#);
+        let val = to_serde_value(res, &mut context).unwrap();
+        assert_eq!(val.to_string(), r#"["0000000000000000000000000000000000000000:88b8;88b8"]"#);
     }
 
     #[test]
