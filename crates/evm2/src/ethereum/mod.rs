@@ -23,7 +23,7 @@ use crate::{
     },
     interpreter::{
         GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult,
-        MessageResultExt, gas::WARM_STORAGE_READ_COST,
+        MessageResultExt,
     },
     registry::{HandlerError, HandlerResult, TxRegistry, handler},
     utils::{b256_to_word, num_words},
@@ -614,8 +614,10 @@ pub fn prepare_initial_frame<'a, T: EvmTypes>(
                     // cold premium after the load. The load is skipped when the cold premium is
                     // unaffordable, keeping a cold, unafforded target out of the block access
                     // list.
-                    let cold_additional = host.version().gas_params.cold_account_additional_cost();
-                    if tx_gas.spend(u64::from(WARM_STORAGE_READ_COST)).is_err() {
+                    let gas_params = &host.version().gas_params;
+                    let warm = gas_params.get(GasId::WarmStorageReadCost);
+                    let cold_additional = gas_params.cold_account_additional_cost();
+                    if tx_gas.spend(warm).is_err() {
                         return Ok(halted(host));
                     }
                     let skip_cold_load = tx_gas.remaining() < cold_additional;
@@ -1754,5 +1756,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[rstest::rstest]
+    fn initial_delegation_access_charges_configured_warm_cost(#[values(0, 1)] shortfall: u64) {
+        let target = Address::with_last_byte(0x55);
+        let delegated = Address::with_last_byte(0x33);
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(
+            &target,
+            AccountInfo::default().with_code(Bytecode::new_eip7702(delegated)),
+        );
+        database.insert_account_info(
+            &delegated,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[op::STOP]))),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::AMSTERDAM,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            Precompiles::base(SpecId::AMSTERDAM),
+        );
+        evm.gas_params_mut().set(GasId::WarmStorageReadCost, 200);
+        let access = 200 + evm.version().gas_params.cold_account_additional_cost();
+
+        // The cold delegate needs the configured warm cost plus the cold premium; one gas less
+        // halts before the load.
+        let mut tx_gas = GasTracker::new_with_execution_gas_and_reservoir(access - shortfall, 0);
+        let frame = prepare_initial_frame(
+            &mut evm,
+            Address::with_last_byte(0xaa),
+            0,
+            TxKind::Call(target),
+            &Bytes::new(),
+            U256::ZERO,
+            &mut tx_gas,
+        )
+        .unwrap();
+        assert_eq!(frame.runtime_oog, shortfall > 0);
+        assert_eq!(frame.message.gas_limit, if shortfall > 0 { access - 1 } else { 0 });
     }
 }
