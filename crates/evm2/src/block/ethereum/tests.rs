@@ -4,11 +4,13 @@ use crate::{
     block::BlockExecutionError,
     bytecode::Bytecode,
     env::BlockEnvExt,
-    ethereum::ethereum_tx_registry,
+    ethereum::{TxEnvelope, ethereum_tx_registry},
     evm::{
         AccountInfo, BEACON_ROOTS_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS, HISTORY_STORAGE_ADDRESS,
         InMemoryDB, WITHDRAWAL_REQUEST_ADDRESS,
     },
+    interpreter::{Host, MessageExt},
+    registry::{HandlerResult, TxRegistry, TxRequest, handler},
     utils::b256_to_word,
 };
 use alloc::vec;
@@ -159,6 +161,53 @@ fn rejects_transaction_over_block_gas() {
             }
         )
     ));
+}
+
+#[test]
+fn rejects_transaction_over_block_gas_when_handler_skips_tx_gas_limit_cap() {
+    // A custom handler that skips EIP-7825 runs the full gas limit, so block admission must
+    // compare the uncapped gas limit with the remaining block gas.
+    fn prepare(req: &mut TxRequest<'_, '_, BaseEvmTypes, TxLegacy>) -> HandlerResult<MessageExt> {
+        Ok(MessageExt {
+            gas_limit: req.tx.gas_limit,
+            destination: RECIPIENT,
+            code_address: RECIPIENT,
+            caller: req.tx.signer(),
+            // JUMPDEST PUSH1 0 JUMP: burns all gas.
+            code: Bytecode::new_legacy(vec![0x5b, 0x60, 0x00, 0x56].into()),
+            ..MessageExt::default()
+        })
+    }
+    fn execute(
+        req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>,
+        mut message: MessageExt,
+    ) -> HandlerResult<TxResult<BaseEvmTypes>> {
+        let result = req.host.execute_message(&mut message)?;
+        Ok(TxResult::<BaseEvmTypes> {
+            status: result.is_success(),
+            total_gas_spent: req.tx.gas_limit - result.gas.remaining(),
+            ..Default::default()
+        })
+    }
+
+    let spec = SpecId::OSAKA;
+    let block = BlockEnvExt { gas_limit: U256::from(30_000_000), ..BlockEnvExt::default() };
+    let registry =
+        TxRegistry::new().with_handler(0, TxEnvelope::as_legacy, handler(prepare, execute));
+    let evm = Evm::new(spec, block, registry, database(), Precompiles::base(spec));
+    let mut executor =
+        EthBlockExecutor::new(evm, ctx(), EthBlockRules::default(), EthReceiptBuilder);
+    let error = executor.execute_transaction(&transfer(100_000_000)).unwrap_err();
+    assert!(matches!(
+        error,
+        BlockExecutionError::Validation(
+            BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                transaction_gas_limit: 100_000_000,
+                block_available_gas: 30_000_000,
+            }
+        )
+    ));
+    assert!(executor.receipts().is_empty());
 }
 
 #[test]

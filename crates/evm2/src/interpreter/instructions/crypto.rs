@@ -11,7 +11,8 @@ pub fn keccak256(cx: _, [offset, len]: [Word]) -> Result<out> {
     } else {
         let offset = offset.to_usize()?;
         cx.state.resize_memory(cx.gas, offset, len)?;
-        keccak256_hash(cx.state.memory().slice(offset, len))
+        // SAFETY: `resize_memory` succeeded for this range.
+        keccak256_hash(unsafe { cx.state.memory().slice_unchecked(offset, len) })
     };
     *out = hash.into();
 }
