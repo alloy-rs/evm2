@@ -244,24 +244,11 @@ fn run_program<'frame, 'host, T: EvmTypesHost>(
     Some(unsafe { program.func.call_with_interpreter(interpreter) })
 }
 
-/// A runner that runs nothing and applies a tier config to the EVM it is set on.
+/// Gives `host` the tier config `tier`, as an execution config with it does.
 #[cfg(test)]
-#[derive(Debug)]
-struct Tier(TierConfig);
-
-#[cfg(test)]
-impl<T: EvmTypesHost> InterpreterRunner<T> for Tier {
-    fn run<'frame, 'host>(
-        &self,
-        _interpreter: &mut Interpreter<'frame, 'host, T>,
-        _host: &mut T::Host<'host>,
-    ) -> Option<InstrStop> {
-        None
-    }
-
-    fn tier_config(&self) -> Option<TierConfig> {
-        Some(self.0)
-    }
+fn set_tier<T: evm2::EvmTypes>(host: &mut evm2::Evm<'_, T>, tier: TierConfig) {
+    let config = host.execution_config().clone().with_tier(tier);
+    host.set_block_and_execution_config_within_spec(*host.block(), config);
 }
 
 #[cfg(test)]
@@ -338,7 +325,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
+        set_tier(&mut host, TierConfig::eager());
         let message = MessageExt {
             gas_limit,
             code: Bytecode::new_legacy(Bytes::copy_from_slice(code)),
@@ -472,7 +459,7 @@ mod tests {
             EmptyDB::default(),
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
+        set_tier(&mut host, TierConfig::eager());
 
         assert_eq!(
             run_interpreter(
@@ -500,7 +487,7 @@ mod tests {
             EmptyDB::default(),
             Precompiles::base(SpecId::CANCUN),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
+        set_tier(&mut host, TierConfig::eager());
 
         let backend = blocking_backend();
         assert_eq!(run_interpreter(&backend, &mut interpreter, &mut host), None);
@@ -523,7 +510,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
+        set_tier(&mut host, TierConfig::eager());
         let supports = |backend: &JitBackend| {
             InterpreterRunner::<BaseEvmTypes>::supports(&backend.runner(), host.execution_config())
         };
@@ -868,7 +855,7 @@ mod tests {
                 database,
                 Precompiles::base(SpecId::CANCUN),
             );
-            host.set_interpreter_runner(Tier(TierConfig::eager()));
+            set_tier(&mut host, TierConfig::eager());
             host.tx_env_mut().gas_price = Word::from(10);
             host.state_mut().prewarm(&caller);
             host.state_mut().prewarm(&outer);
@@ -952,7 +939,7 @@ mod tests {
                         database,
                         Precompiles::base(SpecId::PRAGUE),
                     );
-                    host.set_interpreter_runner(Tier(TierConfig::eager()));
+                    set_tier(&mut host, TierConfig::eager());
                     host.warm_precompiles();
                     host.state_mut().prewarm(&caller);
                     host.state_mut().prewarm(&parent);
@@ -1018,7 +1005,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
+        set_tier(&mut host, TierConfig::eager());
         // `0 ** (2^256 - 1)`: the exponent's 32 bytes cost more than `u32::MAX` gas in one section.
         let mut code = vec![op::PUSH32];
         code.extend([0xff; 32]);
@@ -1111,7 +1098,7 @@ mod tests {
                             database,
                             Precompiles::base(spec),
                         );
-                        host.set_interpreter_runner(Tier(TierConfig::eager()));
+                        set_tier(&mut host, TierConfig::eager());
                         host.set_initial_call_depth(initial_call_depth);
                         if with_jit {
                             host.set_interpreter_runner(backend.runner());
@@ -1172,7 +1159,7 @@ mod slot_tests {
         tests::{blocking_backend, eager},
         *,
     };
-    use crate::runtime::{BackendConfig, Limits};
+    use crate::runtime::{BackendConfig, Limits, tests::poll_until};
     use alloy_primitives::Bytes;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles,
@@ -1182,7 +1169,7 @@ mod slot_tests {
         interpreter::{MessageExt, op},
         tier::TierConfig,
     };
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const RET42: &[u8] =
         &[op::PUSH1, 0x42, op::PUSH0, op::MSTORE, op::PUSH1, 0x20, op::PUSH0, op::RETURN];
@@ -1199,7 +1186,7 @@ mod slot_tests {
             EmptyDB::default(),
             Precompiles::base(spec),
         );
-        host.set_interpreter_runner(Tier(tier));
+        set_tier(&mut host, tier);
         host
     }
 
@@ -1229,11 +1216,9 @@ mod slot_tests {
 
     fn wait_ready(backend: &JitBackend, code: &Bytecode, spec: SpecId) {
         let key = RuntimeCacheKey { code_hash: code.hash_slow(), spec_id: spec };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !matches!(backend.status(&key), CompileStatus::Ready(_)) {
-            assert!(Instant::now() < deadline, "timed out waiting for the compilation");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        poll_until(Duration::from_secs(30), || {
+            matches!(backend.status(&key), CompileStatus::Ready(_)).then_some(())
+        });
     }
 
     #[test]
@@ -1252,11 +1237,9 @@ mod slot_tests {
         // The backend forgets the program, and the bytecode keeps running it.
         backend.clear_resident();
         let key = RuntimeCacheKey { code_hash: code.hash_slow(), spec_id: SpecId::CANCUN };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !matches!(backend.status(&key), CompileStatus::Absent) {
-            assert!(Instant::now() < deadline, "the backend kept the program");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        poll_until(Duration::from_secs(10), || {
+            matches!(backend.status(&key), CompileStatus::Absent).then_some(())
+        });
         for runs in 2..=4 {
             assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
             assert_eq!(backend.stats().compiled_runs, runs);
@@ -1464,11 +1447,7 @@ mod slot_tests {
         };
 
         let first = program().last_used.load(Ordering::Relaxed);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while backend.epoch() < first + 3 {
-            assert!(Instant::now() < deadline, "the epoch did not advance");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        poll_until(Duration::from_secs(10), || (backend.epoch() >= first + 3).then_some(()));
         assert!(program().last_used.load(Ordering::Relaxed) < backend.epoch());
         assert_eq!(run_frame(&backend, &mut host, &code), Some(InstrStop::Return));
         assert!(program().last_used.load(Ordering::Relaxed) >= first + 3);
@@ -1527,7 +1506,7 @@ mod custom_host_tests {
             EmptyDB::default(),
             NoPrecompiles::default(),
         );
-        host.set_interpreter_runner(Tier(TierConfig::eager()));
+        set_tier(&mut host, TierConfig::eager());
         // Exercise all direct message-field loads plus host and memory builtins.
         let message = MessageExt {
             gas_limit: 100_000,
@@ -1730,7 +1709,7 @@ mod custom_host_tests {
                 EmptyDB::default(),
                 NoPrecompiles::default(),
             );
-            host.set_interpreter_runner(Tier(TierConfig::eager()));
+            set_tier(&mut host, TierConfig::eager());
             host
         };
         let message = Box::leak(Box::new(MessageExt {

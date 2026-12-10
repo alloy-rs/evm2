@@ -30,7 +30,7 @@ fn indexed_bytecode(i: u8) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// Helper: polls `f` until it returns `Some(T)` or the deadline is reached.
-fn poll_until<T>(timeout: std::time::Duration, mut f: impl FnMut() -> Option<T>) -> T {
+pub(crate) fn poll_until<T>(timeout: std::time::Duration, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(v) = f() {

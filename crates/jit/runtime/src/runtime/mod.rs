@@ -77,7 +77,7 @@ pub fn maybe_run_jit_helper() -> eyre::Result<ControlFlow<()>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// State shared between [`JitBackend`] (via [`BackendInner`]) and the backend
 /// thread.
