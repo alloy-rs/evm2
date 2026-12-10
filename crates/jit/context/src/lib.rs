@@ -28,12 +28,13 @@ pub use arch::evm2_jit_exit;
 
 /// Returns `true` if compiled code can run the interpreter's frame.
 ///
-/// Compiled code keeps the remaining gas in a signed counter, so a frame with more than
-/// `i64::MAX` gas must run on the interpreter. Check this before calling
+/// Compiled code keeps remaining gas in a signed counter, so a frame whose gas can exceed
+/// `i64::MAX` must run on the interpreter. That includes spilled state gas, which a later
+/// refill can credit back to remaining. Check this before calling
 /// [`EvmCompilerFn::call_with_interpreter`] or [`EvmCompilerFn::call`].
 #[inline]
 pub const fn can_run_compiled<T: EvmTypesHost>(interpreter: &Interpreter<'_, '_, T>) -> bool {
-    interpreter.gas().remaining() <= i64::MAX as u64
+    interpreter.gas().remaining_excluding_state_spill() <= i64::MAX as u64
 }
 
 /// The EVM bytecode compiler runtime context.
@@ -921,5 +922,24 @@ mod tests {
         let f1 = EvmCompilerFn::new(test_fn).into_inner();
         let f2 = EvmCompilerFn::new(__test_fn).into_inner();
         assert!(core::ptr::fn_addr_eq(f1, f2), "{f1:?} != {f2:?}");
+    }
+
+    #[test]
+    fn compiled_eligibility_includes_refundable_state_gas() {
+        for (remaining, spill, expected) in [
+            (0, 0, true),
+            (i64::MAX as u64, 0, true),
+            (i64::MAX as u64 - 10, 10, true),
+            (i64::MAX as u64, 10, false),
+            (i64::MAX as u64 + 1, 0, false),
+            (u64::MAX, 1, false),
+        ] {
+            let message = Message::<BaseEvmTypes>::default();
+            let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
+            let mut gas = Gas::new(remaining);
+            gas.add_state_gas_spilled(spill);
+            interpreter.set_gas(gas);
+            assert_eq!(can_run_compiled(&interpreter), expected, "{remaining} + {spill}");
+        }
     }
 }
