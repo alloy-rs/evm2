@@ -5,6 +5,7 @@ mod consistency;
 mod raw_struct_logs;
 mod refund_counter;
 mod runtime_oog;
+mod transaction_logs;
 
 use crate::utils::{
     AccountInfo, Bytecode, Context, ETH_TRANSFER_LOG_ADDRESS, SpecId, TransactTo, TxEnv,
@@ -1704,15 +1705,15 @@ fn test_geth_prestate_disable_code_in_diff_mode() {
 }
 
 #[test]
-fn test_geth_calltracer_null_bytes_revert_reason_omitted() {
+fn test_geth_calltracer_raw_null_bytes_revert_reason_omitted() {
     /*
-    Test that verifies revertReason field is omitted when revert data contains only null bytes.
-    This simulates scenarios where contract reverts with empty or null-byte-only data,
-    ensuring compatibility with Geth behavior of omitting such meaningless revert reasons.
+    Test that verifies revertReason field is omitted when revert data is raw null bytes without
+    the ABI Error(string) selector, so it does not decode as a reason.
+    This matches Geth, whose UnpackRevert fails on such data.
     */
     let mut evm = Context::mainnet().with_db(InMemoryDB::default()).build_mainnet();
 
-    // Deploy a simple contract that reverts with empty or null bytes
+    // Deploy a simple contract that reverts with raw null bytes
     // This bytecode reverts with 32 null bytes: revert(0, 32)
     // 60206000fd - PUSH1 32, PUSH1 0, REVERT
     let code = hex!(
@@ -1745,7 +1746,7 @@ fn test_geth_calltracer_null_bytes_revert_reason_omitted() {
 
     assert!(
         call_frame.revert_reason.is_none(),
-        "revertReason should be omitted for null-byte-only revert data"
+        "revertReason should be omitted for raw null-byte revert data"
     );
 
     // Test JSON serialization to ensure field is omitted
@@ -1755,7 +1756,7 @@ fn test_geth_calltracer_null_bytes_revert_reason_omitted() {
             .as_object()
             .unwrap()
             .contains_key("revertReason"),
-        "revertReason field should not be present in JSON when containing only null bytes"
+        "revertReason field should not be present in JSON when the revert data is raw null bytes"
     );
 }
 
