@@ -53,6 +53,7 @@ use crate::{
     utils::WordExt,
 };
 use core::{hint::cold_path, marker::PhantomData};
+
 pub(crate) use patterns::{PATTERNS, Sx};
 pub(crate) use translate::{LOOKAHEAD, MAX_LEN, Matcher, Ops, translate};
 
@@ -577,17 +578,17 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{PATTERNS, patterns::tests::sx};
+    use super::*;
     use crate::{
-        BaseEvmConfig, BaseEvmConfigSelector, EvmConfig, ExecutionConfig, SpecId,
-        interpreter::{InstrStop, Interpreter, Message, Word, op},
+        BaseEvmConfig, BaseEvmConfigSelector, ExecutionConfig,
+        interpreter::{InstrStop, Interpreter, Message},
         test_utils::{TestHost, TestTypes, legacy_bytecode, test_message},
         tier::TierConfig,
-        version::OpcodeConfig,
     };
     use alloc::vec::Vec;
     use evm2_macros::instruction;
     use op::*;
+    use patterns::tests::sx;
 
     /// What a frame's caller can observe: the halt reason, and after a normal halt, the rest. An
     /// exceptional halt consumes all gas and discards the frame's state.

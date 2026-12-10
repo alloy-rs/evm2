@@ -3,7 +3,10 @@
 use crate::{
     BaseEvmConfigSelector, EvmConfig, EvmConfigSelector, EvmTypesHost, OpcodeConfig,
     evm::config::SelectorOpcodeConfig,
-    interpreter::{Interpreter, InterpreterState, Pc, RawStack, op},
+    interpreter::{
+        Interpreter, InterpreterState, Pc, RawStack, op,
+        sx::{self, SxConfig},
+    },
     trustme,
 };
 
@@ -48,8 +51,6 @@ macro_rules! for_each_opcode_value {
         }
     };
 }
-
-use crate::interpreter::sx::{self, SxConfig};
 
 core::cfg_select! {
     tco => {

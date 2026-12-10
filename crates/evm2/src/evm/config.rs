@@ -5,7 +5,7 @@ use crate::{
     ethereum::TxEnvelope,
     interpreter::{
         Host,
-        dispatch::{ConfigInstrTables, InstrTable, SelectorInstrTables},
+        dispatch::{ConfigInstrTables, InstrTable, SelectorInstrTables, SxTable},
     },
     tier::{Policy, TierConfig},
     version::Version,
@@ -15,8 +15,6 @@ use derive_where::derive_where;
 
 #[cfg(dispatch_match)]
 use crate::interpreter::dispatch::{BaseMatchLoops, BaseSxMatchLoops, MatchLoop};
-
-use crate::interpreter::dispatch::SxTable;
 
 /// Runtime EVM type family.
 ///

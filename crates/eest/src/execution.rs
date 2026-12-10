@@ -127,9 +127,7 @@ impl ExecutionResources {
     #[cfg(not(feature = "jit"))]
     #[inline]
     pub(crate) const fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {}
-}
 
-impl ExecutionResources {
     /// Returns the execution config of `spec` with the tier config of this mode.
     pub(crate) fn execution_config(&self, spec: SpecId) -> ExecutionConfig<BaseEvmTypes> {
         ExecutionConfig::for_spec_and_version(spec, Version::new(spec)).with_tier(self.tier())

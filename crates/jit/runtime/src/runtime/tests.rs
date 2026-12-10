@@ -1,6 +1,9 @@
 //! Tests for the runtime module.
 
-use super::{config::Tuning, *};
+use super::{
+    config::{Limits, Tuning},
+    *,
+};
 #[cfg(feature = "llvm")]
 use alloy_primitives::B256;
 use alloy_primitives::Bytes;
