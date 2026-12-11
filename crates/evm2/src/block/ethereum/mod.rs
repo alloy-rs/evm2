@@ -156,6 +156,17 @@ pub struct EthPostExecutionOutput {
     pub blob_gas_used: u64,
 }
 
+/// Selects how the block executor enforces gas capacity and reports header gas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockGasPolicy {
+    /// Use total gas before EIP-8037 and separate execution and state caps after it.
+    #[default]
+    Ethereum,
+    /// Cap execution gas after refunds and the calldata floor, with no block state-gas cap.
+    /// Transaction gas limits and receipt gas remain unchanged.
+    ExecutionOnly,
+}
+
 /// Configured Ethereum block executor backed by evm2.
 #[expect(missing_debug_implementations)]
 pub struct EthBlockExecutor<'a, T = BaseEvmTypes, R = EthReceiptBuilder>
@@ -176,11 +187,12 @@ where
     pub receipts: Vec<R::Receipt>,
     /// Total receipt gas used.
     pub cumulative_gas_used: u64,
-    /// Regular gas used for Amsterdam block-capacity accounting.
+    /// Execution gas used for block-capacity accounting under the selected policy.
     pub block_regular_gas_used: u64,
     /// State gas used for Amsterdam block-capacity accounting.
     pub block_state_gas_used: u64,
     separate_block_gas: bool,
+    block_gas_policy: BlockGasPolicy,
     /// Total blob gas used.
     pub blob_gas_used: u64,
     bal_index_offset: u64,
@@ -217,9 +229,17 @@ where
             block_regular_gas_used: 0,
             block_state_gas_used: 0,
             separate_block_gas,
+            block_gas_policy: BlockGasPolicy::default(),
             blob_gas_used: 0,
             bal_index_offset: 0,
         }
+    }
+
+    /// Selects the block gas policy. Set this before executing transactions.
+    ///
+    /// The policy is retained by [`Self::start_block`]. It does not change EVM gas metering.
+    pub const fn set_block_gas_policy(&mut self, policy: BlockGasPolicy) {
+        self.block_gas_policy = policy;
     }
 
     const fn block_context<'ctx>(
@@ -358,12 +378,15 @@ where
 
         Ok(EthPostExecutionOutput {
             requests,
-            gas_used: final_block_gas_used(
-                self.separate_block_gas,
-                self.cumulative_gas_used,
-                self.block_regular_gas_used,
-                self.block_state_gas_used,
-            ),
+            gas_used: match self.block_gas_policy {
+                BlockGasPolicy::ExecutionOnly => self.block_regular_gas_used,
+                BlockGasPolicy::Ethereum => final_block_gas_used(
+                    self.separate_block_gas,
+                    self.cumulative_gas_used,
+                    self.block_regular_gas_used,
+                    self.block_state_gas_used,
+                ),
+            },
             blob_gas_used: self.blob_gas_used,
         })
     }
@@ -400,7 +423,10 @@ where
         outcome: TxResult<T>,
     ) -> GasOutput {
         let tx_gas_used = outcome.tx_gas_used();
-        let regular_gas_used = outcome.execution_gas_spent();
+        let regular_gas_used = match self.block_gas_policy {
+            BlockGasPolicy::ExecutionOnly => outcome.execution_gas_used_after_refund(),
+            BlockGasPolicy::Ethereum => outcome.execution_gas_spent(),
+        };
         let state_gas_used = outcome.state_gas_spent();
         self.block_regular_gas_used = self.block_regular_gas_used.saturating_add(regular_gas_used);
         self.block_state_gas_used = self.block_state_gas_used.saturating_add(state_gas_used);
@@ -497,7 +523,10 @@ where
     ) -> Result<(), BlockExecutionError> {
         let block_gas_limit = self.evm.block_env().gas_limit.to::<u64>();
         let regular_limit = transaction_gas_limit.min(self.evm.version().tx_gas_limit_cap);
-        let unavailable = if self.separate_block_gas {
+        let unavailable = if self.block_gas_policy == BlockGasPolicy::ExecutionOnly {
+            let available = block_gas_limit.saturating_sub(self.block_regular_gas_used);
+            (regular_limit > available).then_some((regular_limit, available))
+        } else if self.separate_block_gas {
             let regular_available = block_gas_limit.saturating_sub(self.block_regular_gas_used);
             let state_available = block_gas_limit.saturating_sub(self.block_state_gas_used);
             if regular_limit > regular_available {

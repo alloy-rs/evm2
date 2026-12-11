@@ -133,6 +133,14 @@ impl<E> TxResultExt<E> {
         if execution > self.floor_gas { execution } else { self.floor_gas }
     }
 
+    /// Returns execution gas after execution refunds, then applies the calldata floor.
+    #[inline]
+    pub const fn execution_gas_used_after_refund(&self) -> u64 {
+        let execution =
+            self.total_gas_spent.saturating_sub(self.state_gas_spent).saturating_sub(self.refunded);
+        if execution > self.floor_gas { execution } else { self.floor_gas }
+    }
+
     /// Returns this transaction's state gas (EIP-8037) — the stored `state_gas_spent` field,
     /// exposed as the counterpart to [`Self::execution_gas_spent`] for the per-transaction
     /// block-gas split.
