@@ -279,3 +279,61 @@ fn zero_reward_removes_empty_account_from_spurious_dragon() {
     assert!(run(SpecId::SPURIOUS_DRAGON).account(&BENEFICIARY).unwrap().info.is_none());
     assert!(run(SpecId::TANGERINE).account(&BENEFICIARY).is_none());
 }
+
+#[test]
+fn execution_only_caps_and_reports_refund_adjusted_execution_gas() {
+    let mut executor = executor(SpecId::AMSTERDAM, 100_000, ctx(), EthBlockRules::default());
+    executor.set_block_gas_policy(BlockGasPolicy::ExecutionOnly);
+
+    let gas = executor.record_receipt(
+        TxType::Legacy,
+        0,
+        TxResult::<BaseEvmTypes> {
+            total_gas_spent: 300_000,
+            state_gas_spent: 245_000,
+            refunded: 5_000,
+            floor_gas: 52_000,
+            ..Default::default()
+        },
+    );
+    assert_eq!(gas.tx_gas_used(), 295_000);
+    assert_eq!(gas.regular_gas_used(), 52_000);
+    assert_eq!(gas.state_gas_used(), 245_000);
+    assert!(executor.validate_transaction_gas_limit(48_000).is_ok());
+    assert!(matches!(
+        executor.validate_transaction_gas_limit(48_001).unwrap_err(),
+        BlockExecutionError::Validation(
+            BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                transaction_gas_limit: 48_001,
+                block_available_gas: 48_000,
+            }
+        )
+    ));
+
+    executor.set_spec_id(SpecId::SHANGHAI);
+    let output = executor.finish().unwrap();
+    assert_eq!(output.result.gas_used, 52_000);
+    assert_eq!(output.result.receipts[0].cumulative_gas_used(), 295_000);
+}
+
+#[test]
+fn execution_only_keeps_blob_gas_admission_checks() {
+    let rules = EthBlockRules { max_blob_gas_per_block: Some(0), ..EthBlockRules::default() };
+    let mut executor = executor(SpecId::AMSTERDAM, 30_000_000, ctx(), rules);
+    executor.set_block_gas_policy(BlockGasPolicy::ExecutionOnly);
+    let tx = blob_transfer();
+    assert!(matches!(
+        executor.execute_transaction_without_commit(&tx).err().unwrap(),
+        BlockExecutionError::Validation(
+            BlockValidationError::TransactionBlobGasMoreThanAvailableBlockBlobGas { .. }
+        )
+    ));
+    assert!(matches!(
+        executor
+            .execute_transaction_with_commit_condition(&tx, |_, _| CommitChanges::Yes)
+            .unwrap_err(),
+        BlockExecutionError::Validation(
+            BlockValidationError::TransactionBlobGasMoreThanAvailableBlockBlobGas { .. }
+        )
+    ));
+}
