@@ -99,6 +99,11 @@ pub struct CallTrace {
     pub gas_used: u64,
     /// The gas limit of the call.
     pub gas_limit: u64,
+    /// State gas available at frame entry, after the calling instruction's state charge.
+    ///
+    /// `Some(0)` records an empty EIP-8037 reservoir; `None` means the feature was inactive
+    /// or the entry reservoir was not recorded.
+    pub state_gas_reservoir: Option<u64>,
     /// The refund counter of this call's frame at its end.
     pub gas_refund_counter: u64,
     /// The final status of the call.
@@ -479,6 +484,7 @@ impl CallTraceNode {
             from: self.trace.selfdestruct_address().unwrap_or_default(),
             to: self.trace.selfdestruct_refund_target(),
             value: self.trace.selfdestruct_transferred_value(),
+            state_gas_reservoir: self.trace.state_gas_reservoir.map(|_| U256::ZERO),
             ..Default::default()
         })
     }
@@ -545,6 +551,7 @@ impl CallTraceNode {
             value: Some(self.trace.value),
             gas: U256::from(self.trace.gas_limit),
             gas_used: U256::from(self.trace.gas_used),
+            state_gas_reservoir: self.trace.state_gas_reservoir.map(U256::from),
             input: self.trace.data.clone(),
             output: (!self.trace.output.is_empty()).then(|| self.trace.output.clone()),
             error: None,
@@ -918,7 +925,7 @@ impl CallTraceStep {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<CallTraceStep>() == 128);
-    assert!(size_of::<CallTrace>() == 264);
+    assert!(size_of::<CallTrace>() == 280);
 };
 
 /// The data of a [`CallTraceStep`] that most steps do not have.
@@ -1141,6 +1148,7 @@ mod trace_serde {
         bytecode: &'a Option<Bytes>,
         gas_used: u64,
         gas_limit: u64,
+        state_gas_reservoir: Option<u64>,
         gas_refund_counter: u64,
         status: Option<InstrStop>,
         steps: &'a [CallTraceStep],
@@ -1167,6 +1175,7 @@ mod trace_serde {
         bytecode: Option<Bytes>,
         gas_used: u64,
         gas_limit: u64,
+        state_gas_reservoir: Option<u64>,
         gas_refund_counter: u64,
         status: Option<InstrStop>,
         steps: Vec<CallTraceStep>,
@@ -1193,6 +1202,7 @@ mod trace_serde {
                 bytecode: &self.bytecode,
                 gas_used: self.gas_used,
                 gas_limit: self.gas_limit,
+                state_gas_reservoir: self.state_gas_reservoir,
                 gas_refund_counter: self.gas_refund_counter,
                 status: self.status,
                 steps: &self.steps,
@@ -1226,6 +1236,7 @@ mod trace_serde {
                 bytecode: trace.bytecode,
                 gas_used: trace.gas_used,
                 gas_limit: trace.gas_limit,
+                state_gas_reservoir: trace.state_gas_reservoir,
                 gas_refund_counter: trace.gas_refund_counter,
                 status: trace.status,
                 steps: trace.steps,
