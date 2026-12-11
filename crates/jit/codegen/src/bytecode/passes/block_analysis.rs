@@ -175,11 +175,13 @@ struct ConstSetInterner {
     jumpdests: JumpTable,
     /// Number of constants merged by [`Self::join`], for the fixpoint budget.
     merged: u64,
+    /// Number of merged constants past which [`Self::join`] returns `Top` instead of merging.
+    limit: u64,
 }
 
 impl ConstSetInterner {
-    fn new(jumpdests: JumpTable) -> Self {
-        Self { interner: Interner::new(), jumpdests, merged: 0 }
+    fn new(jumpdests: JumpTable, limit: u64) -> Self {
+        Self { interner: Interner::new(), jumpdests, merged: 0, limit }
     }
 
     /// Returns `true` if `value` may be part of a set.
@@ -219,7 +221,9 @@ impl ConstSetInterner {
     /// Lattice join: two values merge to their least upper bound.
     ///
     /// A range only absorbs the values it contains, and `a` only grows from a constant to a range,
-    /// so that repeated joins cannot widen a range step by step.
+    /// so that repeated joins cannot widen a range step by step. Sets join to `Top` once more than
+    /// `limit` constants were merged, which bounds the work of joining a set that grows with each
+    /// context, as when recording snapshots.
     fn join(&mut self, a: AbsValue, b: AbsValue) -> AbsValue {
         match (a, b) {
             _ if a == b => a,
@@ -233,6 +237,7 @@ impl ConstSetInterner {
             }
             // Sets only matter as jump targets, and any other member makes a jump unresolvable.
             _ if !self.is_set_member(a) || !self.is_set_member(b) => AbsValue::Top,
+            _ if self.merged > self.limit => AbsValue::Top,
             _ => {
                 let a = self.abs_const_set(&a).unwrap();
                 let b = self.abs_const_set(&b).unwrap();
@@ -612,7 +617,8 @@ struct Budget {
     /// of long stacks without them.
     pop_work: u64,
     /// Worklist pops, interpreted instructions, propagated edges, joined stack entries, merged
-    /// set constants, and the memory words that pops, joins, and memory writes go through.
+    /// set constants, and the memory words that pops, joins, and memory writes go through. Set
+    /// constants merged while recording snapshots count too: past it, sets join to `Top` instead.
     work: u64,
 }
 
@@ -901,7 +907,7 @@ impl Bytecode<'_> {
     pub(crate) fn block_analysis_local(&mut self) {
         self.init_snapshots();
 
-        let empty_sets = ConstSetInterner::new(JumpTable::default());
+        let empty_sets = ConstSetInterner::new(JumpTable::default(), u64::MAX);
         let mut resolved = Vec::new();
         let mut stack = Vec::new();
         let trace_logs = enabled!(tracing::Level::TRACE);
@@ -1538,8 +1544,8 @@ impl Bytecode<'_> {
     /// the safe block-local values computed by `block_analysis_local`.
     fn run_fixpoint(&mut self, mode: ContextMode) -> Fixpoint {
         let num_blocks = self.cfg.blocks.len();
-        let mut const_sets = ConstSetInterner::new(self.jumpdests.clone());
         let budget = mode.budget(num_blocks, self.insts.len());
+        let mut const_sets = ConstSetInterner::new(self.jumpdests.clone(), budget.work);
 
         let mut parts = Parts {
             states: IndexVec::new(),
@@ -4276,6 +4282,40 @@ mod tests_edge_cases {
 
         let bytecode = analyze_asm(&lines.join("\n"));
         assert!(bytecode.has_dynamic_jumps());
+    }
+
+    /// Many callers of a function with many return jumps. The fixpoint converges with one context
+    /// per caller, but recording the snapshots joins each return jump's growing set once per
+    /// caller, which grows with callers squared, so it must run out of budget, leaving the return
+    /// jumps dynamic.
+    #[test]
+    fn recording_work_is_bounded() {
+        // Calls a function from `callers` sites, which returns through `branches` conditional
+        // jumps and a final jump.
+        let fan_in = |callers: usize, branches: usize| {
+            let mut lines = Vec::new();
+            for i in 0..callers {
+                lines.extend([format!("PUSH %ret{i}"), "PUSH %func".into(), "JUMP".into()]);
+                lines.extend([format!("ret{i}:"), "JUMPDEST".into()]);
+            }
+            lines.extend(["STOP", "func:", "JUMPDEST"].map(String::from));
+            for j in 0..branches {
+                lines.extend(["PUSH1 0", "CALLDATALOAD"].map(String::from));
+                lines.extend([format!("PUSH %r{j}"), "JUMPI".into()]);
+            }
+            lines.push("JUMP".into());
+            for j in 0..branches {
+                lines.extend([format!("r{j}:"), "JUMPDEST".into(), "JUMP".into()]);
+            }
+            analyze_asm(&lines.join("\n"))
+        };
+
+        // Few return jumps stay within the budget and resolve.
+        assert!(!fan_in(400, 2).has_dynamic_jumps());
+        // Each of the function's blocks gets one `Full` context per caller, just under the average
+        // of 32 parts per block, and the 16 return jumps put the recording at about twice its
+        // budget.
+        assert!(fan_in(400, 15).has_dynamic_jumps());
     }
 
     /// Memory words count against the fixpoint budget: a function analyzed once per caller
