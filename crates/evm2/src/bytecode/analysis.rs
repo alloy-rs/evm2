@@ -171,17 +171,21 @@ pub(super) fn pad_legacy(bytecode: Bytes) -> Bytes {
     }
 
     let padded_len = bytecode.len() + PADDING;
+    // Growing owned input in place would reserve with amortized growth, leaving cached code with
+    // up to twice its length, so reuse it only when the padding already fits.
+    let copy = |bytecode: &[u8]| {
+        let mut padded = Vec::with_capacity(padded_len);
+        padded.extend_from_slice(bytecode);
+        padded.resize(padded_len, 0);
+        Bytes::from(padded)
+    };
     match bytecode.0.try_into_mut() {
-        Ok(mut bytecode) => {
+        Ok(mut bytecode) if bytecode.capacity() >= padded_len => {
             bytecode.resize(padded_len, 0);
             bytecode.freeze().into()
         }
-        Err(bytecode) => {
-            let mut padded = Vec::with_capacity(padded_len);
-            padded.extend_from_slice(&bytecode);
-            padded.resize(padded_len, 0);
-            padded.into()
-        }
+        Ok(bytecode) => copy(&bytecode),
+        Err(bytecode) => copy(&bytecode),
     }
 }
 
@@ -463,6 +467,13 @@ mod tests {
         assert_eq!(padded.as_ptr(), ptr);
         assert_eq!(padded.len(), 34);
         assert_eq!(&padded[1..], &[0; 33]);
+    }
+
+    #[test]
+    fn padding_owned_input_is_exact() {
+        let padded = pad_legacy(vec![op::JUMPDEST; 100].into());
+        assert_eq!(padded.len(), 133);
+        assert_eq!(padded.0.try_into_mut().unwrap().capacity(), 133);
     }
 
     #[test]
