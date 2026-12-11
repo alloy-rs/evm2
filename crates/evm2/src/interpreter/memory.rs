@@ -77,6 +77,12 @@ impl Memory {
         self.data.clear();
     }
 
+    /// Returns the allocated size in bytes.
+    #[inline]
+    pub(crate) const fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
     /// Frees the allocation beyond `capacity` bytes, keeping the contents if they fit.
     #[inline]
     pub(crate) fn shrink_to(&mut self, capacity: usize) {
@@ -85,7 +91,25 @@ impl Memory {
 
     #[inline]
     fn resize_to(&mut self, new_size: usize) {
-        self.data.resize(new_size, 0);
+        let len = self.data.len();
+        if new_size <= len {
+            self.data.truncate(new_size);
+            return;
+        }
+        let capacity = self.data.capacity();
+        if new_size > capacity {
+            // Grow by a quarter, not by doubling, so a size just past a power of two does not
+            // take twice what it needs.
+            let new_capacity = new_size.max(capacity + capacity / 4);
+            self.data.reserve_exact(new_capacity - len);
+        }
+        // `Vec::resize` would check the capacity again, on a path that memory expansion takes
+        // often. SAFETY: `reserve_exact` guarantees `capacity >= len + additional >= new_size`, and
+        // the new bytes are zeroed before the length grows over them.
+        unsafe {
+            self.data.as_mut_ptr().add(len).write_bytes(0, new_size - len);
+            self.data.set_len(new_size);
+        }
     }
 
     /// Resizes memory to cover `offset..offset + len`.
@@ -383,6 +407,27 @@ mod tests {
         assert_eq!(num_words(usize::MAX - 31), usize::MAX / 32);
         assert_eq!(num_words(usize::MAX - 30), (usize::MAX / 32) + 1);
         assert_eq!(num_words(usize::MAX), (usize::MAX / 32) + 1);
+    }
+
+    #[test]
+    fn resize_grows_capacity_by_a_quarter() {
+        let mut memory = Memory::with_capacity(1024);
+        memory.resize(0, 1025).unwrap();
+        assert_eq!(memory.capacity(), 1280);
+        memory.resize(0, 10_000).unwrap();
+        assert_eq!(memory.capacity(), 10_000);
+        memory.resize(0, 10_001).unwrap();
+        assert_eq!(memory.capacity(), 12_500);
+    }
+
+    #[test]
+    fn resize_zeroes_reused_capacity() {
+        let mut memory = Memory::new();
+        memory.resize(0, 64).unwrap();
+        memory.set(0, &[0xff; 64]);
+        memory.clear();
+        memory.resize(0, 96).unwrap();
+        assert_eq!(memory.as_slice(), [0; 96]);
     }
 
     #[test]

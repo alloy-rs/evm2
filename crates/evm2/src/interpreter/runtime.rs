@@ -1024,8 +1024,13 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
     }
 }
 
-/// The most memory capacity in bytes that each frame of a pool keeps when trimmed.
-const MAX_IDLE_MEMORY: usize = 64 * 1024;
+/// The memory capacity in bytes that each frame of a pool keeps when trimmed, whatever the other
+/// frames hold.
+const FRAME_IDLE_MEMORY: usize = 64 * 1024;
+
+/// The memory capacity in bytes that the frames of a pool keep together when trimmed, before the
+/// rest keep [`FRAME_IDLE_MEMORY`] each.
+const POOL_IDLE_MEMORY: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct InterpreterPool<T: EvmTypesHost> {
@@ -1069,21 +1074,31 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
     }
 
     /// Bounds what idle frames keep, so deep or memory-heavy transactions do not add up in a
-    /// long-lived pool. Frames stay pooled, as in revm's frame stack, so deep transactions do not
-    /// allocate them again.
+    /// long-lived pool. Frames stay pooled, so deep transactions do not allocate them again.
+    ///
+    /// A frame keeps its memory buffer, so a transaction that runs again needs no allocation,
+    /// until the pool holds [`POOL_IDLE_MEMORY`]. The next top-level message takes the last frame,
+    /// and its calls take the frames before it in turn, so frames are kept from the last.
     ///
     /// Call it when no frame is running, such as before the first frame of a top-level message. A
     /// frame's caller reads its output after it returns to the pool, so trimming then is too
-    /// early. The next top-level message takes the last frame, so it keeps its buffers, as revm
-    /// keeps its shared memory.
+    /// early.
     #[inline(never)]
     pub(crate) fn trim(&mut self) {
-        let Some((_, rest)) = self.frames.split_last_mut() else { return };
-        for frame in rest {
-            frame.memory.clear();
-            frame.memory.shrink_to(MAX_IDLE_MEMORY);
-            // Replaced rather than cleared, which would keep the buffer.
-            frame.return_data = Bytes::new();
+        let mut budget = POOL_IDLE_MEMORY;
+        let last = self.frames.len().wrapping_sub(1);
+        for (i, frame) in self.frames.iter_mut().enumerate().rev() {
+            let keep = budget.max(FRAME_IDLE_MEMORY);
+            if frame.memory.capacity() > keep {
+                frame.memory.clear();
+                frame.memory.shrink_to(keep);
+            }
+            budget = budget.saturating_sub(frame.memory.capacity());
+            // The next top-level message resets the output of the last frame.
+            if i != last {
+                // Replaced rather than cleared, which would keep the buffer.
+                frame.return_data = Bytes::new();
+            }
         }
     }
 
@@ -1139,5 +1154,32 @@ mod bytecode_padding_tests {
         let interp = run(RunConfig::new([op::PUSH1, 3, op::JUMP, op::JUMPDEST]));
         assert_eq!(interp.err, InstrStop::Stop);
         assert!(interp.stack().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::{interpreter::MessageExt, test_utils::TestTypes};
+
+    #[test]
+    fn trim_keeps_memory_within_the_budget_from_the_last_frame() {
+        const MIB: usize = 1024 * 1024;
+        let message = MessageExt::default();
+        let mut pool = InterpreterPool::<TestTypes>::new();
+        let mut frames = (0..3).map(|_| pool.pop(&message)).collect::<Vec<_>>();
+        frames[0].memory.resize(0, 5 * MIB).unwrap();
+        frames[1].memory.resize(0, 6 * MIB).unwrap();
+        frames[2].memory.resize(0, MIB).unwrap();
+        // The first frame to run is the last in the pool, as it returns last.
+        for frame in frames.into_iter().rev() {
+            pool.push(frame);
+        }
+
+        pool.trim();
+
+        let capacities =
+            pool.frames.iter().map(|frame| frame.memory.capacity()).collect::<Vec<_>>();
+        assert_eq!(capacities, [FRAME_IDLE_MEMORY, 3 * MIB, 5 * MIB]);
     }
 }
