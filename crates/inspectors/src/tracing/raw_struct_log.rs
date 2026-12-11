@@ -10,12 +10,21 @@ use crate::tracing::{
     utils::fmt_error_msg,
 };
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
+use alloy_consensus::transaction::Recovered;
+use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
 use alloy_rpc_types_trace::geth::GethDefaultTracingOptions;
-use core::{mem, ops::Range};
+use core::{
+    mem::{self, DropGuard},
+    ops::Range,
+};
 use evm2::{
-    EvmFeatures, EvmTypes, Inspector, InspectorConfig, TxResultExt,
-    interpreter::{InstrStop, Interpreter, Message, MessageResult, opcode::OpCode},
+    Evm, EvmFeatures, EvmTypes, Inspector, InspectorConfig, OpcodeChange, TxResultExt,
+    interpreter::{
+        Host, InstrStop, Interpreter, Message, MessageResult,
+        opcode::{OpCode, op},
+    },
+    registry::HandlerResult,
 };
 use serde_json::value::RawValue;
 
@@ -47,12 +56,18 @@ pub struct RawStructLogInspector {
     budget: TraceBudget,
     /// Cumulative recording bytes charged before the current depth-zero message.
     root_start_bytes: usize,
-    /// The JSON array of the struct logs written so far, without its closing bracket.
+    /// The JSON array of the struct logs written so far, without its closing bracket. While
+    /// [`Self::trace_transaction_json`] runs, it follows the `{"structLogs":` of the frame.
     logs: Vec<u8>,
     /// The capacity to reserve for the struct logs of a transaction, from the size of those of
     /// the previous transactions. Each frame takes its struct logs along, so their buffer would
     /// otherwise grow from nothing for every transaction.
     capacity_hint: usize,
+    /// Whether [`Self::trace_transaction_json`] runs. This recorder is then the only inspector.
+    whole_frame: bool,
+    /// Whether an `SLOAD` step reads its value from the stack instead of the database. Only read
+    /// while `whole_frame` is set, and false when the config replaced the instruction of `SLOAD`.
+    sload_from_stack: bool,
     /// The bytes of JSON of the struct logs written so far, without the array syntax, which geth
     /// counts against the `limit` option.
     json_len: u64,
@@ -91,6 +106,8 @@ impl RawStructLogInspector {
             root_start_bytes: 0,
             logs: Vec::new(),
             capacity_hint: 0,
+            whole_frame: false,
+            sload_from_stack: false,
             json_len: 0,
             frames: Vec::new(),
             steps_left: geth_step_limit(&opts).map(|n| n.get()),
@@ -102,6 +119,83 @@ impl RawStructLogInspector {
             storage: AddressMap::default(),
             features: EvmFeatures::empty(),
         }
+    }
+
+    /// Executes a read-only transaction and returns its complete Geth struct-log response as JSON.
+    ///
+    /// The caller can supply a previous response buffer for reuse. Each invocation starts a fresh
+    /// recording with the configured limits. Pending state is discarded after execution.
+    ///
+    /// On an error the buffer is dropped and the recorder is reset, including its byte budget
+    /// counters.
+    pub fn trace_transaction_json<T: EvmTypes>(
+        &mut self,
+        evm: &mut Evm<'_, T>,
+        tx: &Recovered<T::Tx>,
+        mut buffer: Vec<u8>,
+    ) -> HandlerResult<Vec<u8>>
+    where
+        T::Tx: Typed2718,
+    {
+        self.fuse();
+        buffer.clear();
+        self.logs = buffer;
+        self.whole_frame = true;
+        self.sload_from_stack = !matches!(
+            evm.execution_config().opcode_view().change(op::SLOAD),
+            OpcodeChange::Instruction
+        );
+        let mut guard = DropGuard::new(self, |this| {
+            if this.whole_frame {
+                // Execution or finalization failed. Drop deferred patches and frame state along
+                // with the partial bytes before this recorder can be used as an inspector again.
+                this.whole_frame = false;
+                this.fuse();
+            }
+        });
+        let result = evm.transact_with_inspector(tx, &mut **guard)?.discard();
+        let bytes = guard.take_json_frame(&result);
+        guard.whole_frame = false;
+        Ok(bytes)
+    }
+
+    fn take_json_frame<E>(&mut self, result: &TxResultExt<E>) -> Vec<u8> {
+        if !self.patches.entries.is_empty() {
+            self.finalize_logs();
+        }
+        let mut logs = mem::take(&mut self.logs);
+        self.open_steps.clear();
+        self.json_len = 0;
+        if logs.is_empty() {
+            logs.extend_from_slice(br#"{"structLogs":["#);
+        }
+        self.capacity_hint = logs.len().max(self.capacity_hint / 2);
+        logs.extend_from_slice(if result.is_success() {
+            br#"],"failed":false,"gas":"#
+        } else {
+            br#"],"failed":true,"gas":"#
+        });
+        let mut gas = ArrayBuf::<20>::new();
+        gas.u64(result.tx_gas_used());
+        logs.extend_from_slice(gas.as_slice());
+        if self.features.contains(EvmFeatures::EIP8037) {
+            for (key, value) in [
+                (br#","executionGasUsed":"#.as_slice(), result.execution_gas_spent()),
+                (br#","stateGasUsed":"#.as_slice(), result.state_gas_spent()),
+                (br#","gasRefund":"#.as_slice(), result.final_refunded()),
+            ] {
+                logs.extend_from_slice(key);
+                let mut word = [0; WORD_JSON_LEN];
+                let len = write_word(&mut word, &U256::from(value));
+                logs.extend_from_slice(&word[..len]);
+            }
+        }
+        logs.extend_from_slice(br#","returnValue":"0x"#);
+        let start = logs.len();
+        logs.resize(start + result.output.len() * 2, 0);
+        hex::encode_to_slice(&result.output, &mut logs[start..]).expect("exactly sized output");
+        logs.extend_from_slice(br#""}"#);
+        logs
     }
 
     /// Sets the byte budget for the struct logs, and keeps it across [`Self::fuse`].
@@ -152,6 +246,8 @@ impl RawStructLogInspector {
             // kept
             opts,
             capacity_hint: _,
+            whole_frame: _,
+            sload_from_stack: _,
             budget,
         } = self;
         logs.clear();
@@ -221,7 +317,8 @@ impl RawStructLogInspector {
             // Every log begins with this literal. Only a log separator can match it.
             const NEXT_LOG: &[u8] = b",{\"pc\":";
             let start = self.logs.windows(NEXT_LOG.len()).rposition(|w| w == NEXT_LOG).unwrap_or(0);
-            let before = self.json_len - (self.logs.len() - start - 1) as u64;
+            let before =
+                if start == 0 { 0 } else { self.json_len - (self.logs.len() - start - 1) as u64 };
             // The geth limit includes the first log that crosses it. The recording budget
             // excludes it.
             if !over_budget && self.opts.limit.is_none_or(|limit| before <= limit) {
@@ -347,11 +444,24 @@ impl RawStructLogInspector {
             self.tail.push_memory(memory);
         }
         if self.opts.is_storage_enabled() {
-            self.storage_access = storage_change(interp, op.get()).map(|change| StorageAccess {
-                address: interp.message().destination,
-                key: change.key,
-                value: change.value,
-            });
+            let address = interp.message().destination;
+            self.storage_access = if !(self.whole_frame && self.sload_from_stack) {
+                storage_change(interp, op.get()).map(|change| StorageAccess {
+                    address,
+                    key: change.key,
+                    value: change.value,
+                })
+            } else {
+                match (op.get(), interp.stack().as_slice()) {
+                    (op::SLOAD, [.., key]) => {
+                        Some(StorageAccess { address, key: *key, value: U256::ZERO })
+                    }
+                    (op::SSTORE, [.., value, key]) => {
+                        Some(StorageAccess { address, key: *key, value: *value })
+                    }
+                    _ => None,
+                }
+            };
         }
 
         self.step = StepState::Recording(step);
@@ -375,6 +485,15 @@ impl RawStructLogInspector {
                         step.gas_before.saturating_sub(gas.remaining_excluding_state_spill());
                     (charged, step.state_gas_cost(gas.state_gas_spent()))
                 };
+                if self.whole_frame
+                    && self.sload_from_stack
+                    && step.op.get() == op::SLOAD
+                    && result.is_ok()
+                    && let Some(access) = &mut self.storage_access
+                    && let Some(value) = interp.stack().as_slice().last()
+                {
+                    access.value = *value;
+                }
                 self.write_log(&step, cost, state_cost, result.err());
             }
             StepState::Skipped => {}
@@ -544,6 +663,9 @@ impl RawStructLogInspector {
 
         if self.logs.is_empty() {
             self.logs.reserve(self.capacity_hint);
+            if self.whole_frame {
+                self.logs.extend_from_slice(br#"{"structLogs":"#);
+            }
         }
         let start = self.logs.len();
         if error.is_none() && self.tail.len == 0 && storage.is_none() {
@@ -874,7 +996,10 @@ impl Tail {
 
     fn push_return_data(&mut self, data: &[u8]) {
         self.push(RETURN_DATA_KEY);
-        self.push(hex::encode_prefixed(data).as_bytes());
+        self.push(b"0x");
+        let length = data.len() * 2;
+        hex::encode_to_slice(data, self.spare(length)).expect("exactly sized return-data buffer");
+        self.len += length;
         self.push(b"\"");
     }
 
@@ -1006,6 +1131,11 @@ impl<const N: usize> ArrayBuf<N> {
 
     /// Appends the decimal digits of `value`, which needs room for 20 bytes.
     fn u64(&mut self, mut value: u64) {
+        if value < 10 {
+            self.buf[self.len] = b'0' + value as u8;
+            self.len += 1;
+            return;
+        }
         // The digits are written from the least significant one, up to the end of the first 20
         // bytes. The padding after them lets a fixed number of bytes be copied, see `padded`.
         let mut digits = [0; 40];
@@ -1109,6 +1239,33 @@ fn error_json(status: InstrStop) -> Option<String> {
 /// Writes the quoted `0x` prefixed hex of `word` without leading zeros at the start of `dst`,
 /// which must hold [`WORD_JSON_LEN`] bytes, and returns the number of bytes written.
 fn write_word(dst: &mut [u8], word: &U256) -> usize {
+    // Common offsets, selectors and stack zeroes fit in one or two hex digits.
+    let limbs = word.as_limbs();
+    if (limbs[1] | limbs[2] | limbs[3]) == 0 && limbs[0] <= 255 {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let small = limbs[0] as usize;
+        dst[..3].copy_from_slice(b"\"0x");
+        let at = if small < 16 {
+            3
+        } else {
+            dst[3] = HEX[small >> 4];
+            4
+        };
+        dst[at] = HEX[small & 15];
+        dst[at + 1] = b'"';
+        return at + 2;
+    }
+    if (limbs[1] | limbs[2] | limbs[3]) == 0 {
+        let n = limbs[0];
+        let skip = n.leading_zeros() as usize / 4;
+        let mut buf = hex::Buffer::<8, false>::new();
+        let digits = buf.format(&n.to_be_bytes()).as_bytes();
+        let len = 16 - skip;
+        dst[..3].copy_from_slice(b"\"0x");
+        dst[3..3 + len].copy_from_slice(&digits[skip..]);
+        dst[3 + len] = b'"';
+        return len + 4;
+    }
     // All 64 digits, followed by padding so that the digits without the leading zeros are copied
     // with a fixed number of bytes, see `ArrayBuf::padded`.
     let mut digits = [0; 128];
