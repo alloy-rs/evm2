@@ -1,7 +1,7 @@
 use crate::{
     EvmTypesHost,
     interpreter::{
-        InstrStop, Result, Word, op,
+        BytecodeRef, InstrStop, Pc, Result, Word, op,
         opcode::OpCode,
         private::{GasInstructionCx, InstructionCx},
     },
@@ -89,14 +89,26 @@ fn return_inner<T: EvmTypesHost>(
 #[instruction]
 pub fn invalid(cx: _) -> Result {
     cold_path();
-    let opcode = cx.pc.op();
-    Err(if opcode == op::INVALID {
+    Err(invalid_stop(cx.state.bytecode(), *cx.pc))
+}
+
+/// Returns the halt of the undefined opcode at `pc`.
+///
+/// The code may be a translation that holds an undefined opcode of its own where the original has
+/// another one, so the original byte tells which halt this is. This stays out of line since match
+/// loops inline `invalid` into the arm of every undefined opcode.
+#[cold]
+#[inline(never)]
+fn invalid_stop(bytecode: BytecodeRef<'_>, at: Pc) -> InstrStop {
+    // SAFETY: `pc` is in bounds of the bytecode, whose bytes `as_ptr` starts.
+    let opcode = unsafe { *bytecode.as_ptr().add(bytecode.pc_offset(at)) };
+    if opcode == op::INVALID {
         InstrStop::InvalidFEOpcode
     } else if OpCode::new(opcode).is_some() {
         InstrStop::NotActivated
     } else {
         InstrStop::OpcodeNotFound
-    })
+    }
 }
 
 #[cfg(test)]

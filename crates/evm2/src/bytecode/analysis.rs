@@ -8,7 +8,7 @@ use alloy_primitives::Bytes;
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-mod x86;
+pub(crate) mod x86;
 
 /// Analyzes the original, unpadded legacy bytecode to produce its jump table.
 ///

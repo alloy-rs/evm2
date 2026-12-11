@@ -1,10 +1,14 @@
 use crate::{
     BaseEvmConfig, EvmConfig, ExecutionConfig, SpecId,
     env::BlockEnvExt,
-    interpreter::{Host, InstrStop, Interpreter, Message, Word, op},
+    interpreter::{
+        Host, InstrStop, Interpreter, InterpreterState, Message, Pc, Result, StackMut, Word, op,
+        private::{Instruction, InstructionLogic, instr_stack_setup},
+    },
     test_utils::{
         RunConfig, TestHost, TestInterpreter, TestTypes, legacy_bytecode, push, test_host,
     },
+    utils::WordExt,
     version::OpcodeConfig,
 };
 use alloc::vec::Vec;
@@ -16,10 +20,32 @@ const NO_STACK_PREAMBLE_OPCODE: u8 = 0x0e;
 const CONCRETE_EQ_OPCODE: u8 = 0x0f;
 const TYPE_BOUND_OPCODE: u8 = 0x1d;
 const ASSOC_BOUND_OPCODE: u8 = 0x1e;
+const LOGIC_OPCODE: u8 = 0x1f;
 
 #[instruction]
 fn macro_add([a, b]: [Word]) -> out {
     *out = *a + *b;
+}
+
+/// Writes inside the arguments of a macro call stay as they are.
+#[instruction]
+fn macro_write_in_macro([_]: [Word]) -> out {
+    out.write_u64(core::hint::black_box(7_u64));
+    let kept = core::stringify!(out.write(Word::ZERO));
+    debug_assert!(kept.starts_with("out"));
+}
+
+/// An argument that only the `u64` of `write_u64` gives a type.
+#[instruction]
+fn macro_write_u64_default([_]: [Word]) -> out {
+    out.write_u64(Default::default());
+}
+
+// rustfmt would drop the trailing comma that this instruction tests.
+#[rustfmt::skip]
+#[instruction]
+fn macro_trailing_comma([a]: [Word]) -> out {
+    out.write(*a,);
 }
 
 #[instruction(dynamic_gas)]
@@ -60,6 +86,30 @@ fn macro_assoc_bound(cx: _) -> out {
     *out = cx.state.host().macro_bound_value();
 }
 
+/// Runs `ADD` and then `ISZERO` through their logic, as one instruction.
+struct AddIszero;
+
+impl Instruction<TestTypes> for AddIszero {
+    fn execute(
+        pc: &mut Pc,
+        mut stack: StackMut<'_>,
+        state: &mut InterpreterState<'_, '_, TestTypes>,
+    ) -> Result {
+        const ADD: InstructionLogic<TestTypes> = macro_add::<TestTypes>::LOGIC.unwrap();
+        const ISZERO: InstructionLogic<TestTypes> =
+            crate::interpreter::instructions::bitwise::iszero::<TestTypes>::LOGIC.unwrap();
+        assert_eq!((ADD.inputs, ADD.outputs, ISZERO.inputs, ISZERO.outputs), (2, 1, 1, 1));
+        let ptr = instr_stack_setup(&mut stack, 2, 1)?;
+        // SAFETY: The stack holds the two inputs.
+        let slots = unsafe { core::slice::from_raw_parts_mut(ptr, 2) };
+        // SAFETY: The slots hold the words that the instructions use.
+        unsafe {
+            (ADD.run)(pc, state, slots)?;
+            (ISZERO.run)(pc, state, &mut slots[..1])
+        }
+    }
+}
+
 struct MacroConfig;
 
 impl EvmConfig<TestTypes> for MacroConfig {
@@ -75,6 +125,7 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     config.set_instruction::<macro_concrete_eq>(CONCRETE_EQ_OPCODE, 0);
     config.set_instruction::<macro_type_bound<TestTypes>>(TYPE_BOUND_OPCODE, 0);
     config.set_instruction::<macro_assoc_bound>(ASSOC_BOUND_OPCODE, 0);
+    config.set_instruction::<AddIszero>(LOGIC_OPCODE, 0);
     config
 }
 
@@ -149,4 +200,23 @@ fn instruction_macro_evm_types_assoc_colon_bound_attribute() {
 
     assert_eq!(interp.err, InstrStop::Stop);
     assert_eq!(interp.stack(), [Word::from(31337)]);
+}
+
+#[test]
+fn instruction_macro_logic_runs_without_the_stack() {
+    assert!(macro_no_stack_preamble::<TestTypes>::LOGIC.is_none());
+    assert!(macro_trailing_comma::<TestTypes>::LOGIC.is_some());
+    assert!(macro_write_u64_default::<TestTypes>::LOGIC.is_some());
+    assert!(macro_write_in_macro::<TestTypes>::LOGIC.is_some());
+    for (a, b, expected) in [(2, 3, 0), (0, 0, 1)] {
+        let mut code = Vec::new();
+        push(&mut code, b);
+        push(&mut code, a);
+        code.extend([LOGIC_OPCODE, op::STOP]);
+
+        let interp = run(RunConfig::new(code));
+
+        assert_eq!(interp.err, InstrStop::Stop);
+        assert_eq!(interp.stack(), [Word::from(expected)]);
+    }
 }

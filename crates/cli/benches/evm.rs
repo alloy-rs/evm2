@@ -74,6 +74,7 @@ fn evm(c: &mut Criterion) {
                     let prepared = support::PreparedBench::load(bench, &suites);
                     prepared.sanity_check();
                     prepared.bench(&mut group);
+                    prepared.bench_cold(&mut group);
                 }
 
                 #[cfg(feature = "jit")]

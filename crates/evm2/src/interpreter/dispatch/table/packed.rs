@@ -58,6 +58,11 @@ pub(super) const fn sync_loop_state<T: EvmTypesHost>(
 
 impl super::DispatchGas for RemainingGas {
     #[inline(always)]
+    fn remaining<T: EvmTypesHost>(&self, _state: &mut InterpreterState<'_, '_, T>) -> u64 {
+        self.get()
+    }
+
+    #[inline(always)]
     fn pre_step<T: EvmTypesHost, C: EvmConfig<T>>(
         &mut self,
         _state: &mut InterpreterState<'_, '_, T>,

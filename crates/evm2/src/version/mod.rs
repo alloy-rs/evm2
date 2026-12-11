@@ -278,6 +278,7 @@ macro_rules! evm_versions {
                 }
             )*
 
+            v.complete_base();
             v
         }
     };

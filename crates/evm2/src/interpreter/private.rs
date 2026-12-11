@@ -16,6 +16,13 @@ bitflags! {
         /// dispatch stores the latest pc, stack length and gas into it first. Implies
         /// [`Self::DYNAMIC_GAS`].
         const HOOKED = 1 << 1;
+        /// The instruction sets the program counter itself, so the dispatch does not advance it.
+        const SETS_PC = 1 << 2;
+        /// The instruction runs the sequence of instructions that starts at the program counter.
+        /// The dispatch runs the first instruction of the sequence in its place when the
+        /// sequence's stack bounds or static gas do not fit, so that it halts as the instructions
+        /// do.
+        const SUPERINSTRUCTION = 1 << 3;
     }
 }
 
@@ -24,9 +31,71 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
     /// The properties of this instruction.
     const FLAGS: InstructionFlags = InstructionFlags::DYNAMIC_GAS;
 
+    /// The instruction's effect on its stack slots, without the stack, for instructions with a
+    /// fixed number of stack inputs and outputs. `#[instruction]` sets it unless
+    /// `no_stack_preamble`.
+    const LOGIC: Option<InstructionLogic<T>> = None;
+
     /// Executes this instruction.
     fn execute(pc: &mut Pc, stack: StackMut<'_>, state: &mut InterpreterState<'_, '_, T>)
     -> Result;
+}
+
+/// An instruction's effect on the stack slots it reads and writes, without the stack.
+///
+/// `run` gets the `max(inputs, outputs)` slots the instruction uses, deepest first, in the
+/// stack's own layout: the inputs fill the first `inputs` slots with the top of the stack last,
+/// and the instruction leaves its outputs in the first `outputs` slots the same way. It does
+/// everything else the instruction does, such as charging dynamic gas or moving `pc`, but checks
+/// no stack bounds and charges no static gas, which the dispatch does.
+pub struct InstructionLogic<T: EvmTypesHost> {
+    /// Stack words the instruction reads.
+    pub(crate) inputs: u8,
+    /// Stack words the instruction writes.
+    pub(crate) outputs: u8,
+    /// Runs the instruction on its slots.
+    pub(crate) run: InstructionLogicFn<T>,
+}
+
+impl<T: EvmTypesHost> InstructionLogic<T> {
+    /// Returns the logic that `run` gives an instruction that reads `inputs` words and writes
+    /// `outputs`.
+    ///
+    /// # Safety
+    ///
+    /// `run` must read and write no more than `max(inputs, outputs)` slots, and must do what the
+    /// instruction does to the words that it reads and writes.
+    #[inline]
+    pub const unsafe fn new(inputs: u8, outputs: u8, run: InstructionLogicFn<T>) -> Self {
+        Self { inputs, outputs, run }
+    }
+}
+
+/// Function signature of the `run` of an [`InstructionLogic`].
+///
+/// # Safety
+///
+/// The slots must hold the `max(inputs, outputs)` words of the instruction.
+pub type InstructionLogicFn<T> =
+    unsafe fn(pc: &mut Pc, state: &mut InterpreterState<'_, '_, T>, slots: &mut [Word]) -> Result;
+
+impl<T: EvmTypesHost> Clone for InstructionLogic<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: EvmTypesHost> Copy for InstructionLogic<T> {}
+
+impl<T: EvmTypesHost> core::fmt::Debug for InstructionLogic<T> {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InstructionLogic")
+            .field("inputs", &self.inputs)
+            .field("outputs", &self.outputs)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Instruction execution context.
