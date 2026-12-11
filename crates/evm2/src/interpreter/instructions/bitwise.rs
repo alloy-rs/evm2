@@ -1,4 +1,4 @@
-use super::i256::i256_lt;
+use super::i256::{i256_lt, is_zero};
 use crate::{interpreter::Word, utils::WordExt};
 use evm2_macros::instruction;
 
@@ -24,12 +24,12 @@ pub fn sgt([a, b]: [Word]) -> out {
 
 #[instruction]
 pub fn eq([a, b]: [Word]) -> out {
-    out.write_u64((a == b) as u64);
+    out.write_u64(if cfg!(tco) { a.eq_limbs(b) } else { a == b } as u64);
 }
 
 #[instruction]
 pub fn iszero([value]: [Word]) -> out {
-    out.write_u64(value.is_zero() as u64);
+    out.write_u64(is_zero(value) as u64);
 }
 
 #[instruction]

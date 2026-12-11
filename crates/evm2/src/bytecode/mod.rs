@@ -267,8 +267,9 @@ impl Bytecode {
     /// `bytecode` must satisfy the same padding invariants produced by
     /// `pad_legacy`. In particular, execution must never cause the
     /// interpreter to read past the backing allocation when decoding opcode
-    /// immediates (`PUSH1`-`PUSH32` via `read_slice`, and `DUPN`/`SWAPN`/
-    /// `EXCHANGE` via `read_u8`).
+    /// immediates (`PUSH1`-`PUSH32`, which may read 8 bytes after the opcode
+    /// even for shorter immediates, and `DUPN`/`SWAPN`/`EXCHANGE` via
+    /// `read_u8`).
     ///
     /// [`Bytecode::new_legacy`] handles this automatically.
     /// This constructor is only for restoring trusted, previously analyzed
@@ -635,7 +636,7 @@ mod tests {
         let ptr = padded.as_ptr();
         let table = JumpTable::from_slice(&[1], 2);
         let table_ptr = table.as_slice().as_ptr();
-        // SAFETY: PUSH1 has a complete immediate and a terminating STOP.
+        // SAFETY: The bytecode is never executed.
         let bytecode = unsafe { Bytecode::new_analyzed(padded, 2, table) };
         assert!(bytecode.inner().jump_table.get().is_some());
         assert_eq!(bytecode.bytes().as_ptr(), ptr);

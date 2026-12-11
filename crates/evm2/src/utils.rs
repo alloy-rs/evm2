@@ -55,6 +55,15 @@ pub trait WordExt: sealed::Sealed {
     /// `*self = Word::from(value)`.
     fn write_u64(&mut self, value: u64);
 
+    /// Returns whether the word is zero, comparing limb by limb.
+    ///
+    /// `Word::is_zero` and `==` compare the limbs as memory, which keeps a word in memory where its
+    /// caller has it in registers.
+    fn is_zero_limbs(&self) -> bool;
+
+    /// Returns whether the words are equal, comparing limb by limb; see [`Self::is_zero_limbs`].
+    fn eq_limbs(&self, other: &Self) -> bool;
+
     /// Converts the word to an address, keeping its low 20 bytes.
     fn to_address(&self) -> Address;
 
@@ -76,6 +85,18 @@ impl WordExt for Word {
     fn write_u64(&mut self, value: u64) {
         // SAFETY: `self` is valid for writes.
         unsafe { write_u64(self, value) }
+    }
+
+    #[inline(always)]
+    fn is_zero_limbs(&self) -> bool {
+        let l = self.as_limbs();
+        (l[0] | l[1] | l[2] | l[3]) == 0
+    }
+
+    #[inline(always)]
+    fn eq_limbs(&self, other: &Self) -> bool {
+        let (a, b) = (self.as_limbs(), other.as_limbs());
+        ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0
     }
 
     #[inline]
@@ -182,13 +203,77 @@ pub(crate) unsafe fn write_u64(dst: *mut Word, value: u64) {
     }
 }
 
+/// Loads a stack word with one 8-byte load per limb.
+///
+/// The tail-call dispatch keeps the top stack word in registers and moves stack words between
+/// memory and general-purpose registers only. 8-byte loads forward from the 8-byte stores of
+/// [`store_word_limbs`] at once, where a 32-byte load could not forward from them.
+///
+/// # Safety
+///
+/// `src` must be valid for reads of an initialized word.
+#[cfg(tco)]
+#[inline(always)]
+#[allow(clippy::missing_const_for_fn)] // Inline assembly cannot be const.
+pub(crate) unsafe fn load_word_limbs(src: *const Word) -> Word {
+    core::cfg_select! {
+        all(target_arch = "x86_64", not(miri)) => unsafe {
+            let (l0, l1, l2, l3): (u64, u64, u64, u64);
+            core::arch::asm!(
+                "mov {l0}, qword ptr [{src}]",
+                "mov {l1}, qword ptr [{src} + 8]",
+                "mov {l2}, qword ptr [{src} + 16]",
+                "mov {l3}, qword ptr [{src} + 24]",
+                src = in(reg) src,
+                l0 = out(reg) l0,
+                l1 = out(reg) l1,
+                l2 = out(reg) l2,
+                l3 = out(reg) l3,
+                options(nostack, preserves_flags, readonly, pure),
+            );
+            Word::from_limbs([l0, l1, l2, l3])
+        },
+        _ => unsafe { src.read() },
+    }
+}
+
+/// Stores a stack word with one 8-byte store per limb; see [`load_word_limbs`].
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of a word.
+#[cfg(tco)]
+#[inline(always)]
+#[allow(clippy::missing_const_for_fn)] // Inline assembly cannot be const.
+pub(crate) unsafe fn store_word_limbs(dst: *mut Word, value: Word) {
+    core::cfg_select! {
+        all(target_arch = "x86_64", not(miri)) => unsafe {
+            let [l0, l1, l2, l3] = value.into_limbs();
+            core::arch::asm!(
+                "mov qword ptr [{dst}], {l0}",
+                "mov qword ptr [{dst} + 8], {l1}",
+                "mov qword ptr [{dst} + 16], {l2}",
+                "mov qword ptr [{dst} + 24], {l3}",
+                dst = in(reg) dst,
+                l0 = in(reg) l0,
+                l1 = in(reg) l1,
+                l2 = in(reg) l2,
+                l3 = in(reg) l3,
+                options(nostack, preserves_flags),
+            );
+        },
+        _ => unsafe { dst.write(value) },
+    }
+}
+
 #[inline(always)]
 fn to_usize_opt(value: &Word) -> Option<usize> {
     core::cfg_select! {
         // Stack words are written with one 32-byte store, which can't forward to separate loads
         // of the high limbs, so test them with one full-width load instead. Zeroing the low limb
-        // with a blend keeps this a `vptest`; a masked test becomes a lane compare on AVX2.
-        all(target_arch = "x86_64", target_feature = "avx2", not(miri)) => unsafe {
+        // with a blend keeps this a `vptest`; a masked test becomes a lane compare on AVX2. The
+        // tail-call dispatch moves words through general-purpose registers instead.
+        all(target_arch = "x86_64", target_feature = "avx2", not(tco), not(miri)) => unsafe {
             use core::arch::x86_64::*;
             let v = _mm256_loadu_si256(core::ptr::from_ref(value).cast());
             let high = _mm256_blend_epi32::<0b11>(v, _mm256_setzero_si256());
