@@ -197,7 +197,7 @@ pub trait Host<T: EvmTypesHost> {
     /// for the opcode's static gas, a value transfer, the account access of the target and of its
     /// EIP-7702 delegate and a new account, forwards at most all but one 64th of the remaining gas,
     /// sets the message's code, code address, gas limit and reservoir, executes it and merges the
-    /// child's gas into `gas`, as [`call_with`](super::instructions::call_with) does.
+    /// child's gas into `gas`, as the [`call`](super::instructions::call) instruction does.
     ///
     /// A child that reverts or halts returns a result that is not a success. A charge that runs
     /// out of gas, a value transfer inside a static frame and a fatal child stop return

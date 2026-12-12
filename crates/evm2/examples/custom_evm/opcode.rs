@@ -1,8 +1,10 @@
 //! Custom opcode definitions.
 
 use crate::config::CustomTypes;
+use alloy_primitives::Address;
 use evm2::{
-    interpreter::{Host, Word, instructions::sstore_with},
+    evm::SStore,
+    interpreter::{Gas, Hooked, Hooks, Host, InterpreterState, Result, Word, instructions::sstore},
     version::{GasId, GasParams},
 };
 use evm2_macros::instruction;
@@ -31,11 +33,22 @@ pub fn l1_blocknumber(cx: _) -> out {
     *out = Word::from(cx.state.host().block_env().ext.l1_block_number);
 }
 
-// A custom `SSTORE` that reuses the standard instruction and charges a surcharge for every write
-// that changes the slot. The hook runs after the host write and before the standard dynamic gas.
-#[instruction(EvmTypes = CustomTypes, dynamic_gas)]
-pub fn custom_sstore(cx: _, [key, value]: [Word]) -> Result {
-    sstore_with(cx.gas, cx.state, key, value, |gas, _state, _address, sstore| {
+/// A custom `SSTORE`: the standard instruction with a surcharge for every write that changes the
+/// slot.
+pub type CustomSstore = Hooked<sstore<CustomTypes>, SstoreSurcharge>;
+
+/// Hooks that charge [`SSTORE_SURCHARGE`] for every write that changes the slot. The hook runs
+/// after the host write and before the standard dynamic gas.
+#[derive(Clone, Copy, Debug)]
+pub struct SstoreSurcharge;
+
+impl Hooks<CustomTypes, sstore<CustomTypes>> for SstoreSurcharge {
+    fn after_sstore_write(
+        gas: &mut Gas,
+        _state: &mut InterpreterState<'_, '_, CustomTypes>,
+        _address: &Address,
+        sstore: &SStore,
+    ) -> Result {
         if sstore.is_noop() { Ok(()) } else { gas.spend(SSTORE_SURCHARGE) }
-    })
+    }
 }

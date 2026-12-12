@@ -2,7 +2,7 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Delimiter, Group, TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
 use syn::{
     AngleBracketedGenericArguments, FnArg, GenericArgument, GenericParam, Ident, ItemFn, LitStr,
@@ -37,6 +37,10 @@ use syn::{
 /// - `#[instruction(no_stack_preamble)]`: Disables automatic stack input and output handling. The
 ///   body receives a `stack` local and is responsible for all stack reads, writes, and bounds
 ///   checks.
+/// - `#[instruction(moves_pc)]`: Marks an instruction that moves the program counter itself, as
+///   `JUMP` and `JUMPI` do. The dispatch leaves the program counter alone only at the `JUMP` and
+///   `JUMPI` opcodes. The logic of such an instruction is only correct at its own opcode, and a
+///   hook that skipped it would run it again, so it gets no logic and no hooks.
 /// - `#[instruction(dynamic_gas)]`: Exposes `cx.gas` and marks the instruction as needing access to
 ///   mutable gas state.
 /// - `#[instruction(hooked)]`: Marks an instruction that may run inspector hooks or host code that
@@ -54,6 +58,19 @@ use syn::{
 ///   types parameter.
 /// - `#[instruction(EvmTypes<Host<'static>: CustomHostTrait>)]`: Adds associated-type constraints
 ///   to the generated generic EVM types implementation.
+///
+/// ## Logic and hooks
+///
+/// The generated type also implements `evm2::interpreter::Hookable` and, with automatic stack
+/// handling, `evm2::interpreter::InstructionLogic` and, unless `hooked`, carries its
+/// `evm2::interpreter::SlotLogic`; see `evm2::interpreter::logic`. `hook!()` in a body is an
+/// `evm2::interpreter::HookPoints` type for helpers such as `sstore_inner::<_, hook!()>`: `()`,
+/// which runs nothing, in the stack handler, and `HookPointsOf<Self, H>`, which runs the hooks
+/// `H`, in the hooked copy.
+///
+/// Outside the arguments of other macros, `out.write(x)` and `out.write_u64(x)` on an output are
+/// the `evm2::utils::WordExt` writes whatever other traits are in scope, and the logic turns them
+/// into plain assignments.
 ///
 /// ## Examples
 ///
@@ -148,6 +165,7 @@ impl Parse for InstructionAttr {
 #[derive(Clone, Default)]
 struct InstructionAttrs {
     no_stack_preamble: bool,
+    moves_pc: bool,
     dynamic_gas: bool,
     hooked: bool,
     evm_types: Option<Type>,
@@ -163,6 +181,9 @@ impl InstructionAttrs {
             match arg {
                 InstructionAttr::Flag(arg) if arg == "no_stack_preamble" => {
                     attrs.no_stack_preamble = true;
+                }
+                InstructionAttr::Flag(arg) if arg == "moves_pc" => {
+                    attrs.moves_pc = true;
                 }
                 InstructionAttr::Flag(arg) if arg == "dynamic_gas" => {
                     attrs.dynamic_gas = true;
@@ -314,19 +335,24 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
     }
 
     let body = body(input.block.stmts, outputs.is_empty());
+    let hooks_ident = Ident::new("__Evm2H", ident.span());
+    let hooked_points = quote! { evm2::interpreter::HookPointsOf<Self, #hooks_ident> };
+    let mut has_hooks = false;
+    let hooked_body = rewrite_body(body.clone(), &hooked_points, &outputs, false, &mut has_hooks);
+    let body = rewrite_body(body, &quote! { () }, &outputs, true, &mut has_hooks);
     let stack_setup = if instruction_attrs.no_stack_preamble {
         None
     } else {
         Some(stack_setup(&inputs, &outputs))
     };
+    let cx = cx_arg.unwrap_or_else(|| Ident::new("cx", ident.span()));
     let cx_setup = has_cx.then(|| {
-        let cx = cx_arg.unwrap_or_else(|| Ident::new("cx", ident.span()));
         if instruction_attrs.dynamic_gas {
             quote! {
                 let (__evm2_gas, __evm2_state) = unsafe {
                     evm2::interpreter::private::split_gas_state(__evm2_state)
                 };
-                let mut #cx = evm2::interpreter::private::GasInstructionCx::<#evm_types> {
+                let mut #cx = evm2::interpreter::GasInstructionCx::<#evm_types> {
                     pc: __evm2_pc,
                     gas: __evm2_gas,
                     state: __evm2_state,
@@ -338,6 +364,27 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 let mut #cx = evm2::interpreter::private::InstructionCx::<#evm_types> {
                     pc: __evm2_pc,
                     state: __evm2_state,
+                    _non_exhaustive: (),
+                };
+            }
+        }
+    });
+    // The hooked copies of the body get their context from the hooks' `__evm2_cx`.
+    let hooked_cx_setup = has_cx.then(|| {
+        if instruction_attrs.dynamic_gas {
+            quote! {
+                let mut #cx = evm2::interpreter::GasInstructionCx::<#evm_types> {
+                    pc: &mut *__evm2_cx.pc,
+                    gas: &mut *__evm2_cx.gas,
+                    state: &mut *__evm2_cx.state,
+                    _non_exhaustive: (),
+                };
+            }
+        } else {
+            quote! {
+                let mut #cx = evm2::interpreter::private::InstructionCx::<#evm_types> {
+                    pc: &mut *__evm2_cx.pc,
+                    state: &mut *__evm2_cx.state,
                     _non_exhaustive: (),
                 };
             }
@@ -357,6 +404,124 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         }
         flags
     };
+    let hooks_bound = quote! {
+        #hooks_ident: evm2::interpreter::Hooks<
+            #evm_types,
+            <Self as evm2::interpreter::Hookable<#evm_types>>::Base,
+        >
+    };
+    let (hookable, logic, logic_const) = if instruction_attrs.no_stack_preamble {
+        // A body without hook points runs the same with hooks, so call the stack handler, unless
+        // it would access the split-off gas through the state.
+        let run_body = if has_hooks || instruction_attrs.dynamic_gas {
+            quote! {
+                #hooked_cx_setup
+                #hooked_body
+            }
+        } else {
+            quote! {
+                <Self as evm2::interpreter::private::Instruction<#evm_types>>::execute(
+                    &mut *__evm2_cx.pc,
+                    stack,
+                    &mut *__evm2_cx.state,
+                )
+            }
+        };
+        let hookable = quote! {
+            type Inputs = [evm2::interpreter::Word; 0];
+            type Outputs = [evm2::interpreter::Word; 0];
+            type Base = Self;
+
+            #[inline(always)]
+            #[allow(unused_mut, unused_variables)]
+            fn execute_hooked<#hooks_bound>(
+                __evm2_pc: &mut evm2::interpreter::Pc,
+                __evm2_stack: evm2::interpreter::StackMut<'_>,
+                __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
+            ) -> evm2::interpreter::Result {
+                evm2::interpreter::private::run_hooked_on_stack::<#evm_types, Self, #hooks_ident>(
+                    __evm2_pc,
+                    __evm2_stack,
+                    __evm2_state,
+                    |__evm2_cx, mut stack| {
+                        #run_body
+                    },
+                )
+            }
+
+            fn logic_hooked<#hooks_bound>(
+                _: &mut evm2::interpreter::GasInstructionCx<'_, '_, '_, #evm_types>,
+                _: Self::Inputs,
+            ) -> evm2::interpreter::Result<Self::Outputs> {
+                unreachable!("`no_stack_preamble` instructions have no logic")
+            }
+        };
+        (hookable, None, None)
+    } else {
+        let (input_count, output_count) = (inputs.len(), outputs.len());
+        let slot_count = input_count.max(output_count);
+        let stack_bindings = stack_bindings(&inputs, &outputs);
+        let hookable = quote! {
+            type Inputs = [evm2::interpreter::Word; #input_count];
+            type Outputs = [evm2::interpreter::Word; #output_count];
+            type Base = Self;
+
+            #[inline(always)]
+            fn execute_hooked<#hooks_bound>(
+                __evm2_pc: &mut evm2::interpreter::Pc,
+                __evm2_stack: evm2::interpreter::StackMut<'_>,
+                __evm2_state: &mut evm2::interpreter::InterpreterState<'_, '_, #evm_types>,
+            ) -> evm2::interpreter::Result {
+                evm2::interpreter::private::execute_through_logic::<#evm_types, Self, #hooks_ident>(
+                    __evm2_pc,
+                    __evm2_stack,
+                    __evm2_state,
+                )
+            }
+
+            #[inline(always)]
+            #[allow(unused_mut, unused_variables)]
+            fn logic_hooked<#hooks_bound>(
+                __evm2_cx: &mut evm2::interpreter::GasInstructionCx<'_, '_, '_, #evm_types>,
+                __evm2_inputs: Self::Inputs,
+            ) -> evm2::interpreter::Result<Self::Outputs> {
+                evm2::interpreter::private::run_hooked_on_slots::<#evm_types, Self, #hooks_ident, #slot_count>(
+                    __evm2_cx,
+                    __evm2_inputs,
+                    |__evm2_cx, ptr| {
+                        #hooked_cx_setup
+                        #stack_bindings
+                        #hooked_body
+                    },
+                )
+            }
+        };
+        let logic = quote! {
+            impl #struct_generics evm2::interpreter::InstructionLogic<#evm_types>
+                for #ident #type_generics
+            #where_clause
+            {
+            }
+        };
+        let logic_const = quote! {
+            const SLOT_LOGIC: Option<evm2::interpreter::SlotLogic<#evm_types>> =
+                Some(evm2::interpreter::SlotLogic::new::<Self, ()>());
+        };
+        // Slot logic carries no flags, so instructions that run child messages get none.
+        (hookable, Some(logic), (!instruction_attrs.hooked).then_some(logic_const))
+    };
+    let (hookable, logic, logic_const) = if instruction_attrs.moves_pc {
+        (None, None, None)
+    } else {
+        let hookable = quote! {
+            impl #struct_generics evm2::interpreter::Hookable<#evm_types> for #ident #type_generics
+            #where_clause
+            {
+                #hookable
+            }
+        };
+        (Some(hookable), logic, logic_const)
+    };
     quote! {
         #(#fn_attrs)*
         #[allow(non_camel_case_types)]
@@ -368,6 +533,8 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         #where_clause
         {
             const FLAGS: evm2::interpreter::private::InstructionFlags = #flags;
+
+            #logic_const
 
             #[inline]
             fn execute(
@@ -381,6 +548,10 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
                 #body
             }
         }
+
+        #hookable
+
+        #logic
     }
 }
 
@@ -481,6 +652,124 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
         )?;
         #stack_bindings
     }
+}
+
+/// Rewrites `hook!()` in an instruction body to the hook points type `points`, and
+/// `out.write(x)` and `out.write_u64(x)` on `outputs` to the `WordExt` stack writes when `stack`
+/// is set, or to plain assignments in the logic. Sets `has_hooks` when the body has a `hook!()`.
+///
+/// The stack writes store a whole word at once, so the next instruction's load of it forwards from
+/// the store. Instruction logic runs on words its caller may keep in registers, where those stores
+/// would force each word through memory. Both paths name the write explicitly, so a `write`
+/// method from another trait in scope cannot make them differ.
+fn rewrite_body(
+    body: TokenStream2,
+    points: &TokenStream2,
+    outputs: &[Ident],
+    stack: bool,
+    has_hooks: &mut bool,
+) -> TokenStream2 {
+    let mut out = Vec::new();
+    let mut tokens = body.into_iter();
+    while let Some(token) = tokens.next() {
+        // A field or method is not a hook point or an output.
+        let after_dot = matches!(out.last(), Some(TokenTree::Punct(dot)) if dot.as_char() == '.');
+        match token {
+            TokenTree::Ident(ident) if ident == "hook" && !after_dot => {
+                let mut rest = tokens.clone();
+                let (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
+                    (rest.next(), rest.next())
+                else {
+                    out.push(TokenTree::Ident(ident));
+                    continue;
+                };
+                if bang.as_char() != '!' {
+                    out.push(TokenTree::Ident(ident));
+                    continue;
+                }
+                tokens = rest;
+                *has_hooks = true;
+                if args.stream().is_empty() {
+                    out.extend(points.clone());
+                } else {
+                    out.extend(
+                        syn::Error::new(args.span(), "expected `hook!()`").to_compile_error(),
+                    );
+                }
+            }
+            TokenTree::Ident(ident) if outputs.contains(&ident) && !after_dot => {
+                let mut rest = tokens.clone();
+                let rewritten = match (rest.next(), rest.next(), rest.next()) {
+                    (
+                        Some(TokenTree::Punct(dot)),
+                        Some(TokenTree::Ident(method)),
+                        Some(TokenTree::Group(args)),
+                    ) if dot.as_char() == '.'
+                        && args.delimiter() == Delimiter::Parenthesis
+                        && (method == "write" || method == "write_u64") =>
+                    {
+                        // The argument may end with a comma, which an assignment cannot take.
+                        let mut args = args.stream().into_iter().collect::<Vec<_>>();
+                        if matches!(args.last(), Some(TokenTree::Punct(comma)) if comma.as_char() == ',')
+                        {
+                            args.pop();
+                        }
+                        let args = rewrite_body(
+                            args.into_iter().collect(),
+                            points,
+                            outputs,
+                            stack,
+                            has_hooks,
+                        );
+                        let write = match (stack, method == "write") {
+                            (true, true) => quote! { evm2::utils::WordExt::write(#ident, #args) },
+                            (true, false) => {
+                                quote! { evm2::utils::WordExt::write_u64(#ident, #args) }
+                            }
+                            (false, true) => quote! { *#ident = (#args) },
+                            (false, false) => quote! {
+                                *#ident = {
+                                    let __evm2_value: u64 = #args;
+                                    evm2::interpreter::Word::from(__evm2_value)
+                                }
+                            },
+                        };
+                        // The check keeps a shadowing binding of another type from changing what
+                        // the write does.
+                        Some(quote! {{
+                            evm2::interpreter::private::assert_output_word(&#ident);
+                            #write;
+                        }})
+                    }
+                    _ => None,
+                };
+                match rewritten {
+                    Some(rewritten) => {
+                        tokens = rest;
+                        out.extend(rewritten);
+                    }
+                    None => out.push(TokenTree::Ident(ident)),
+                }
+            }
+            TokenTree::Group(group) => {
+                // Macro arguments keep their output writes, so the macro sees the same tokens as
+                // in the stack handler.
+                let in_macro = matches!(
+                    out.as_slice(),
+                    [.., TokenTree::Ident(_), TokenTree::Punct(bang)] if bang.as_char() == '!'
+                );
+                let outputs = if in_macro { &[] } else { outputs };
+                let mut new = Group::new(
+                    group.delimiter(),
+                    rewrite_body(group.stream(), points, outputs, stack, has_hooks),
+                );
+                new.set_span(group.span());
+                out.push(TokenTree::Group(new));
+            }
+            token => out.push(token),
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn stack_bindings(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {

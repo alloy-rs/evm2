@@ -1,7 +1,7 @@
 use crate::{
     EvmTypesHost,
     evm::AccountLoad,
-    interpreter::{Gas, Host, InstrStop, Memory, Result, Word, private::GasInstructionCx},
+    interpreter::{Gas, GasInstructionCx, Host, InstrStop, Memory, Result, Word},
     utils::{WordExt, read_word_padded},
     version::GasParams,
 };

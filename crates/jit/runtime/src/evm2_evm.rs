@@ -991,8 +991,11 @@ mod custom_host_tests {
         bytecode::Bytecode,
         config::BaseEvmConfigSelector,
         env::BlockEnvExt,
-        evm::{EmptyDB, precompile::NoPrecompiles},
-        interpreter::{MessageExt, MessageResult, Word, instructions::sstore_with, op},
+        evm::{EmptyDB, SStore, precompile::NoPrecompiles},
+        interpreter::{
+            Gas, Hooked, Hooks, InterpreterState, MessageExt, MessageResult, Word,
+            instructions::sstore, op,
+        },
         registry::TxRegistry,
     };
     use evm2_macros::instruction;
@@ -1101,12 +1104,20 @@ mod custom_host_tests {
     const SSTORE_SURCHARGE: u64 = 1_000;
     const ADDED_OPCODE: u8 = 0x0c;
 
-    #[instruction(EvmTypes = TableTypes, dynamic_gas)]
-    fn surcharged_sstore(cx: _, [key, value]: [Word]) -> Result {
-        sstore_with(cx.gas, cx.state, key, value, |gas, _state, _address, sstore| {
+    struct SstoreSurcharge;
+
+    impl Hooks<TableTypes, sstore<TableTypes>> for SstoreSurcharge {
+        fn after_sstore_write(
+            gas: &mut Gas,
+            _state: &mut InterpreterState<'_, '_, TableTypes>,
+            _address: &Address,
+            sstore: &SStore,
+        ) -> evm2::interpreter::Result {
             if sstore.is_noop() { Ok(()) } else { gas.spend(SSTORE_SURCHARGE) }
-        })
+        }
     }
+
+    type SurchargedSstore = Hooked<sstore<TableTypes>, SstoreSurcharge>;
 
     #[instruction(EvmTypes = TableTypes, dynamic_gas)]
     fn charged_sload(cx: _, [_key]: [Word]) -> Result<out> {
@@ -1170,7 +1181,7 @@ mod custom_host_tests {
         const OPCODE_CONFIG: &'static OpcodeConfig<TableTypes> = &{
             let mut config = OpcodeConfig::base::<BaseEvmConfig<BASE_SPEC_ID>>();
             config.set_static_gas(op::ADD, 1);
-            config.set_instruction::<surcharged_sstore>(op::SSTORE, 0);
+            config.set_instruction::<SurchargedSstore>(op::SSTORE, 0);
             let sload_gas = config.static_gas(op::SLOAD);
             config.set_instruction::<charged_sload>(op::SLOAD, sload_gas);
             let tload_gas = config.static_gas(op::TLOAD);
