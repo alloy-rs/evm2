@@ -1891,9 +1891,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         {
             return Err(InstrStop::CreateContractSizeLimit);
         }
-        if self.feature(EvmFeatures::EIP3541) && output.first().is_some_and(|byte| *byte == 0xef) {
-            return Err(InstrStop::CreateContractStartingWithEF);
-        }
+        T::validate_deployed_code(self, output)?;
 
         let code_deposit_gas = output
             .len()
@@ -4798,6 +4796,108 @@ mod tests {
 
         assert_eq!(result.stop, InstrStop::CreateContractSizeLimit);
         assert!(result.output.is_empty());
+    }
+
+    /// Types that also deploy the programs of another VM, code starting with `EF F0 00` followed
+    /// by a payload, while their EVM extension is `true`.
+    struct ProgramTestTypes;
+
+    impl EvmTypesHost for ProgramTestTypes {
+        type ConfigSelector = BaseEvmConfigSelector;
+        type SpecId = SpecId;
+        type Tx = ();
+        type EvmExt = bool;
+        type MessageExt = ();
+        type MessageResultExt = ();
+        type TxEnvExt = ();
+        type TxResultExt = ();
+        type BlockEnvExt = ();
+        type Host<'a> = Evm<'a, Self>;
+
+        fn validate_deployed_code(evm: &Evm<'_, Self>, code: &[u8]) -> Result<(), InstrStop> {
+            const PROGRAM_PREFIX: [u8; 3] = [0xef, 0xf0, 0x00];
+            let is_program = code.len() > PROGRAM_PREFIX.len() && code.starts_with(&PROGRAM_PREFIX);
+            if evm.feature(EvmFeatures::EIP3541)
+                && code.first() == Some(&0xef)
+                && !(*evm.ext() && is_program)
+            {
+                return Err(InstrStop::CreateContractStartingWithEF);
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs a create message whose initcode returns `code` on an EVM for `spec_id` with the
+    /// extension `ext`, and returns its result and the code deployed at the created address.
+    fn deploy<T: EvmTypes<SpecId = SpecId, BlockEnvExt = ()>>(
+        spec_id: SpecId,
+        ext: T::EvmExt,
+        code: &[u8],
+    ) -> (MessageResult<T>, Bytes) {
+        let caller = Address::repeat_byte(0x11);
+        let created = Address::repeat_byte(0x22);
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::ONE));
+        let mut evm = Evm::<T>::new_with_ext(
+            spec_id,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            precompile::NoPrecompiles::default(),
+            ext,
+        );
+        let len = u8::try_from(code.len()).unwrap();
+        // Copies the code after the 12 bytes of this initcode to memory and returns it.
+        let mut initcode =
+            vec![op::PUSH1, len, op::PUSH1, 12, op::PUSH1, 0, op::CODECOPY, op::PUSH1, len];
+        initcode.extend([op::PUSH1, 0, op::RETURN]);
+        initcode.extend_from_slice(code);
+        let mut message = MessageExt {
+            kind: MessageKind::Create,
+            destination: created,
+            caller,
+            gas_limit: 100_000,
+            code: Bytecode::new_legacy(initcode.into()),
+            ..MessageExt::default()
+        };
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        let deployed = evm.state.account(&created).unwrap().load_code().unwrap().original_bytes();
+        (result, deployed)
+    }
+
+    #[test]
+    fn deployed_code_validation_defaults_to_eip3541() {
+        let program = [0xef, 0xf0, 0x00, 0x01];
+        let (result, deployed) = deploy::<BaseEvmTypes>(SpecId::LONDON, (), &program);
+        assert_eq!(result.stop, InstrStop::CreateContractStartingWithEF);
+        assert_eq!(result.gas.remaining(), 0);
+        assert!(deployed.is_empty());
+
+        // Before London, EIP-3541 is inactive and `0xEF` code deploys.
+        let (result, deployed) = deploy::<BaseEvmTypes>(SpecId::BERLIN, (), &[0xef]);
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(deployed[..], [0xef]);
+    }
+
+    #[test]
+    fn chain_validates_deployed_code() {
+        let program = [0xef, 0xf0, 0x00, 0x01];
+        let (result, deployed) = deploy::<ProgramTestTypes>(SpecId::LONDON, true, &program);
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(result.created_address, Some(Address::repeat_byte(0x22)));
+        assert_eq!(deployed[..], program);
+
+        // The rest of `0xEF` code still fails and consumes all gas, so does a program while the
+        // EVM does not deploy them.
+        for (programs, code) in
+            [(true, &[0xef][..]), (true, &program[..3]), (true, &[0xef, 0x00]), (false, &program)]
+        {
+            let (result, deployed) = deploy::<ProgramTestTypes>(SpecId::LONDON, programs, code);
+            assert_eq!(result.stop, InstrStop::CreateContractStartingWithEF, "{code:?}");
+            assert_eq!(result.gas.remaining(), 0);
+            assert_eq!(result.created_address, None);
+            assert!(deployed.is_empty());
+        }
     }
 
     #[test]
