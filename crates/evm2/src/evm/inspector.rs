@@ -3316,4 +3316,99 @@ mod tests {
         assert_eq!(result, expected);
         assert!(inspector.is_none());
     }
+
+    /// Records the stack each `step_end` sees.
+    #[derive(Default)]
+    struct StepEndStacks {
+        steps: OpcodeSet,
+        stacks: Vec<Vec<Word>>,
+    }
+
+    impl<T: EvmTypesHost> Inspector<T> for StepEndStacks {
+        fn inspector_config(&self) -> InspectorConfig {
+            InspectorConfig::new().with_steps(self.steps)
+        }
+
+        fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+            self.stacks.push(interp.stack().as_slice().to_vec());
+        }
+    }
+
+    /// Charges more gas than the test frame has, then writes an output it never reaches.
+    #[instruction(dynamic_gas, EvmTypes = BaseEvmTypes)]
+    fn charge_then_push(cx: _) -> Result<out> {
+        cx.gas.spend(1_000_000)?;
+        *out = Word::from(0xda_u64);
+    }
+
+    /// The base config with [`charge_then_push`] installed at [`CUSTOM_CALL`].
+    struct ChargeThenPushConfig;
+
+    impl EvmConfig<BaseEvmTypes> for ChargeThenPushConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<charge_then_push>(CUSTOM_CALL, 0);
+            config
+        };
+    }
+
+    // `PUSH1 0x42; POP` leaves a known word in the slot the failing opcode claims for its output,
+    // so a `step_end` that exposes the unwritten output reads 0x42 instead of uninitialized
+    // memory. A failed instruction must leave the stack as it found it.
+
+    #[test]
+    fn step_end_of_a_failed_custom_push_keeps_the_stack_it_found() {
+        let step_sets = [OpcodeSet::ALL, opcode_set([CUSTOM_CALL])];
+        let last_stacks = step_sets.map(|steps| {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                ExecutionConfig::for_config::<ChargeThenPushConfig>(),
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            evm.set_inspector(StepEndStacks { steps, ..Default::default() });
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode(vec![op::PUSH1, 0x42, op::POP, CUSTOM_CALL]),
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            let inspector = evm.clear_inspector_as::<StepEndStacks>().unwrap();
+            assert_eq!(result.stop, InstrStop::OutOfGas, "{steps:?}");
+            inspector.stacks.last().cloned()
+        });
+        assert_eq!(last_stacks, [Some(Vec::new()), Some(Vec::new())]);
+    }
+
+    #[test]
+    fn step_end_of_a_failed_selfbalance_keeps_the_stack_it_found() {
+        let step_sets = [OpcodeSet::ALL, opcode_set([op::SELFBALANCE])];
+        let last_stacks = step_sets.map(|steps| {
+            let mut host = TestHost {
+                load_account_error: Some(
+                    DatabaseError::new(crate::AnyError::from("account load failed"), true).into(),
+                ),
+                ..Default::default()
+            };
+            let message = Message::<TestTypes> {
+                gas_limit: 10_000,
+                code: legacy_bytecode(vec![op::PUSH1, 0x42, op::POP, op::SELFBALANCE]),
+                ..Default::default()
+            };
+            let mut inspector = StepEndStacks { steps, ..Default::default() };
+            let mut interp = Interpreter::<TestTypes>::new(&message);
+            let stop = interp.run_inspect(&mut host, &mut inspector);
+            assert_matches!(
+                stop,
+                Err(crate::ExecutionError::Database(error)) if error.is_fatal(),
+                "{steps:?}"
+            );
+            inspector.stacks.last().cloned()
+        });
+        assert_eq!(last_stacks, [Some(Vec::new()), Some(Vec::new())]);
+    }
 }

@@ -774,10 +774,15 @@ impl TracingInspector {
             "step in step_end is already filled: {trace_idx} -> {step:#?}",
         );
 
+        let result = interp.result();
         if self.config.record_stack_snapshots.is_all()
             || self.config.record_stack_snapshots.is_pushes()
         {
-            let outputs = if step.op.is_valid() { step.op.outputs() as usize } else { 0 };
+            // An instruction that ended the frame pushed nothing: a halt leaves no outputs, and the
+            // opcodes that stop successfully have none, so the words on top belong to earlier
+            // steps.
+            let outputs =
+                if step.op.is_valid() && result.is_ok() { step.op.outputs() as usize } else { 0 };
             let stack = interp.stack();
             step.push_stack = Some(
                 stack
@@ -791,7 +796,6 @@ impl TracingInspector {
         // A call or create step is charged once its message starts, which includes the gas
         // forwarded by a call and excludes it for a create. Any other step is charged when it
         // ends. State gas that spills into the remaining gas is not part of the cost.
-        let result = interp.result();
         step.gas_cost = match after_charge {
             Some(after) if result != Err(InstrStop::ReentrancySentryOOG) => {
                 gas_before.saturating_sub(after.gas)

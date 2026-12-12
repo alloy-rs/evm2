@@ -74,6 +74,22 @@ pub fn instr_stack_setup(
     stack.instr_stack_setup(input, output)
 }
 
+#[inline(always)]
+pub fn instr_stack_reserve(stack: &mut StackMut<'_>, output: usize) -> Result<*mut Word> {
+    stack.instr_stack_reserve(output)
+}
+
+/// Commits the outputs an instruction wrote to the slots [`instr_stack_reserve`] returned.
+///
+/// # Safety
+///
+/// The `output` slots above the current stack length must be initialized.
+#[inline(always)]
+pub unsafe fn instr_stack_commit_outputs(stack: &mut StackMut<'_>, output: usize) {
+    // SAFETY: The caller initialized the reserved slots.
+    unsafe { stack.instr_commit_outputs(output) }
+}
+
 /// Splits a mutable instruction state into separate gas and state references.
 ///
 /// # Safety

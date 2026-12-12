@@ -60,6 +60,7 @@ pub(crate) struct TestHost {
     pub(crate) call_static_flags: Vec<bool>,
     pub(crate) selfdestructs: Vec<(Address, Address, bool)>,
     pub(crate) account_loads: Vec<Address>,
+    pub(crate) load_account_error: Option<crate::HostError>,
 }
 
 impl Default for TestHost {
@@ -93,6 +94,7 @@ impl Default for TestHost {
             call_static_flags: Vec::new(),
             selfdestructs: Vec::new(),
             account_loads: Vec::new(),
+            load_account_error: None,
         }
     }
 }
@@ -124,6 +126,9 @@ impl Host<TestTypes> for TestHost {
         load_code: bool,
         skip_cold_load: bool,
     ) -> Result<AccountLoad, crate::HostError> {
+        if let Some(err) = self.load_account_error.clone() {
+            return Err(err);
+        }
         if skip_cold_load && self.is_cold {
             return Err(InstrStop::OutOfGas.into());
         }
