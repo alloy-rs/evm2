@@ -108,7 +108,12 @@ fn load_acc_and_calc_gas<T: EvmTypesHost, H: Host<T> + ?Sized>(
         if delegated_account.is_cold {
             cost += additional_cold_cost;
         }
-        code = delegated_account.code;
+        // The access above is charged either way: only the code that runs changes.
+        code = if host.delegation_resolves_to_empty_code(&delegated_address) {
+            Bytecode::default()
+        } else {
+            delegated_account.code
+        };
         code_address = delegated_address;
     }
     let mut new_account_state_gas = 0;

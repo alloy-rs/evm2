@@ -238,6 +238,16 @@ pub trait Host<T: EvmTypesHost> {
     ) -> bool {
         false
     }
+
+    /// Tells whether an EIP-7702 delegation to `target` resolves to empty code.
+    ///
+    /// The call opcodes and the transaction's top-level call ask this after charging the access
+    /// of the delegation target, and run empty code when it returns `true`. The default returns
+    /// `false`. [`Evm`](crate::Evm) forwards to
+    /// [`EvmTypesHost::delegation_resolves_to_empty_code`](crate::EvmTypesHost::delegation_resolves_to_empty_code).
+    fn delegation_resolves_to_empty_code(&self, _target: &Address) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

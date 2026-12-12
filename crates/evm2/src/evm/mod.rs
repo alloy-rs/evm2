@@ -2398,6 +2398,11 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
     fn replace_inspector_hook_running(&mut self, running: bool, _: HookToken) -> bool {
         core::mem::replace(&mut self.inspector_hook_running, running)
     }
+
+    #[inline]
+    fn delegation_resolves_to_empty_code(&self, target: &Address) -> bool {
+        T::delegation_resolves_to_empty_code(self, target)
+    }
 }
 
 /// Loaded account information.
