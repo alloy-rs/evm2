@@ -53,6 +53,10 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     /// The number [`Evm`](crate::Evm) gave this frame when it entered it, which tells a range of
     /// this frame's memory from one of another frame. Zero for a frame that `Evm` does not run.
     frame: u64,
+    /// The frame that ran when [`Evm`](crate::Evm) entered this frame, which is suspended until
+    /// this frame returns. `None` for the outermost frame and for a frame that `Evm` does not run.
+    #[derive_where(skip)]
+    parent: Option<NonNull<Interpreter<'static, 'static, T>>>,
     pub(in crate::interpreter) host: Option<NonNull<T::Host<'host>>>,
     inspector: Option<NonNull<dyn Inspector<T> + 'host>>,
     /// Opcodes the inspector steps on the table this frame runs on.
@@ -122,6 +126,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             message: None,
             input: &[],
             frame: 0,
+            parent: None,
             is_static: false,
             lends_memory: false,
             return_data: Bytes::new(),
@@ -170,6 +175,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.bytecode_ref = None;
         self.message = None;
         self.input = &[];
+        self.parent = None;
         self.host = None;
         self.inspector = None;
     }
@@ -331,6 +337,21 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     #[inline]
     pub(crate) const fn set_frame(&mut self, frame: u64) {
         self.frame = frame;
+    }
+
+    /// Returns the frame that ran when [`Evm`](crate::Evm) entered this frame.
+    #[inline]
+    pub(crate) const fn parent(&self) -> Option<NonNull<Interpreter<'static, 'static, T>>> {
+        self.parent
+    }
+
+    /// Sets the frame that ran when [`Evm`](crate::Evm) entered this frame.
+    #[inline]
+    pub(crate) const fn set_parent(
+        &mut self,
+        parent: Option<NonNull<Interpreter<'static, 'static, T>>>,
+    ) {
+        self.parent = parent;
     }
 
     /// Sets the bytes of the active message's input.
