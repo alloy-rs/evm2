@@ -58,12 +58,18 @@ pub type RecoveredTxEnvelope = Recovered<TxEnvelope>;
 /// Ethereum handlers.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedTx {
-    pub(super) caller: Address,
-    pub(super) gas_price: U256,
-    pub(super) intrinsic: u64,
-    pub(super) initial_state_gas: u64,
-    pub(super) floor_gas: u64,
-    pub(super) sender_nonce: u64,
+    /// Recovered transaction sender.
+    pub caller: Address,
+    /// Effective gas price used for execution and settlement.
+    pub gas_price: U256,
+    /// Intrinsic execution gas, including adjustments made by handler hooks.
+    pub intrinsic: u64,
+    /// Upfront state gas charged during the intrinsic phase.
+    pub initial_state_gas: u64,
+    /// Calldata floor gas used for validation and settlement.
+    pub floor_gas: u64,
+    /// Sender's state nonce before the pre-execution nonce bump.
+    pub sender_nonce: u64,
 }
 
 impl From<EthereumTxEnvelope<TxEip4844>> for TxEnvelope {
