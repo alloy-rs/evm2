@@ -313,8 +313,8 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         .to_compile_error();
     }
 
-    let commit_outputs = (outputs.len() > inputs.len()).then(|| stack_commit(outputs.len()));
-    let body = body(input.block.stmts, outputs.is_empty(), commit_outputs);
+    let grown_outputs = (outputs.len() > inputs.len()).then_some(outputs.len());
+    let body = body(input.block.stmts, outputs.is_empty(), grown_outputs);
     let stack_setup = if instruction_attrs.no_stack_preamble {
         None
     } else {
@@ -454,24 +454,37 @@ fn generic_ident(arg: &GenericArgument) -> Option<Ident> {
     path.get_ident().cloned()
 }
 
-fn body(
-    stmts: Vec<Stmt>,
-    allow_final_result: bool,
-    commit_outputs: Option<TokenStream2>,
-) -> TokenStream2 {
+fn body(stmts: Vec<Stmt>, allow_final_result: bool, grown_outputs: Option<usize>) -> TokenStream2 {
     if allow_final_result && matches!(stmts.last(), Some(Stmt::Expr(_, None))) {
-        assert!(commit_outputs.is_none(), "an instruction with outputs cannot end in a result");
-        quote! { #(#stmts)* }
-    } else {
-        let stmts = stmts.into_iter().map(|stmt| match stmt {
-            Stmt::Expr(expr, None) => quote! { #expr; },
-            stmt => quote! { #stmt },
-        });
-        quote! {
+        assert!(grown_outputs.is_none(), "an instruction with outputs cannot end in a result");
+        return quote! { #(#stmts)* };
+    }
+    let stmts = stmts.into_iter().map(|stmt| match stmt {
+        Stmt::Expr(expr, None) => quote! { #expr; },
+        stmt => quote! { #stmt },
+    });
+    let Some(output_count) = grown_outputs else {
+        return quote! {
             #(#stmts)*
-            #commit_outputs
             Ok(())
+        };
+    };
+    // An instruction that grows the stack commits the outputs that `stack_setup` reserved once
+    // its body succeeds. The body runs in a closure so that `?` and `return` leave the closure:
+    // an early `return Ok(())` still commits, and an error leaves the stack as it found it. The
+    // body writes every output before it succeeds, as it did when the length was committed first.
+    quote! {
+        #[allow(clippy::redundant_closure_call)]
+        let __evm2_result = (|| -> evm2::interpreter::Result {
+            #(#stmts)*
+            Ok(())
+        })();
+        if __evm2_result.is_ok() {
+            unsafe {
+                evm2::interpreter::private::instr_stack_commit_outputs(&mut stack, #output_count)
+            };
         }
+        __evm2_result
     }
 }
 
@@ -480,9 +493,9 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
     let output_count = outputs.len();
     let stack_bindings = stack_bindings(inputs, outputs);
     let ptr = if output_count > input_count {
-        // An instruction that grows the stack reserves its output slots here and commits them in
-        // `stack_commit` once the body has written them, so a body that fails first leaves the
-        // stack as it found it. At most one output means such an instruction has no inputs.
+        // An instruction that grows the stack reserves its output slots here and `body` commits
+        // them once the body succeeds, so a body that fails first leaves the stack as it found
+        // it. At most one output means such an instruction has no inputs.
         assert_eq!(input_count, 0, "an instruction that grows the stack has no inputs");
         quote! {
             evm2::interpreter::private::instr_stack_reserve(&mut stack, #output_count)?
@@ -496,16 +509,6 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
     quote! {
         let ptr = #ptr;
         #stack_bindings
-    }
-}
-
-/// Commits the outputs that `stack_setup` reserved, after the body wrote them.
-///
-/// The body's `?` and `return` exit before this point, so it runs only on success, after every
-/// output was written.
-fn stack_commit(output_count: usize) -> TokenStream2 {
-    quote! {
-        unsafe { evm2::interpreter::private::instr_stack_commit_outputs(&mut stack, #output_count) };
     }
 }
 

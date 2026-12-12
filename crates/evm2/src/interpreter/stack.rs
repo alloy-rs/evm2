@@ -686,6 +686,23 @@ mod tests {
             assert!(stack.instr_stack_setup(2, 1).is_ok());
             assert_eq!(stack.len(), 2);
         });
+
+        // A reservation never moves the length: it stays put on overflow and until the commit.
+        run_with_len(StackMut::CAPACITY, |stack| {
+            assert_matches!(stack.instr_stack_reserve(1), Err(InstrStop::StackOverflow));
+            assert_eq!(stack.len(), StackMut::CAPACITY);
+        });
+
+        run_with_len(StackMut::CAPACITY - 1, |stack| {
+            let slot = stack.instr_stack_reserve(1).unwrap();
+            assert_eq!(stack.len(), StackMut::CAPACITY - 1);
+            unsafe {
+                slot.write(Word::from(7));
+                stack.instr_commit_outputs(1);
+            }
+            assert_eq!(stack.len(), StackMut::CAPACITY);
+            assert_eq!(stack.as_slice().last(), Some(&Word::from(7)));
+        });
     }
 
     #[test]

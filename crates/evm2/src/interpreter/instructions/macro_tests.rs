@@ -16,6 +16,7 @@ const NO_STACK_PREAMBLE_OPCODE: u8 = 0x0e;
 const CONCRETE_EQ_OPCODE: u8 = 0x0f;
 const TYPE_BOUND_OPCODE: u8 = 0x1d;
 const ASSOC_BOUND_OPCODE: u8 = 0x1e;
+const EARLY_RETURN_OPCODE: u8 = 0x21;
 
 #[instruction]
 fn macro_add([a, b]: [Word]) -> out {
@@ -60,6 +61,16 @@ fn macro_assoc_bound(cx: _) -> out {
     *out = cx.state.host().macro_bound_value();
 }
 
+/// Writes its output, then returns early when the block number is zero.
+#[instruction(EvmTypes = TestTypes)]
+fn macro_early_return(cx: _) -> Result<out> {
+    *out = Word::from(0xea_u64);
+    if cx.state.host().block_env().number.is_zero() {
+        return Ok(());
+    }
+    *out = cx.state.host().block_env().number;
+}
+
 struct MacroConfig;
 
 impl EvmConfig<TestTypes> for MacroConfig {
@@ -75,6 +86,7 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     config.set_instruction::<macro_concrete_eq>(CONCRETE_EQ_OPCODE, 0);
     config.set_instruction::<macro_type_bound<TestTypes>>(TYPE_BOUND_OPCODE, 0);
     config.set_instruction::<macro_assoc_bound>(ASSOC_BOUND_OPCODE, 0);
+    config.set_instruction::<macro_early_return>(EARLY_RETURN_OPCODE, 0);
     config
 }
 
@@ -149,4 +161,17 @@ fn instruction_macro_evm_types_assoc_colon_bound_attribute() {
 
     assert_eq!(interp.err, InstrStop::Stop);
     assert_eq!(interp.stack(), [Word::from(31337)]);
+}
+
+#[test]
+fn instruction_macro_output_survives_an_early_return() {
+    // Both the early `return Ok(())` and the end of the body push the output the body wrote.
+    for (number, expected) in [(0, 0xea), (7, 7)] {
+        let mut host =
+            test_host(BlockEnvExt { number: Word::from(number), ..BlockEnvExt::default() });
+        let interp = run(RunConfig::new([EARLY_RETURN_OPCODE, op::STOP]).host(&mut host));
+
+        assert_eq!(interp.err, InstrStop::Stop, "{number}");
+        assert_eq!(interp.stack(), [Word::from(expected)], "{number}");
+    }
 }
