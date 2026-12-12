@@ -313,7 +313,8 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         .to_compile_error();
     }
 
-    let body = body(input.block.stmts, outputs.is_empty());
+    let commit_outputs = (outputs.len() > inputs.len()).then(|| stack_commit(outputs.len()));
+    let body = body(input.block.stmts, outputs.is_empty(), commit_outputs);
     let stack_setup = if instruction_attrs.no_stack_preamble {
         None
     } else {
@@ -453,8 +454,13 @@ fn generic_ident(arg: &GenericArgument) -> Option<Ident> {
     path.get_ident().cloned()
 }
 
-fn body(stmts: Vec<Stmt>, allow_final_result: bool) -> TokenStream2 {
+fn body(
+    stmts: Vec<Stmt>,
+    allow_final_result: bool,
+    commit_outputs: Option<TokenStream2>,
+) -> TokenStream2 {
     if allow_final_result && matches!(stmts.last(), Some(Stmt::Expr(_, None))) {
+        assert!(commit_outputs.is_none(), "an instruction with outputs cannot end in a result");
         quote! { #(#stmts)* }
     } else {
         let stmts = stmts.into_iter().map(|stmt| match stmt {
@@ -463,6 +469,7 @@ fn body(stmts: Vec<Stmt>, allow_final_result: bool) -> TokenStream2 {
         });
         quote! {
             #(#stmts)*
+            #commit_outputs
             Ok(())
         }
     }
@@ -472,14 +479,33 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
     let input_count = inputs.len();
     let output_count = outputs.len();
     let stack_bindings = stack_bindings(inputs, outputs);
+    let ptr = if output_count > input_count {
+        // An instruction that grows the stack reserves its output slots here and commits them in
+        // `stack_commit` once the body has written them, so a body that fails first leaves the
+        // stack as it found it. At most one output means such an instruction has no inputs.
+        assert_eq!(input_count, 0, "an instruction that grows the stack has no inputs");
+        quote! {
+            evm2::interpreter::private::instr_stack_reserve(&mut stack, #output_count)?
+        }
+    } else {
+        quote! {
+            evm2::interpreter::private::instr_stack_setup(&mut stack, #input_count, #output_count)?
+        }
+    };
 
     quote! {
-        let ptr = evm2::interpreter::private::instr_stack_setup(
-            &mut stack,
-            #input_count,
-            #output_count,
-        )?;
+        let ptr = #ptr;
         #stack_bindings
+    }
+}
+
+/// Commits the outputs that `stack_setup` reserved, after the body wrote them.
+///
+/// The body's `?` and `return` exit before this point, so it runs only on success, after every
+/// output was written.
+fn stack_commit(output_count: usize) -> TokenStream2 {
+    quote! {
+        unsafe { evm2::interpreter::private::instr_stack_commit_outputs(&mut stack, #output_count) };
     }
 }
 

@@ -369,6 +369,33 @@ impl<'a> StackMut<'a> {
         Ok(unsafe { self.as_word_mut_ptr().add(len).sub(input) })
     }
 
+    /// Checks that an instruction with no inputs can push `output` words, and returns the first
+    /// output slot without committing the new length.
+    ///
+    /// The length stays as it was until [`Self::instr_commit_outputs`], so an instruction that
+    /// fails before writing its outputs leaves no unwritten slot for `step_end` to read.
+    #[inline(always)]
+    pub(crate) fn instr_stack_reserve(&mut self, output: usize) -> Result<*mut Word> {
+        debug_assert!(output > 0, "an instruction without outputs has nothing to reserve");
+        let len = self.len();
+        Self::check_bounds_(len, 0, output)?;
+        Ok(unsafe { self.as_word_mut_ptr().add(len) })
+    }
+
+    /// Commits `output` words that the caller wrote to the slots [`Self::instr_stack_reserve`]
+    /// returned.
+    ///
+    /// # Safety
+    ///
+    /// The `output` slots above the current length must be initialized.
+    #[inline(always)]
+    pub(crate) unsafe fn instr_commit_outputs(&mut self, output: usize) {
+        let len = self.len();
+        debug_assert!(output > 0, "an instruction without outputs has nothing to commit");
+        debug_assert!(Self::CAPACITY - len >= output, "outputs were reserved past the capacity");
+        *self.len = len + output;
+    }
+
     /// Pushes a word onto the stack.
     #[inline]
     pub fn push(&mut self, value: Word) -> Result {

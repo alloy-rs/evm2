@@ -117,6 +117,7 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
     let instr = instruction.instr;
     let dynamic_gas = instruction.flags.contains(InstructionFlags::DYNAMIC_GAS);
     let hooked = instruction.flags.contains(InstructionFlags::HOOKED);
+    let len_before = *stack.len;
     let r;
     match gas.pre_step::<T, C>(state, op) {
         Ok(()) => {
@@ -139,6 +140,8 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
         }
     }
     if let Err(e) = r {
+        // `step_end` reads the stack: a slot the instruction never wrote must not be on it.
+        debug_assert!(*stack.len <= len_before, "a failed instruction grew the stack");
         state.set_result(Err(e));
         cold_path();
         // The inspector's `step_end` hook reads the pc the instruction left.

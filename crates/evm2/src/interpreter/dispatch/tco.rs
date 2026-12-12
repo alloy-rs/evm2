@@ -86,6 +86,7 @@ extern_table! {
         if hooked {
             state.set_pc_stack_len(pc.as_ptr(), stack.len());
         }
+        let len_before = stack.len();
         let (r, stack_len) = {
             // SAFETY: This is the only stack borrow outside inspector callbacks.
             let mut stack_view = unsafe { stack.borrow() };
@@ -98,6 +99,8 @@ extern_table! {
         }
         if let Err(e) = r {
             cold_path();
+            // `step_end` reads the stack: a slot the instruction never wrote must not be on it.
+            debug_assert!(stack.len() <= len_before, "a failed instruction grew the stack");
             state.set_result(Err(e));
             if M::INSPECT {
                 M::step_end(state, pc, stack.len());
