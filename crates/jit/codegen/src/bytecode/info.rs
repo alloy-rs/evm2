@@ -212,7 +212,7 @@ pub(crate) fn opcode_infos(view: &OpcodeView, spec_id: SpecId) -> [OpcodeInfo; 2
 #[cfg(test)]
 mod tests {
     use super::*;
-    use evm2::OpcodeConfig;
+    use evm2::{BaseEvmConfig, OpcodeConfig};
 
     #[test]
     fn matches_core_opcode_config() {
@@ -344,5 +344,19 @@ mod tests {
         assert_eq!(berlin[op::CALL as usize].base_gas(), 100);
         assert_eq!(berlin[op::BALANCE as usize].base_gas(), 100);
         assert_eq!(berlin[op::EXTCODESIZE as usize].base_gas(), 100);
+    }
+
+    #[test]
+    fn removed_instruction_is_disabled() {
+        let base = OpcodeConfig::<BaseEvmTypes>::base_for_spec(SpecId::OSAKA);
+        let mut config =
+            OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        config.remove_instruction(op::BLOBBASEFEE);
+
+        let base_infos = opcode_infos(&base.view(Some(base)), SpecId::OSAKA);
+        assert!(!base_infos[op::BLOBBASEFEE as usize].is_disabled());
+        let infos = opcode_infos(&config.view(Some(base)), SpecId::OSAKA);
+        let info = infos[op::BLOBBASEFEE as usize];
+        assert!(info.is_disabled() && !info.is_unknown());
     }
 }

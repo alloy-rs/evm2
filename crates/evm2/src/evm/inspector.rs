@@ -1292,6 +1292,50 @@ mod tests {
         assert_eq!(run(Some(ConfigInspector::new(OpcodeSet::ALL))), plain);
     }
 
+    /// `OSAKA` without `BLOBBASEFEE`.
+    struct NoBlobBaseFeeConfig;
+
+    impl EvmConfig<BaseEvmTypes> for NoBlobBaseFeeConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.remove_instruction(op::BLOBBASEFEE);
+            config
+        };
+    }
+
+    #[test]
+    fn removed_instruction_halts_with_and_without_an_inspector() {
+        let run = |config: ExecutionConfig<BaseEvmTypes>, inspector: Option<ConfigInspector>| {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                config,
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            if let Some(inspector) = inspector {
+                evm.set_inspector(inspector);
+            }
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode([op::BLOBBASEFEE, op::POP, op::STOP]),
+                ..Default::default()
+            };
+            Host::execute_message(&mut evm, &mut message).unwrap()
+        };
+
+        let base = ExecutionConfig::for_config::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        assert!(run(base, None).is_success());
+        for inspector in [None, Some(ConfigInspector::new(OpcodeSet::ALL))] {
+            let result = run(ExecutionConfig::for_config::<NoBlobBaseFeeConfig>(), inspector);
+            assert_eq!(result.stop, InstrStop::NotActivated);
+            assert_eq!(result.gas.remaining(), 0);
+        }
+    }
+
     /// Asserts that the frame steps the set that the child message of [`CUSTOM_CALL`] switches to,
     /// from the opcode after it.
     fn assert_custom_call_rereads_the_steps<C: EvmConfig<BaseEvmTypes>>() {
