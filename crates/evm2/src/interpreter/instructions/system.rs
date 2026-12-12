@@ -418,7 +418,7 @@ pub fn create_with<T: EvmTypesHost>(
     ) -> Result,
 ) -> Result {
     let mut message = Message::<T>::default();
-    let Some(charged_create_state_gas) =
+    let Some(create_state_gas) =
         prepare_create(stack.reborrow(), gas, state, is_create2, &mut message)?
     else {
         return Ok(());
@@ -426,20 +426,7 @@ pub fn create_with<T: EvmTypesHost>(
     before(gas, state, &mut message)?;
     let mut result =
         state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
-    if result.stop.is_fatal() {
-        return Err(result.stop);
-    }
-    gas.merge_child_gas(result.gas, result.stop);
-
-    // EIP-8037: when the opcode charged the conditional `create_state_gas`
-    // and the create then fails to deploy (revert, halt, or an early-fail leaving
-    // `created_address == None` — depth, out-of-funds, nonce overflow), no new account leaf is
-    // created, so refund the charge to the reservoir via `refill_reservoir` (matching 0→x→0 storage
-    // restoration). A successful deployment keeps the charge; an alive target was never charged.
-    let create_failed = result.created_address.is_none() || !result.is_success();
-    if charged_create_state_gas && create_failed {
-        gas.refill_reservoir(state.gas_params().create_state_gas());
-    }
+    merge_create_gas(gas.tracker_mut(), &result, create_state_gas)?;
     after(gas, state, &message, &result)?;
     // EIP-211 exposes CREATE failure data only for REVERT; other failures clear returndata.
     if result.stop.is_revert() {
@@ -452,6 +439,9 @@ pub fn create_with<T: EvmTypesHost>(
     state.result()
 }
 
+/// Reads a create opcode's operands and initcode and prepares its message with
+/// [`charge_create`]. Returns the account-creation state gas charged, or `None` after pushing 0
+/// for a creation that EIP-8037 refuses before accessing its destination.
 #[inline(never)]
 fn prepare_create<T: EvmTypesHost>(
     mut stack: StackMut<'_>,
@@ -459,7 +449,7 @@ fn prepare_create<T: EvmTypesHost>(
     state: &mut InterpreterState<'_, '_, T>,
     is_create2: bool,
     message: &mut Message<T>,
-) -> Result<Option<bool>> {
+) -> Result<Option<u64>> {
     require_non_staticcall(state)?;
 
     let [value, offset, len] = stack.popn::<3>()?;
@@ -474,32 +464,76 @@ fn prepare_create<T: EvmTypesHost>(
     }
     let code_range = resize_memory_range(gas, state, offset, Word::from(len))?;
     let input = memory_range_bytes(state, code_range)?;
+
+    let current = state.message();
+    *message = MessageExt {
+        kind: if is_create2 { MessageKind::Create2 } else { MessageKind::Create },
+        depth: current.depth.saturating_add(1),
+        caller: current.destination,
+        input: input.into(),
+        value,
+        salt: salt.map(B256::from).unwrap_or_default(),
+        ..MessageExt::default()
+    };
+    // SAFETY: The host does not change the execution config while the interpreter runs, so the gas
+    // parameters stay valid across the account loads.
+    let gas_params = unsafe { state.gas_params_detached() };
+    let features = state.version().features;
+    match charge_create(gas.tracker_mut(), state.host(), gas_params, features, message)
+        .map_err(|error| state.fail(error))?
+    {
+        Ok(create_state_gas) => Ok(Some(create_state_gas)),
+        Err(_) => {
+            state.clear_return_data();
+            stack.push_u64(0)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Charges a create opcode's creation cost and EIP-8037 account-creation state gas, derives the
+/// created address and takes the gas the creation forwards, all but one 64th of what is left.
+///
+/// `message` holds the kind, depth, caller, value, initcode and salt of the creation; this sets its
+/// destination, code, gas limit and reservoir. Returns the account-creation state gas charged, or
+/// the stop of a creation that EIP-8037 refuses before accessing its destination, which takes no
+/// gas.
+///
+/// # Panics
+///
+/// Panics if the initcode is a range of the caller's memory.
+fn charge_create<T: EvmTypesHost, H: Host<T> + ?Sized>(
+    gas: &mut GasTracker,
+    host: &mut H,
+    gas_params: &GasParams,
+    features: EvmFeatures,
+    message: &mut Message<T>,
+) -> core::result::Result<core::result::Result<u64, InstrStop>, HostError> {
+    let Some(input) = message.input.as_owned().cloned() else {
+        panic!("the initcode of a create message must be owned bytes");
+    };
+    let is_create2 = message.kind == MessageKind::Create2;
     let create_cost = if is_create2 {
-        state.gas_params().create2_cost(len)
+        gas_params.create2_cost(input.len())
     } else {
-        state.gas_params().get(GasId::Create)
+        gas_params.get(GasId::Create)
     };
     gas.spend(create_cost)?;
-
-    let kind = if is_create2 { MessageKind::Create2 } else { MessageKind::Create };
-    let current = state.message();
-    let caller = current.destination;
-    let depth = current.depth.saturating_add(1);
-    let salt = salt.map(B256::from).unwrap_or_default();
 
     // Derive the created contract address once. CREATE needs the creator's (pre-bump) nonce; the
     // caller is the currently-executing contract, already warm and in the access list, so this read
     // is neutral. CREATE2 needs no nonce. The same load feeds the EIP-8037 balance/nonce checks
     // below, so it is only performed when one of the two needs it.
-    let caller_info = if is_create2 && !state.feature(EvmFeatures::EIP8037) {
+    let eip8037 = features.contains(EvmFeatures::EIP8037);
+    let caller_info = if is_create2 && !eip8037 {
         None
     } else {
-        Some(state.host().load_account(&caller, false, false).map_err(|error| state.fail(error))?)
+        Some(host.load_account(&message.caller, false, false)?)
     };
     let destination = derive_create_destination(
-        kind,
-        &caller,
-        &salt,
+        message.kind,
+        &message.caller,
+        &message.salt,
         &input,
         caller_info.as_ref().map_or(0, |info| info.nonce),
     );
@@ -508,64 +542,96 @@ fn prepare_create<T: EvmTypesHost>(
     // before the child gas/reservoir split, conditional on the destination not already existing.
     // The single destination read decides the charge (and warms the address); a create at a
     // pre-existing leaf pays nothing, so its child is not shortchanged by an unneeded spill. The
-    // charge is refunded via `refill_reservoir` if the create fails to deploy (see the
-    // create-failure path after `execute_message`).
-    let mut charged_create_state_gas = false;
-    if state.feature(EvmFeatures::EIP8037) {
+    // charge is refunded by `merge_create_gas` if the create fails to deploy.
+    let mut create_state_gas = 0;
+    if eip8037 {
         // `caller_info` is always `Some` when EIP-8037 is enabled.
         if let Some(caller_info) = caller_info.as_ref()
-            && create_preaccess_failure(
+            && let Some(stop) = create_preaccess_failure(
                 caller_info.balance,
                 caller_info.nonce,
-                value,
-                depth,
-                state.host().initial_call_depth(),
+                message.value,
+                message.depth,
+                host.initial_call_depth(),
             )
-            .is_some()
         {
-            state.clear_return_data();
-            stack.push_u64(0)?;
-            return Ok(None);
+            return Ok(Err(stop));
         }
 
         // The destination is loaded here and made warm. Balance, nonce, and depth pre-access
         // failures return above before the destination is accessed.
-        if state
-            .host()
-            .load_account(&destination, false, false)
-            .map_err(|error| state.fail(error))?
-            .is_empty_for_new_account_gas
-        {
-            gas.spend_state(state.gas_params().create_state_gas())?;
-            charged_create_state_gas = true;
+        if host.load_account(&destination, false, false)?.is_empty_for_new_account_gas {
+            create_state_gas = gas_params.create_state_gas();
+            gas.spend_state(create_state_gas)?;
         }
     }
-    let gas_limit = if state.feature(EvmFeatures::EIP150) {
-        state.gas_params().call_stipend_reduction(gas.remaining())
+    let gas_limit = if features.contains(EvmFeatures::EIP150) {
+        gas_params.call_stipend_reduction(gas.remaining())
     } else {
         gas.remaining()
     };
     gas.spend(gas_limit)?;
 
-    *message = MessageExt {
-        kind,
-        depth,
-        gas_limit,
-        reservoir: gas.reservoir(),
-        destination,
-        call_target: destination,
-        caller,
-        code: Bytecode::new_legacy(input.clone()),
-        input: input.into(),
-        value,
-        code_address: destination,
-        // CREATE is rejected in a static context (see `require_non_staticcall`).
-        caller_is_static: false,
-        salt,
-        ext: T::MessageExt::default(),
-        _non_exhaustive: (),
+    message.gas_limit = gas_limit;
+    message.reservoir = gas.reservoir();
+    message.destination = destination;
+    message.call_target = destination;
+    message.code = Bytecode::new_legacy(input);
+    message.code_address = destination;
+    // CREATE is rejected in a static context.
+    message.caller_is_static = false;
+    Ok(Ok(create_state_gas))
+}
+
+/// Merges a returned creation into its caller's gas, as the create opcodes do after
+/// [`charge_create`].
+#[inline]
+const fn merge_create_gas<E>(
+    gas: &mut GasTracker,
+    result: &MessageResultExt<E>,
+    create_state_gas: u64,
+) -> Result {
+    if result.stop.is_fatal() {
+        return Err(result.stop);
+    }
+    gas.merge_child_gas(result.gas, result.stop);
+    // EIP-8037: when the opcode charged the conditional `create_state_gas`
+    // and the create then fails to deploy (revert, halt, or an early-fail leaving
+    // `created_address == None` — depth, out-of-funds, nonce overflow), no new account leaf is
+    // created, so refund the charge to the reservoir via `refill_reservoir` (matching 0→x→0 storage
+    // restoration). A successful deployment keeps the charge; an alive target was never charged.
+    if create_state_gas != 0 && (result.created_address.is_none() || !result.is_success()) {
+        gas.refill_reservoir(create_state_gas);
+    }
+    Ok(())
+}
+
+/// The body of [`Host::execute_create`].
+pub(crate) fn execute_create<T: EvmTypesHost, H: Host<T> + ?Sized>(
+    host: &mut H,
+    gas: &mut GasTracker,
+    message: &mut Message<T>,
+) -> core::result::Result<MessageResult<T>, HostError> {
+    let opcode = match message.kind {
+        MessageKind::Create => op::CREATE,
+        MessageKind::Create2 => op::CREATE2,
+        kind => panic!("{kind:?} is not a create kind"),
     };
-    Ok(Some(charged_create_state_gas))
+    let config = host.execution_config();
+    let version = *config.version();
+    gas.spend(config.opcode_config().static_gas(opcode).into())?;
+    if message.caller_is_static {
+        return Err(InstrStop::StateChangeDuringStaticCall.into());
+    }
+
+    let create_state_gas =
+        match charge_create(gas, host, &version.gas_params, version.features, message)? {
+            Ok(create_state_gas) => create_state_gas,
+            Err(stop) => return Ok(MessageResultExt { stop, ..MessageResultExt::default() }),
+        };
+    let result = host.execute_message(message)?;
+    merge_create_gas(gas, &result, create_state_gas)?;
+    Ok(result)
 }
 
 #[instruction(dynamic_gas)]
@@ -617,6 +683,7 @@ mod tests {
         version::OpcodeConfig,
     };
     use alloc::vec::Vec;
+    use alloy_primitives::keccak256;
     use core::assert_matches;
 
     #[test]
@@ -1482,6 +1549,243 @@ mod tests {
                 gas_limit,
             );
             assert_eq!(result, expected, "{target} {value} {call_gas} {gas_limit}");
+        }
+    }
+
+    /// The opcode [`host_create`] is installed at.
+    const HOST_CREATE: u8 = 0xb1;
+
+    /// The opcode [`host_create2`] is installed at.
+    const HOST_CREATE2: u8 = 0xb2;
+
+    /// The salt [`run_create`] passes to `CREATE2`.
+    const SALT: B256 = B256::repeat_byte(0x5a);
+
+    /// `CREATE` or `CREATE2` made through [`Host::execute_create`], which leaves the EIP-3860
+    /// initcode checks and reading the initcode from memory to the instruction, as the opcodes do.
+    fn create_through_host(
+        mut stack: StackMut<'_>,
+        gas: &mut Gas,
+        state: &mut InterpreterState<'_, '_, BaseEvmTypes>,
+        kind: MessageKind,
+    ) -> Result {
+        let [value, offset, len] = stack.popn::<3>()?;
+        let salt = if kind == MessageKind::Create2 { stack.pop()? } else { Word::ZERO };
+        let len = len.to_usize()?;
+        if state.feature(EvmFeatures::EIP3860) {
+            if len > state.version().max_initcode_size {
+                return Err(InstrStop::CreateInitCodeSizeLimit);
+            }
+            gas.spend(state.gas_params().initcode_cost(len))?;
+        }
+        let range = resize_memory_range(gas, state, offset, Word::from(len))?;
+        let input = memory_range_bytes(state, range)?;
+        let current = state.message();
+        let mut message = MessageExt {
+            kind,
+            depth: current.depth + 1,
+            caller: current.destination,
+            input: input.into(),
+            value,
+            salt: salt.into(),
+            caller_is_static: state.is_static(),
+            ..Default::default()
+        };
+        let mut result = state
+            .host()
+            .execute_create(gas.tracker_mut(), &mut message)
+            .map_err(|error| state.fail(error))?;
+        if result.stop.is_revert() {
+            state.swap_return_data(&mut result.output);
+        } else {
+            state.clear_return_data();
+        }
+        stack.push(result.created_address_for_parent())
+    }
+
+    #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
+    fn host_create(cx: _) -> Result {
+        create_through_host(stack, cx.gas, cx.state, MessageKind::Create)
+    }
+
+    #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
+    fn host_create2(cx: _) -> Result {
+        create_through_host(stack, cx.gas, cx.state, MessageKind::Create2)
+    }
+
+    /// The base config of `SPEC` with `CREATE_GAS` static gas for `CREATE` and `CREATE2`, and with
+    /// [`host_create`] at [`HOST_CREATE`] and [`host_create2`] at [`HOST_CREATE2`], which charge
+    /// their own static gas.
+    struct HostCreateConfig<const SPEC: u32, const CREATE_GAS: u16>;
+
+    impl<const SPEC: u32, const CREATE_GAS: u16> EvmConfig<BaseEvmTypes>
+        for HostCreateConfig<SPEC, CREATE_GAS>
+    {
+        const BASE_SPEC_ID: SpecId = SpecId::try_from_u32(SPEC).expect("invalid spec id");
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config = OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<SPEC>>();
+            config.set_static_gas(op::CREATE, CREATE_GAS);
+            config.set_static_gas(op::CREATE2, CREATE_GAS);
+            config.set_instruction::<host_create>(HOST_CREATE, 0);
+            config.set_instruction::<host_create2>(HOST_CREATE2, 0);
+            config
+        };
+    }
+
+    /// Runs a frame with `gas_limit` that creates `initcode` with `value` through `opcode`, and
+    /// returns the frame's result, which holds the created address and the return data size, and
+    /// the code deployed at the created address.
+    fn run_create<C: EvmConfig<BaseEvmTypes>>(
+        opcode: u8,
+        database: InMemoryDB,
+        initcode: &[u8],
+        value: u64,
+        gas_limit: u64,
+        caller_is_static: bool,
+    ) -> (MessageResult<BaseEvmTypes>, Option<Bytes>) {
+        let mut code = Vec::new();
+        for (index, chunk) in initcode.chunks(32).enumerate() {
+            let mut word = [0; 32];
+            word[..chunk.len()].copy_from_slice(chunk);
+            push_all(&mut code, [Word::from_be_bytes(word), Word::from(index * 32)]);
+            code.push(op::MSTORE);
+        }
+        if matches!(opcode, op::CREATE2 | HOST_CREATE2) {
+            push(&mut code, Word::from_be_bytes(SALT.0));
+        }
+        push_all(&mut code, [Word::from(initcode.len()), Word::ZERO, Word::from(value)]);
+        code.push(opcode);
+        code.extend([op::PUSH0, op::MSTORE, op::RETURNDATASIZE, op::PUSH1, 32, op::MSTORE]);
+        code.extend([op::PUSH1, 64, op::PUSH0, op::RETURN]);
+        let spec_id = C::BASE_SPEC_ID;
+        let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+            ExecutionConfig::for_config::<C>(),
+            spec_id,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            Precompiles::base(spec_id),
+        );
+        let mut message = MessageExt {
+            gas_limit,
+            code: legacy_bytecode(code),
+            caller_is_static,
+            ..Default::default()
+        };
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        let deployed = result
+            .output
+            .get(12..32)
+            .map(Address::from_slice)
+            .filter(|created| !created.is_zero())
+            .map(|created| {
+                evm.state.account(&created).unwrap().load_code().unwrap().original_bytes()
+            });
+        (result, deployed)
+    }
+
+    /// Asserts that [`host_create`] and [`host_create2`] create as `CREATE` and `CREATE2` do in
+    /// [`HostCreateConfig`], and returns what `CREATE` deployed.
+    fn assert_host_creates_as_opcodes<const SPEC: u32, const CREATE_GAS: u16>(
+        database: impl Fn() -> InMemoryDB,
+        initcode: &[u8],
+        value: u64,
+        gas_limit: u64,
+        caller_is_static: bool,
+    ) -> Option<Bytes> {
+        let mut deployed = None;
+        for (opcode, host_opcode) in [(op::CREATE, HOST_CREATE), (op::CREATE2, HOST_CREATE2)] {
+            let expected = run_create::<HostCreateConfig<SPEC, CREATE_GAS>>(
+                opcode,
+                database(),
+                initcode,
+                value,
+                gas_limit,
+                caller_is_static,
+            );
+            let result = run_create::<HostCreateConfig<SPEC, CREATE_GAS>>(
+                host_opcode,
+                database(),
+                initcode,
+                value,
+                gas_limit,
+                caller_is_static,
+            );
+            assert_eq!(
+                result, expected,
+                "{SPEC} {CREATE_GAS} {opcode:#x} {initcode:x?} {value} {gas_limit}"
+            );
+            if opcode == op::CREATE {
+                deployed = expected.1;
+            }
+        }
+        deployed
+    }
+
+    #[test]
+    fn host_execute_create_charges_as_create_opcodes() {
+        // Deploys `0x2a`.
+        let deploys =
+            [op::PUSH1, 0x2a, op::PUSH0, op::MSTORE8, op::PUSH1, 1, op::PUSH0, op::RETURN];
+        let reverts =
+            [op::PUSH1, 0x2a, op::PUSH0, op::MSTORE, op::PUSH1, 32, op::PUSH0, op::REVERT];
+        let loops = [op::JUMPDEST, op::PUSH0, op::JUMP];
+        // CREATE2 collides with the account at the address it derives for this initcode.
+        let collides = [op::STOP];
+        let database = || {
+            let mut database = InMemoryDB::default();
+            // The creating frame's own account pays for value transfers.
+            database.insert_account_info(
+                &Address::ZERO,
+                AccountInfo { balance: Word::from(1_000), nonce: 1, ..Default::default() },
+            );
+            database.insert_account_info(
+                &Address::ZERO.create2(SALT, keccak256(collides)),
+                AccountInfo { nonce: 1, ..Default::default() },
+            );
+            database
+        };
+
+        for (initcode, value, gas_limit, caller_is_static) in [
+            (&deploys[..], 0, 200_000, false),
+            (&deploys[..], 1, 200_000, false),
+            // More than the creating account holds.
+            (&deploys[..], 1_001, 200_000, false),
+            (&reverts[..], 0, 200_000, false),
+            (&[op::INVALID][..], 0, 200_000, false),
+            // The initcode runs out of gas.
+            (&loops[..], 0, 200_000, false),
+            (&collides[..], 0, 200_000, false),
+            // Out of gas for the creation cost.
+            (&deploys[..], 0, 10_000, false),
+            (&deploys[..], 0, 200_000, true),
+        ] {
+            let osaka = assert_host_creates_as_opcodes::<{ SpecId::OSAKA as u32 }, 0>(
+                database,
+                initcode,
+                value,
+                gas_limit,
+                caller_is_static,
+            );
+            let amsterdam = assert_host_creates_as_opcodes::<{ SpecId::AMSTERDAM as u32 }, 0>(
+                database,
+                initcode,
+                value,
+                gas_limit,
+                caller_is_static,
+            );
+            // A chain that prices the create opcodes' static gas.
+            assert_host_creates_as_opcodes::<{ SpecId::OSAKA as u32 }, 100>(
+                database,
+                initcode,
+                value,
+                gas_limit,
+                caller_is_static,
+            );
+            if initcode == deploys && value <= 1 && gas_limit == 200_000 && !caller_is_static {
+                assert_eq!(osaka, Some(Bytes::from_static(&[0x2a])));
+                assert_eq!(amsterdam, Some(Bytes::from_static(&[0x2a])));
+            }
         }
     }
 }
