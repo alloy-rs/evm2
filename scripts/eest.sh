@@ -26,7 +26,8 @@ fi
 
 # Resolve to an absolute path so the harness does not reinterpret it relative to
 # the workspace root.
-abs_path="$(cd "$(dirname "$path")" && pwd)/$(basename "$path")"
+abs_path="$(CDPATH= cd -- "$(dirname -- "$path")" && pwd)/$(basename -- "$path")"
+CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 EVM2_ADDITIONAL_TESTS="$abs_path" exec cargo nextest run \
     -p evm2-eest --test eest --ignore-default-filter "$@"
