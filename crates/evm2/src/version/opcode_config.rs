@@ -186,9 +186,19 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
     /// [`InstrStop::OpcodeNotFound`](crate::interpreter::InstrStop::OpcodeNotFound) otherwise.
     /// [`is_defined`](Self::is_defined) returns `false` for it, and [`view`](Self::view) reports
     /// it as [`OpcodeChange::Undefined`]. Removing an undefined opcode changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics for `INVALID`, and for `STOP`, `JUMP` and `JUMPI`, which compiled code relies on:
+    /// it stops at the end of the bytecode without reading the table, and its control flow
+    /// analysis treats `JUMP` and `JUMPI` as jumps.
     #[inline(always)]
     pub const fn remove_instruction(&mut self, opcode: u8) {
         assert!(opcode != op::INVALID, "INVALID opcode cannot be overridden");
+        assert!(
+            !matches!(opcode, op::STOP | op::JUMP | op::JUMPI),
+            "STOP, JUMP and JUMPI cannot be removed"
+        );
         self.set_static_gas(opcode, 0);
         if self.instruction_impls.remove(opcode) {
             self.bump_revision(opcode);
@@ -362,6 +372,14 @@ mod tests {
         let view = config.view(None);
         assert_eq!(view.change(op::ADD), OpcodeChange::Instruction);
         assert_eq!(view.change(op::SUB), OpcodeChange::Undefined);
+    }
+
+    #[rstest::rstest]
+    #[should_panic(expected = "STOP, JUMP and JUMPI cannot be removed")]
+    fn control_flow_cannot_be_removed(#[values(op::STOP, op::JUMP, op::JUMPI)] opcode: u8) {
+        let mut config =
+            OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        config.remove_instruction(opcode);
     }
 
     #[test]

@@ -1421,6 +1421,16 @@ mod custom_host_tests {
     }
 
     #[test]
+    fn host_table_with_removed_opcode_stops_at_end_of_code() {
+        // The code ends without a terminator, so both runners stop on the implicit `STOP`.
+        let (compiled_stop, compiled, stop, interpreted) =
+            run_both(table_host(), &[op::PUSH0, op::PUSH0, op::POP]);
+        assert_eq!(stop, InstrStop::Stop);
+        assert_eq!(compiled_stop, Some(stop));
+        assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
+    }
+
+    #[test]
     fn host_table_removed_opcode_halts_as_in_interpreter() {
         let (compiled_stop, compiled, stop, interpreted) =
             run_both(table_host(), &[op::PUSH0, op::BLOBBASEFEE, op::STOP]);
