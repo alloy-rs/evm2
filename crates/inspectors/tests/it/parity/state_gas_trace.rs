@@ -179,6 +179,7 @@ fn transaction_gas_used_override_is_kept() {
 fn child_refill_reports_negative_state_gas() {
     // The child clears the slot the parent created in the same transaction, which refills the
     // parent's charge: the child's net state gas is negative, and the parent's is zero.
+    let mut parent_gas_used = Vec::new();
     for (gas_limit, entry) in [(1_000_000, 0), (FULL_RESERVOIR_GAS_LIMIT, FULL_RESERVOIR)] {
         let (traces, vm_trace) = parity_traces(
             SSTORE_THEN_DELEGATECALL,
@@ -189,6 +190,7 @@ fn child_refill_reports_negative_state_gas() {
         assert_eq!(traces.len(), 2);
         assert_eq!(gas_used(&traces[0]).1, Some(0));
         assert_eq!(gas_used(&traces[1]).1, Some(-NEW_SLOT_STATE_GAS));
+        parent_gas_used.push(gas_used(&traces[0]).0);
         // The child starts with what the parent's SSTORE left.
         let after_sstore = entry.saturating_sub(NEW_SLOT_STATE_GAS as u64);
         assert_eq!(reservoir(&traces[1]), Some(after_sstore));
@@ -205,6 +207,9 @@ fn child_refill_reports_negative_state_gas() {
         let json = serde_json::to_value(&traces[1]).unwrap();
         assert_eq!(json["result"]["stateGasUsed"], json!("-0x17e80"));
     }
+    // Whether the parent's SSTORE drew from execution gas or not, and the refill repaid it, the
+    // parent's execution gas is the same.
+    assert_eq!(parent_gas_used[0], parent_gas_used[1]);
 }
 
 #[test]
@@ -288,4 +293,134 @@ fn state_gas_is_absent_before_amsterdam() {
         traces[1].result,
         Some(TraceOutput::Call(CallOutput { gas_used: 22_105, state_gas_used: None, .. }))
     ));
+}
+
+/// Sends `value` from a funded caller to `to` in a signed-like transaction of `gas_limit`.
+fn trace_transfer(to: Address, to_exists: bool, gas_limit: u64) -> Vec<TransactionTrace> {
+    let caller = Address::with_last_byte(0xca);
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(&caller, AccountInfo::default().with_balance(U256::from(u64::MAX)));
+    if to_exists {
+        db.insert_account_info(&to, AccountInfo::default().with_balance(U256::from(1)));
+    }
+    let mut evm = Context::mainnet()
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::AMSTERDAM)
+        .with_db(db)
+        .build_mainnet_with_inspector(TracingInspector::new(parity_config()));
+    evm.inspect_tx(TxEnv {
+        caller,
+        gas_limit,
+        kind: TransactTo::Call(to),
+        value: U256::from(1_000_000_000),
+        ..Default::default()
+    })
+    .unwrap();
+    evm.into_inspector().into_parity_builder().into_transaction_traces()
+}
+
+/// The `trace-raw-transfer` fixture of ethereum/execution-apis#895: a 21,000 gas value transfer.
+#[test]
+fn execution_apis_raw_transfer_fixture() {
+    let to = address!("0x0c2c51a0990aee1d73c1228de158688341557508");
+    let traces = trace_transfer(to, true, 21_000);
+    assert_eq!(traces.len(), 1);
+    let trace = serde_json::to_value(&traces[0]).unwrap();
+    assert_eq!(trace["action"]["gas"], json!("0x0"));
+    assert_eq!(trace["action"]["stateGasReservoir"], json!("0x0"));
+    assert_eq!(trace["action"]["value"], json!("0x3b9aca00"));
+    assert_eq!(trace["result"], json!({ "gasUsed": "0x0", "stateGasUsed": "0x0", "output": "0x" }));
+}
+
+#[test]
+fn root_leaves_out_pre_frame_state_gas() {
+    // A transfer to a new account charges the account creation before the frame starts, so the
+    // root frame reports none of it.
+    let traces = trace_transfer(Address::with_last_byte(0x77), false, FULL_RESERVOIR_GAS_LIMIT);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(gas_used(&traces[0]), (0, Some(0)));
+    assert_eq!(reservoir(&traces[0]), Some(FULL_RESERVOIR - NEW_ACCOUNT_STATE_GAS));
+}
+
+#[test]
+fn call_with_value_to_new_account_charges_the_call_op() {
+    // CALL of 1 wei to the empty `0x44` with all the gas.
+    let code = hex!("5f5f5f5f600160445af100");
+    let inspector = inspect_funded_code(
+        &code,
+        &[],
+        SpecId::AMSTERDAM,
+        parity_config(),
+        16,
+        FULL_RESERVOIR_GAS_LIMIT,
+    );
+    let builder = inspector.into_parity_builder();
+    let vm_trace = builder.vm_trace();
+    let traces = builder.into_transaction_traces();
+    assert_eq!(traces.len(), 2);
+    // The CALL op charges the account creation before the child starts.
+    let call = &vm_trace.ops[7];
+    assert_eq!(call.op.as_deref(), Some("CALL"));
+    assert_eq!(call.state_gas_cost, Some(NEW_ACCOUNT_STATE_GAS as i64));
+    let after_call = FULL_RESERVOIR - NEW_ACCOUNT_STATE_GAS;
+    assert_eq!(state_used(call), Some(after_call));
+    assert_eq!(reservoir(&traces[1]), Some(after_call));
+    assert_eq!(gas_used(&traces[1]).1, Some(0));
+    assert_eq!(gas_used(&traces[0]).1, Some(NEW_ACCOUNT_STATE_GAS as i64));
+}
+
+#[test]
+fn selfdestruct_to_new_account_is_the_frame_state_gas() {
+    // SELFDESTRUCT sending the balance to the empty `0x44`.
+    let inspector = inspect_funded_code(
+        &hex!("6044ff"),
+        &[],
+        SpecId::AMSTERDAM,
+        parity_config(),
+        16,
+        FULL_RESERVOIR_GAS_LIMIT,
+    );
+    let builder = inspector.into_parity_builder();
+    let vm_trace = builder.vm_trace();
+    let traces = builder.into_transaction_traces();
+    assert!(traces[1].action.is_selfdestruct());
+    assert_eq!(gas_used(&traces[0]).1, Some(NEW_ACCOUNT_STATE_GAS as i64));
+    let selfdestruct = &vm_trace.ops[1];
+    assert_eq!(selfdestruct.state_gas_cost, Some(NEW_ACCOUNT_STATE_GAS as i64));
+    assert_eq!(state_used(selfdestruct), Some(FULL_RESERVOIR - NEW_ACCOUNT_STATE_GAS));
+    // The selfdestruct trace has no state gas members of its own.
+    let json = serde_json::to_value(&traces[1]).unwrap();
+    assert!(json["action"].get("stateGasReservoir").is_none());
+}
+
+#[test]
+fn precompile_call_reports_its_reservoir() {
+    // CALL of 1 wei to the SHA-256 precompile, which Parity keeps since it transfers value. The
+    // precompile has no account yet, so the CALL op charges its creation.
+    let code = hex!("5f5f5f5f600160025af100");
+    let (traces, vm_trace) = {
+        let inspector = inspect_funded_code(
+            &code,
+            &[],
+            SpecId::AMSTERDAM,
+            parity_config(),
+            16,
+            FULL_RESERVOIR_GAS_LIMIT,
+        );
+        let builder = inspector.into_parity_builder();
+        let vm_trace = builder.vm_trace();
+        (builder.into_transaction_traces(), vm_trace)
+    };
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces[1].action.as_call().unwrap().to, Address::with_last_byte(2));
+    let after_call = FULL_RESERVOIR - NEW_ACCOUNT_STATE_GAS;
+    assert_eq!(reservoir(&traces[1]), Some(after_call));
+    // A precompile runs no code, so its frame has no state gas.
+    assert_eq!(gas_used(&traces[1]).1, Some(0));
+    assert_eq!(gas_used(&traces[0]).1, Some(NEW_ACCOUNT_STATE_GAS as i64));
+    let call = &vm_trace.ops[7];
+    assert_eq!(call.op.as_deref(), Some("CALL"));
+    assert_eq!(call.state_gas_cost, Some(NEW_ACCOUNT_STATE_GAS as i64));
+    assert_eq!(state_used(call), Some(after_call));
+    // The precompile has an empty subtrace.
+    assert_eq!(call.sub.as_ref().map(|sub| sub.ops.len()), Some(0));
 }
