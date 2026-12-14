@@ -2401,6 +2401,11 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
     fn delegation_resolves_to_empty_code(&self, target: &Address) -> bool {
         T::delegation_resolves_to_empty_code(self, target)
     }
+
+    #[inline]
+    fn selfdestruct_reverts(&mut self, contract: &Address) -> Result<bool, HostError> {
+        Ok(T::selfdestruct_reverts(self, contract)?)
+    }
 }
 
 /// Loaded account information.
