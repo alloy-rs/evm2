@@ -372,9 +372,8 @@ impl<'a> StackMut<'a> {
     /// Undoes [`Self::instr_stack_setup`] for an instruction that produces more words than it
     /// consumes and failed, so the length no longer covers an output slot it never wrote.
     #[inline(always)]
-    pub(crate) fn instr_stack_rollback(&mut self, input: usize, output: usize) {
-        debug_assert!(output > input && *self.len >= output - input);
-        *self.len -= output - input;
+    pub(crate) const fn instr_stack_rollback(&mut self, input: usize, output: usize) {
+        *self.len = self.len.saturating_sub(output.saturating_sub(input));
     }
 
     /// Pushes a word onto the stack.

@@ -75,7 +75,8 @@ pub fn instr_stack_setup(
     stack.instr_stack_setup(input, output)
 }
 
-/// Restores the stack length that [`instr_stack_setup`] committed when the instruction failed.
+/// Restores the stack length that [`instr_stack_setup`] committed when the instruction returned an
+/// error, including a stop, since the instruction may not have written its output.
 #[inline(always)]
 pub fn instr_stack_rollback(
     stack: &mut StackMut<'_>,
