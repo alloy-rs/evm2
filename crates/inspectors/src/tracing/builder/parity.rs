@@ -881,7 +881,11 @@ mod tests {
             (InstrStop::NotActivated, "invalid opcode", "Bad instruction"),
             (InstrStop::InvalidImmediateEncoding, "invalid opcode", "Bad instruction"),
             (InstrStop::OutOfGas, "out of gas", "Out of gas"),
-            (InstrStop::MemoryOOG, "out of gas: out of memory", "Out of gas"),
+            (
+                InstrStop::ReentrancySentryOOG,
+                "out of gas: not enough gas for reentrancy sentry",
+                "Out of gas",
+            ),
             (InstrStop::StackUnderflow, "stack underflow", "Stack underflow"),
             (InstrStop::OutOfOffset, "return data out of bounds", "Out of bounds"),
             (InstrStop::PrecompileError, "precompiled failed", "Built-in failed"),
