@@ -5,21 +5,24 @@ use evm2_macros::instruction;
 pub fn mload(cx: _, [offset]: [Word]) -> Result<out> {
     let offset = offset.to_usize()?;
     cx.state.resize_memory(cx.gas, offset, 32)?;
-    *out = cx.state.memory().get_word(offset);
+    // SAFETY: `resize_memory` succeeded for this range.
+    *out = unsafe { cx.state.memory().get_word_unchecked(offset) };
 }
 
 #[instruction(dynamic_gas)]
 pub fn mstore(cx: _, [offset, value]: [Word]) -> Result {
     let offset = offset.to_usize()?;
     cx.state.resize_memory(cx.gas, offset, 32)?;
-    cx.state.memory().set(offset, &value.to_be_bytes::<32>());
+    // SAFETY: `resize_memory` succeeded for this range.
+    unsafe { cx.state.memory().set_unchecked(offset, &value.to_be_bytes::<32>()) };
 }
 
 #[instruction(dynamic_gas)]
 pub fn mstore8(cx: _, [offset, value]: [Word]) -> Result {
     let offset = offset.to_usize()?;
     cx.state.resize_memory(cx.gas, offset, 1)?;
-    cx.state.memory().set(offset, &[value.byte(0)]);
+    // SAFETY: `resize_memory` succeeded for this range.
+    unsafe { cx.state.memory().set_unchecked(offset, &[value.byte(0)]) };
 }
 
 #[instruction]
@@ -35,7 +38,8 @@ pub fn mcopy(cx: _, [dst, src, len]: [Word]) -> Result {
         let dst = dst.to_usize()?;
         let src = src.to_usize()?;
         cx.state.resize_memory(cx.gas, dst.max(src), len)?;
-        cx.state.memory().copy(dst, src, len);
+        // SAFETY: `resize_memory` succeeded up to `max(dst, src) + len`.
+        unsafe { cx.state.memory().copy_unchecked(dst, src, len) };
     };
 }
 

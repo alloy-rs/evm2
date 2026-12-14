@@ -15,7 +15,11 @@ pub struct GasSettlement<T: EvmTypes> {
     pub gas_limit: u64,
     /// Calldata floor gas.
     pub floor_gas: u64,
-    /// State gas charged before execution.
+    /// Intrinsic gas required at validation, including upfront state gas before any is returned.
+    /// Excludes the calldata floor and is not used for settlement accounting.
+    pub intrinsic_gas_required: u64,
+    /// Upfront state gas included in settlement. A custom handler may already have returned
+    /// part of the charge; that does not change [`Self::intrinsic_gas_required`].
     pub initial_state_gas: u64,
     /// Result of executing the top-level message, carrying the settled transaction-level gas
     /// ([`settle_initial_frame_gas`](crate::ethereum::settle_initial_frame_gas)).
@@ -49,6 +53,9 @@ pub trait TxHandlerHooks<T: EvmTypes>: Sized {
     }
 
     /// Settles a transaction after execution and rollback handling.
+    ///
+    /// The default settlement copies [`GasSettlement::intrinsic_gas_required`] to the
+    /// transaction result. Hooks that build their own result should also retain this value.
     fn settle_transaction(
         host: &mut Evm<'_, T>,
         _envelope: &T::Tx,

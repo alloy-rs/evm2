@@ -314,10 +314,27 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
     }
 
     let body = body(input.block.stmts, outputs.is_empty());
-    let stack_setup = if instruction_attrs.no_stack_preamble {
-        None
+    let (stack_setup, stack_bindings) = if instruction_attrs.no_stack_preamble {
+        (None, None)
     } else {
-        Some(stack_setup(&inputs, &outputs))
+        (Some(stack_setup(&inputs, &outputs)), Some(stack_bindings(&inputs, &outputs)))
+    };
+    let body = if outputs.len() > inputs.len() {
+        // The setup committed the new length, but the output slot is only written by the body.
+        // The bindings stay inside the closure so that an output named `stack` cannot shadow the
+        // stack in the rollback.
+        let (input_count, output_count) = (inputs.len(), outputs.len());
+        quote! {
+            let __evm2_result = (|| -> evm2::interpreter::Result { #stack_bindings #body })();
+            evm2::interpreter::private::instr_stack_rollback(
+                &mut stack,
+                #input_count,
+                #output_count,
+                __evm2_result,
+            )
+        }
+    } else {
+        quote! { #stack_bindings #body }
     };
     let cx_setup = has_cx.then(|| {
         let cx = cx_arg.unwrap_or_else(|| Ident::new("cx", ident.span()));
@@ -471,7 +488,6 @@ fn body(stmts: Vec<Stmt>, allow_final_result: bool) -> TokenStream2 {
 fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
     let input_count = inputs.len();
     let output_count = outputs.len();
-    let stack_bindings = stack_bindings(inputs, outputs);
 
     quote! {
         let ptr = evm2::interpreter::private::instr_stack_setup(
@@ -479,7 +495,6 @@ fn stack_setup(inputs: &[Pat], outputs: &[Ident]) -> TokenStream2 {
             #input_count,
             #output_count,
         )?;
-        #stack_bindings
     }
 }
 

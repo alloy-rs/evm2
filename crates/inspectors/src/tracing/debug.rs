@@ -470,6 +470,10 @@ impl<T: EvmTypes> Inspector<T> for DebugInspector {
         delegate!(self => inspector.log(log, host))
     }
 
+    fn logs_end(&mut self, count: usize) {
+        delegate!(self => inspector.logs_end(count))
+    }
+
     fn call(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
