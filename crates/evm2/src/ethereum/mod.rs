@@ -638,6 +638,10 @@ pub fn prepare_initial_frame<'a, T: EvmTypes>(
                     account.warm();
                     code = account.load_code()?;
                 }
+                // The access above is charged either way: only the code that runs changes.
+                if T::delegation_resolves_to_empty_code(host, &delegated_address) {
+                    code = Bytecode::default();
+                }
                 code_address = delegated_address;
             }
             MessageExt {

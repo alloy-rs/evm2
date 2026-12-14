@@ -5,7 +5,7 @@ use alloy_rpc_types_trace::opcode::OpcodeGas;
 use evm2::{
     EvmTypesHost, Inspector,
     interpreter::{
-        Interpreter, Message, MessageKind, MessageResult,
+        GasTracker, Interpreter, Message, MessageKind, MessageResult,
         opcode::{OpCode, op},
     },
     version::GasId,
@@ -15,12 +15,17 @@ use evm2::{
 struct PendingOpcodeGas {
     opcode: Option<OpCode>,
     gas_remaining: u64,
+    /// The remaining gas plus spilled state gas when the step started.
+    gas_before: u64,
     child_gas_used: u64,
     /// Gas the child received for free with a value transfer, which the caller never paid.
     child_stipend: u64,
 }
 
 /// An Inspector that counts opcodes and measures gas usage per opcode.
+///
+/// An opcode's gas leaves out the state gas it charges, the part that spills past the reservoir
+/// into the remaining gas included, as the tracing inspector's step cost does.
 #[derive(Clone, Debug, Default)]
 pub struct OpcodeGasInspector {
     /// Map of opcode counts per transaction.
@@ -96,6 +101,7 @@ impl<T: EvmTypesHost> Inspector<T> for OpcodeGasInspector {
         self.pending_steps.push(PendingOpcodeGas {
             opcode,
             gas_remaining: interp.gas().remaining(),
+            gas_before: interp.gas().remaining_excluding_state_spill(),
             child_gas_used: 0,
             child_stipend: 0,
         });
@@ -109,7 +115,7 @@ impl<T: EvmTypesHost> Inspector<T> for OpcodeGasInspector {
             let gas_cost = step_cost(
                 interp.result(),
                 pending.gas_remaining,
-                pending.gas_remaining.saturating_sub(interp.gas().remaining()),
+                pending.gas_before.saturating_sub(interp.gas().remaining_excluding_state_spill()),
             )
             .saturating_add(pending.child_stipend)
             .saturating_sub(pending.child_gas_used);
@@ -148,7 +154,7 @@ impl<T: EvmTypesHost> Inspector<T> for OpcodeGasInspector {
         } else {
             0
         };
-        self.exclude_child_gas(opcode, result.gas.spent(), stipend);
+        self.exclude_child_gas(opcode, spent_excluding_state_spill(&result.gas), stipend);
     }
 
     fn create_end(
@@ -170,13 +176,18 @@ impl<T: EvmTypesHost> Inspector<T> for OpcodeGasInspector {
             MessageKind::Create2 => op::CREATE2,
             _ => return,
         };
-        self.exclude_child_gas(opcode, result.gas.spent(), 0);
+        self.exclude_child_gas(opcode, spent_excluding_state_spill(&result.gas), 0);
     }
 }
 
 /// Returns the immediate byte size for an opcode.
 pub fn immediate_size(opcode: u8) -> u8 {
     OpCode::new(opcode).map_or(0, OpCode::immediate_size)
+}
+
+/// Returns the gas a returned frame spent, less the state gas it drew from its remaining gas.
+const fn spent_excluding_state_spill(gas: &GasTracker) -> u64 {
+    gas.limit().saturating_sub(gas.remaining_excluding_state_spill())
 }
 
 #[cfg(test)]
