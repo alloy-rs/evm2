@@ -226,7 +226,7 @@ mod tests {
 
         let mut deep = nodes.clone();
         deep[2].trace.depth = 2;
-        let mut too_deep = nodes.clone();
+        let mut too_deep = nodes;
         too_deep[0].trace.depth = 65;
         too_deep[1].trace.depth = 66;
         too_deep[2].trace.depth = 66;
