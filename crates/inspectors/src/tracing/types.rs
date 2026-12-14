@@ -104,6 +104,16 @@ pub struct CallTrace {
     /// `Some(0)` records an empty EIP-8037 reservoir; `None` means the feature was inactive
     /// or the entry reservoir was not recorded.
     pub state_gas_reservoir: Option<u64>,
+    /// Net EIP-8037 state gas used by this frame and its descendants, as settled when it ends.
+    ///
+    /// Negative when state refills exceed charges, and zero when the frame reverts or halts.
+    /// Only meaningful when [`Self::state_gas_reservoir`] is `Some`.
+    pub state_gas_used: i64,
+    /// EIP-8037 state gas that this frame and its descendants drew from execution gas because
+    /// the reservoir was empty, as settled when the frame ends.
+    ///
+    /// It is part of [`Self::gas_used`], and zero when the frame reverts or halts.
+    pub state_gas_spilled: u64,
     /// The refund counter of this call's frame at its end.
     pub gas_refund_counter: u64,
     /// The final status of the call.
@@ -457,13 +467,35 @@ impl CallTraceNode {
     fn parity_trace_output_with(&self, output: Bytes) -> TraceOutput {
         if self.kind().is_any_create() && !self.trace.is_revert() {
             TraceOutput::Create(CreateOutput {
-                gas_used: self.trace.gas_used,
+                gas_used: self.parity_gas_used(),
+                state_gas_used: self.parity_state_gas_used(),
                 code: output,
                 address: self.trace.address,
             })
         } else {
-            TraceOutput::Call(CallOutput { gas_used: self.trace.gas_used, output })
+            TraceOutput::Call(CallOutput {
+                gas_used: self.parity_gas_used(),
+                state_gas_used: self.parity_state_gas_used(),
+                output,
+            })
         }
+    }
+
+    /// Returns the gas used by the frame for a parity trace result.
+    ///
+    /// Like ethereum/execution-apis#895, this is execution gas only: state gas drawn from
+    /// execution gas is reported in [`Self::parity_state_gas_used`] instead.
+    const fn parity_gas_used(&self) -> u64 {
+        self.trace.gas_used.saturating_sub(self.trace.state_gas_spilled)
+    }
+
+    /// Returns the net state gas of the frame for a parity trace result, `None` before EIP-8037.
+    ///
+    /// Like ethereum/execution-apis#895, a reverted frame reports zero.
+    fn parity_state_gas_used(&self) -> Option<i64> {
+        self.trace
+            .state_gas_reservoir
+            .map(|_| if self.trace.success { self.trace.state_gas_used } else { 0 })
     }
 
     /// If the trace is a selfdestruct, returns the `Action` for a parity trace.
@@ -520,6 +552,7 @@ impl CallTraceNode {
                 to: self.trace.address,
                 value: self.trace.value,
                 gas: self.trace.gas_limit,
+                state_gas_reservoir: self.trace.state_gas_reservoir,
                 input,
                 call_type: self.kind().into(),
             }),
@@ -527,6 +560,7 @@ impl CallTraceNode {
                 from: self.trace.caller,
                 value: self.trace.value,
                 gas: self.trace.gas_limit,
+                state_gas_reservoir: self.trace.state_gas_reservoir,
                 init: input,
                 creation_method: self.kind().into(),
             }),
@@ -925,7 +959,7 @@ impl CallTraceStep {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<CallTraceStep>() == 128);
-    assert!(size_of::<CallTrace>() == 280);
+    assert!(size_of::<CallTrace>() == 296);
 };
 
 /// The data of a [`CallTraceStep`] that most steps do not have.
@@ -1021,6 +1055,13 @@ pub struct StepDelta {
     ///
     /// For all other steps the remaining gas after execution is `gas_remaining - gas_cost`.
     pub gas_remaining_after: Option<u64>,
+    /// The EIP-8037 state gas reservoir after a step that changed it, such as one that charged or
+    /// refilled state gas, or a call-like step whose child changed it.
+    ///
+    /// For all other steps the reservoir after execution is
+    /// [`CallTraceStep::state_gas_reservoir`].
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub state_gas_reservoir_after: Option<u64>,
     /// The memory range the step reports, captured before execution and consumed once its
     /// contents are recorded.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1149,6 +1190,8 @@ mod trace_serde {
         gas_used: u64,
         gas_limit: u64,
         state_gas_reservoir: Option<u64>,
+        state_gas_used: i64,
+        state_gas_spilled: u64,
         gas_refund_counter: u64,
         status: Option<InstrStop>,
         steps: &'a [CallTraceStep],
@@ -1176,6 +1219,10 @@ mod trace_serde {
         gas_used: u64,
         gas_limit: u64,
         state_gas_reservoir: Option<u64>,
+        #[serde(default)]
+        state_gas_used: i64,
+        #[serde(default)]
+        state_gas_spilled: u64,
         gas_refund_counter: u64,
         status: Option<InstrStop>,
         steps: Vec<CallTraceStep>,
@@ -1203,6 +1250,8 @@ mod trace_serde {
                 gas_used: self.gas_used,
                 gas_limit: self.gas_limit,
                 state_gas_reservoir: self.state_gas_reservoir,
+                state_gas_used: self.state_gas_used,
+                state_gas_spilled: self.state_gas_spilled,
                 gas_refund_counter: self.gas_refund_counter,
                 status: self.status,
                 steps: &self.steps,
@@ -1237,6 +1286,8 @@ mod trace_serde {
                 gas_used: trace.gas_used,
                 gas_limit: trace.gas_limit,
                 state_gas_reservoir: trace.state_gas_reservoir,
+                state_gas_used: trace.state_gas_used,
+                state_gas_spilled: trace.state_gas_spilled,
                 gas_refund_counter: trace.gas_refund_counter,
                 status: trace.status,
                 steps: trace.steps,
