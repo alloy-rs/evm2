@@ -1016,6 +1016,8 @@ fn reverted_create_reports_gas_and_revert_data() {
     }
 }
 
+/// The call depth limit nests 1025 frames with a call tracer, so this also checks that they fit
+/// the default 2 MiB test thread.
 #[test]
 fn failed_frames_use_parity_labels() {
     for (code, child, spec, labels) in [

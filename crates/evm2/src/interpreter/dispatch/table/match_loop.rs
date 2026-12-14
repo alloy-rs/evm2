@@ -2,9 +2,9 @@
 //!
 //! The loop matches on the opcode and every arm holds the handler inlined with a constant opcode,
 //! so the program counter, stack length, gas and stack base stay in registers across instructions,
-//! with no call between them, except that the opcodes [`is_outlined`] lists call their handler out
-//! of line. Each arm ends in its own exit check and jumps back to the match, which lets the
-//! compiler copy the match's indirect jump into the arms so that each one gets its own branch
+//! with no call between them, except that the opcodes [`is_outlined`] lists always call their
+//! handler out of line. Each arm ends in its own exit check and jumps back to the match, which lets
+//! the compiler copy the match's indirect jump into the arms so that each one gets its own branch
 //! prediction history.
 //!
 //! Frames without opcode step hooks use it on the config its function was instantiated for.
