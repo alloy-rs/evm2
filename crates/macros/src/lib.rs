@@ -313,12 +313,25 @@ fn expand_instruction(instruction_attrs: InstructionAttrs, input: ItemFn) -> Tok
         .to_compile_error();
     }
 
-    let body = body(input.block.stmts, outputs.is_empty());
+    let mut body = body(input.block.stmts, outputs.is_empty());
     let stack_setup = if instruction_attrs.no_stack_preamble {
         None
     } else {
         Some(stack_setup(&inputs, &outputs))
     };
+    if !instruction_attrs.no_stack_preamble && outputs.len() > inputs.len() {
+        // The setup committed the new length, but the output slot is only written by the body.
+        let (input_count, output_count) = (inputs.len(), outputs.len());
+        body = quote! {
+            let __evm2_result = (|| -> evm2::interpreter::Result { #body })();
+            evm2::interpreter::private::instr_stack_rollback(
+                &mut stack,
+                #input_count,
+                #output_count,
+                __evm2_result,
+            )
+        };
+    }
     let cx_setup = has_cx.then(|| {
         let cx = cx_arg.unwrap_or_else(|| Ident::new("cx", ident.span()));
         if instruction_attrs.dynamic_gas {

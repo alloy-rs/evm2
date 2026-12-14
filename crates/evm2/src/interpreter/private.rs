@@ -1,6 +1,7 @@
 use super::{Gas, InterpreterState, Pc, Result, StackMut, Word};
 use crate::EvmTypesHost;
 use bitflags::bitflags;
+use core::hint::cold_path;
 
 /// Function signature of an `#[instruction]`.
 pub(crate) type InstructionImplFn<T> =
@@ -72,6 +73,21 @@ pub fn instr_stack_setup(
     output: usize,
 ) -> Result<*mut Word> {
     stack.instr_stack_setup(input, output)
+}
+
+/// Restores the stack length that [`instr_stack_setup`] committed when the instruction failed.
+#[inline(always)]
+pub fn instr_stack_rollback(
+    stack: &mut StackMut<'_>,
+    input: usize,
+    output: usize,
+    result: Result,
+) -> Result {
+    if result.is_err() {
+        cold_path();
+        stack.instr_stack_rollback(input, output);
+    }
+    result
 }
 
 /// Splits a mutable instruction state into separate gas and state references.

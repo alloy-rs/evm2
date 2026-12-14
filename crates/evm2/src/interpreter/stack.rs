@@ -369,6 +369,14 @@ impl<'a> StackMut<'a> {
         Ok(unsafe { self.as_word_mut_ptr().add(len).sub(input) })
     }
 
+    /// Undoes [`Self::instr_stack_setup`] for an instruction that produces more words than it
+    /// consumes and failed, so the length no longer covers an output slot it never wrote.
+    #[inline(always)]
+    pub(crate) fn instr_stack_rollback(&mut self, input: usize, output: usize) {
+        debug_assert!(output > input && *self.len >= output - input);
+        *self.len -= output - input;
+    }
+
     /// Pushes a word onto the stack.
     #[inline]
     pub fn push(&mut self, value: Word) -> Result {
