@@ -90,3 +90,7 @@ pub unsafe fn split_gas_state<'a, 'state, 'host, T: EvmTypesHost>(
     // SAFETY: The caller must ensure the returned `gas` reference is not used through `state`.
     unsafe { (&mut *InterpreterState::gas_from_state_ptr(state), &mut *state) }
 }
+
+/// Proof that a [`Host`](super::Host) method was called by this crate, which only it can create.
+#[derive(Clone, Copy, Debug)]
+pub struct HookToken(pub(crate) ());

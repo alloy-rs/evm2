@@ -401,3 +401,73 @@ fn test_fallback_short_calldata() {
         "Short calldata call should NOT show 'receive' in trace, got:\n{trace_output}"
     );
 }
+
+/// A log whose first topic matches a known event but whose data does not decode has a name and no
+/// params. It keeps the name and shows the raw topics and data.
+///
+/// <https://github.com/foundry-rs/foundry/issues/10451>
+#[test]
+fn test_named_log_without_params_shows_raw_data() {
+    // Runtime: `mstore(0, 0xdeadbeef)`, `log1(28, 4, 0xaa..aa)`, `stop`.
+    let initcode = bytes!(
+        "602e600c600039602e6000f3"
+        "63deadbeef5f52"
+        "7faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "6004601ca100"
+    );
+
+    let mut evm = Context::mainnet()
+        .with_db(InMemoryDB::default())
+        .build_mainnet_with_inspector(TracingInspector::new(TracingInspectorConfig::all()));
+
+    let address = inspect_deploy_contract(&mut evm, initcode, Address::default(), SpecId::CANCUN)
+        .created_address()
+        .unwrap();
+
+    evm.set_inspector(TracingInspector::new(TracingInspectorConfig::all()));
+    let result = evm
+        .inspect_tx_commit(
+            TxEnv::builder()
+                .kind(TransactTo::Call(address))
+                .gas_priority_fee(None)
+                .nonce(1)
+                .build_fill(),
+        )
+        .unwrap();
+    assert!(result.is_success(), "call reverted: {result:#?}");
+
+    let log_lines = |trace: &str, first: &str, len: usize| {
+        let lines = trace.lines().map(str::trim_end).map(str::to_string).collect::<Vec<_>>();
+        let start = lines.iter().position(|line| line.contains(first)).expect(trace);
+        lines[start..start + len].join("\n")
+    };
+    let topic = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let raw = log_lines(&write_traces(evm.inspector()), "emit topic 0: 0xaaaa", 2);
+    assert_data_eq!(
+        raw,
+        format!("    ├─  emit topic 0: {topic}\n    │           data: 0xdeadbeef")
+    );
+
+    for node in evm.inspector().traces_mut().nodes_mut() {
+        for log in &mut node.logs {
+            log.decoded().name = Some("Exchange".to_string());
+        }
+    }
+    let named = log_lines(&write_traces(evm.inspector()), "emit Exchange", 3);
+    assert_data_eq!(
+        named,
+        format!(
+            "    ├─ emit Exchange\n    │        topic 0: {topic}\n    │           data: 0xdeadbeef"
+        )
+    );
+
+    // An event without parameters decodes to an empty list and keeps its short form.
+    for node in evm.inspector().traces_mut().nodes_mut() {
+        for log in &mut node.logs {
+            log.decoded().params = Some(vec![]);
+        }
+    }
+    let decoded = log_lines(&write_traces(evm.inspector()), "emit Exchange()", 2);
+    assert_data_eq!(decoded, "    ├─ emit Exchange()\n    └─ ← [Stop]");
+}

@@ -120,6 +120,7 @@ pub fn execute_prepared<T: EvmTypes, H: TxHandlerHooks<T>>(
             gas_price,
             gas_limit: tx.gas_limit,
             floor_gas,
+            intrinsic_gas_required: intrinsic.saturating_add(initial_state_gas),
             initial_state_gas,
             result,
         },

@@ -146,7 +146,9 @@ fn log_common<T: EvmTypesHost>(
         *topic = B256::from(word);
     }
     let destination = &cx.state.message().destination;
-    let (memory, host) = cx.state.0.memory_host();
+    let memory = &cx.state.0.memory;
+    // SAFETY: `host` is initialized at the beginning of execution.
+    let host = unsafe { cx.state.0.host.unwrap_unchecked().as_mut() };
     // SAFETY: `log` is only dispatched for LOG0 through LOG4.
     host.log(
         destination,

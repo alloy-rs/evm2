@@ -24,6 +24,10 @@ pub type TxResult<T = crate::BaseEvmTypes> = TxResultExt<<T as EvmTypesHost>::Tx
 pub struct TxResultExt<E = ()> {
     /// Whether execution succeeded.
     pub status: bool,
+    /// Intrinsic gas required by transaction validation, including upfront state gas before
+    /// any is returned. Excludes the calldata floor and does not affect gas accounting.
+    /// Zero for results without an intrinsic gas requirement.
+    pub intrinsic_gas_required: u64,
     /// Total gas spent (execution + state) before refund. The receipt gas-used value is
     /// [`Self::tx_gas_used`].
     pub total_gas_spent: u64,
@@ -63,6 +67,7 @@ impl<E> TxResultExt<E> {
     pub fn map_ext<F>(self, f: impl FnOnce(E) -> F) -> TxResultExt<F> {
         let Self {
             status,
+            intrinsic_gas_required,
             total_gas_spent,
             state_gas_spent,
             refunded,
@@ -76,6 +81,7 @@ impl<E> TxResultExt<E> {
         } = self;
         TxResultExt {
             status,
+            intrinsic_gas_required,
             total_gas_spent,
             state_gas_spent,
             refunded,

@@ -1,6 +1,6 @@
 //! Serialized form of the trace types.
 
-use evm2_inspectors::tracing::types::{CallTrace, CallTraceStep};
+use evm2_inspectors::tracing::types::{CallLog, CallLogKind, CallTrace, CallTraceStep};
 
 const FULL_STEP: &str = r#"{"pc":7,"op":96,"op_naming":"Table","stack":["0x1"],"push_stack":["0x2"],"memory":"0x00ff","returndata":"0xabcd","gas_remaining":100,"gas_refund_counter":5,"storage_change":{"key":"0x1","value":"0x2","had_value":"0x3","reason":"SSTORE"},"gas_cost":3,"state_gas_cost":-4,"state_gas_reservoir":9,"status":"Revert","immediate_bytes":"0x80","decoded":{"InternalCall":[{"func_name":"f","args":["a"],"return_data":null},3]}}"#;
 const EMPTY_STEP: &str = r#"{"pc":0,"op":0,"op_naming":"Table","stack":null,"push_stack":null,"memory":null,"returndata":"0x","gas_remaining":0,"gas_refund_counter":0,"storage_change":null,"gas_cost":0,"state_gas_cost":null,"state_gas_reservoir":null,"status":null,"immediate_bytes":null,"decoded":null}"#;
@@ -29,6 +29,26 @@ fn call_trace_serializes_as_flat_structs() {
         let value = serde_json::from_str::<CallTrace>(&json).unwrap();
         assert_eq!(value.selfdestruct.is_some(), selfdestruct != NO_SELFDESTRUCT);
         assert_eq!(serde_json::to_string(&value).unwrap(), json);
+    }
+}
+
+#[test]
+fn legacy_call_log_keeps_its_serialized_shape() {
+    let log = CallLog::default();
+    let value = serde_json::to_value(&log).unwrap();
+    assert!(value.get("kind").is_none());
+    assert_eq!(serde_json::from_value::<CallLog>(value).unwrap(), log);
+    let legacy = (&log.address, &log.raw_log, &log.decoded, log.position, log.index);
+    let bytes = rmp_serde::to_vec(&legacy).unwrap();
+    assert_eq!(rmp_serde::to_vec(&log).unwrap(), bytes);
+    assert_eq!(rmp_serde::from_slice::<CallLog>(&bytes).unwrap(), log);
+
+    for kind in [CallLogKind::Transaction, CallLogKind::Reverted] {
+        let log = CallLog { kind, ..Default::default() };
+        assert_eq!(
+            rmp_serde::from_slice::<CallLog>(&rmp_serde::to_vec(&log).unwrap()).unwrap(),
+            log
+        );
     }
 }
 

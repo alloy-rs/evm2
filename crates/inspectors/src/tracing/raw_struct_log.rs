@@ -3,10 +3,11 @@
 use crate::tracing::{
     TraceLimits,
     builder::geth::{struct_log_header_len, struct_log_stack_len},
-    config::geth_step_limit,
+    config::{TraceStyle, geth_step_limit},
     limits::TraceBudget,
     step_refund_counter, storage_change,
     types::{OpNaming, is_call_like},
+    utils::fmt_error_msg,
 };
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
@@ -927,7 +928,8 @@ impl Patches {
         let start = self.bytes.len();
         write(&mut self.bytes);
         let replacement = start..self.bytes.len();
-        // Setting a sentry's cost to zero can remove digits, but its error field adds more.
+        // A halt sets the cost to zero, which removes at most 19 digits, and its error field is
+        // longer, see `error_text_fits_the_patch_size`.
         let added = replacement.len() - fields.len();
         self.entries.push((fields, replacement));
         added
@@ -1076,12 +1078,13 @@ const STATE_GAS_COST_KEY: &[u8] = b",\"stateGasCost\":";
 
 const ERROR_KEY: &[u8] = b",\"error\":";
 
+/// The JSON of the longest halt text, that of `ReentrancySentryOOG`.
+const LONGEST_ERROR_JSON: &[u8] = br#""out of gas: not enough gas for reentrancy sentry""#;
+
 /// A parent can gain a signed state gas cost and an error. Its gas cost can only shrink.
-/// `CreateContractStartingWithEF` is the longest halt name and `i64::MIN` takes 20 bytes.
-const MAX_PATCH_GROWTH: u64 = (STATE_GAS_COST_KEY.len()
-    + 20
-    + ERROR_KEY.len()
-    + br#""Some(CreateContractStartingWithEF)""#.len()) as u64;
+/// `i64::MIN` takes 20 bytes.
+const MAX_PATCH_GROWTH: u64 =
+    (STATE_GAS_COST_KEY.len() + 20 + ERROR_KEY.len() + LONGEST_ERROR_JSON.len()) as u64;
 
 const RETURN_DATA_KEY: &[u8] = b",\"returnData\":\"";
 
@@ -1100,7 +1103,7 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
 /// Returns the JSON string of the error a struct log reports for a step that halted with `status`.
 #[cold]
 fn error_json(status: InstrStop) -> Option<String> {
-    serde_json::to_string(&format!("{:?}", Some(status))).ok()
+    serde_json::to_string(&fmt_error_msg(status, TraceStyle::Geth)?).ok()
 }
 
 /// Writes the quoted `0x` prefixed hex of `word` without leading zeros at the start of `dst`,
@@ -1166,6 +1169,39 @@ mod tests {
         patches.apply(&mut logs);
         assert_eq!(logs, b"aaa0123bb456c789d");
         assert!(patches.entries.is_empty() && patches.bytes.is_empty());
+    }
+
+    #[test]
+    fn error_text_fits_the_patch_size() {
+        for stop in [
+            InstrStop::OutOfGas,
+            InstrStop::MemoryOOG,
+            InstrStop::MemoryLimitOOG,
+            InstrStop::PrecompileOOG,
+            InstrStop::InvalidOperandOOG,
+            InstrStop::ReentrancySentryOOG,
+            InstrStop::CallNotAllowedInsideStatic,
+            InstrStop::StateChangeDuringStaticCall,
+            InstrStop::OpcodeNotFound,
+            InstrStop::InvalidFEOpcode,
+            InstrStop::InvalidJump,
+            InstrStop::NotActivated,
+            InstrStop::StackUnderflow,
+            InstrStop::StackOverflow,
+            InstrStop::OutOfOffset,
+            InstrStop::CreateCollision,
+            InstrStop::PrecompileError,
+            InstrStop::CreateContractSizeLimit,
+            InstrStop::CreateContractStartingWithEF,
+            InstrStop::CreateInitCodeSizeLimit,
+            InstrStop::FatalExternalError,
+            InstrStop::InvalidImmediateEncoding,
+            InstrStop::Reload,
+        ] {
+            let error = error_json(stop).unwrap().len();
+            assert!(error <= LONGEST_ERROR_JSON.len(), "{stop:?}");
+            assert!(ERROR_KEY.len() + error >= 19, "{stop:?}");
+        }
     }
 
     #[test]
