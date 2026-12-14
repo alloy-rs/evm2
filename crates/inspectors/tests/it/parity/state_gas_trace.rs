@@ -173,6 +173,13 @@ fn transaction_gas_used_override_is_kept() {
     let traces =
         inspector.into_parity_builder().with_transaction_gas_used(54_321).into_transaction_traces();
     assert_eq!(gas_used(&traces[0]), (54_321, Some(NEW_SLOT_STATE_GAS)));
+
+    let traces =
+        inspect_funded_code(SSTORE_NEW_SLOT, &[], SpecId::AMSTERDAM, parity_config(), 0, 1_000_000)
+            .with_transaction_gas_used(54_321)
+            .into_parity_builder()
+            .into_transaction_traces();
+    assert_eq!(gas_used(&traces[0]), (54_321, Some(NEW_SLOT_STATE_GAS)));
 }
 
 #[test]

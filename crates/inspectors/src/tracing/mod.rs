@@ -315,6 +315,7 @@ impl TracingInspector {
     pub fn set_transaction_gas_used(&mut self, gas_used: u64) {
         if let Some(node) = self.traces.arena.first_mut() {
             node.trace.gas_used = gas_used;
+            node.trace.state_gas_spilled = 0;
         }
     }
 
