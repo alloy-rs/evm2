@@ -16,6 +16,7 @@ const NO_STACK_PREAMBLE_OPCODE: u8 = 0x0e;
 const CONCRETE_EQ_OPCODE: u8 = 0x0f;
 const TYPE_BOUND_OPCODE: u8 = 0x1d;
 const ASSOC_BOUND_OPCODE: u8 = 0x1e;
+const STACK_NAMED_OUTPUT_OPCODE: u8 = 0x1f;
 
 #[instruction]
 fn macro_add([a, b]: [Word]) -> out {
@@ -60,6 +61,11 @@ fn macro_assoc_bound(cx: _) -> out {
     *out = cx.state.host().macro_bound_value();
 }
 
+#[instruction]
+fn macro_stack_named_output() -> Result<stack> {
+    *stack = Word::from(0x57ac_u64);
+}
+
 struct MacroConfig;
 
 impl EvmConfig<TestTypes> for MacroConfig {
@@ -75,6 +81,7 @@ const fn macro_opcode_config() -> OpcodeConfig<TestTypes> {
     config.set_instruction::<macro_concrete_eq>(CONCRETE_EQ_OPCODE, 0);
     config.set_instruction::<macro_type_bound<TestTypes>>(TYPE_BOUND_OPCODE, 0);
     config.set_instruction::<macro_assoc_bound>(ASSOC_BOUND_OPCODE, 0);
+    config.set_instruction::<macro_stack_named_output<TestTypes>>(STACK_NAMED_OUTPUT_OPCODE, 0);
     config
 }
 
@@ -149,4 +156,12 @@ fn instruction_macro_evm_types_assoc_colon_bound_attribute() {
 
     assert_eq!(interp.err, InstrStop::Stop);
     assert_eq!(interp.stack(), [Word::from(31337)]);
+}
+
+#[test]
+fn instruction_macro_output_named_stack() {
+    let interp = run(RunConfig::new([STACK_NAMED_OUTPUT_OPCODE, op::STOP]));
+
+    assert_eq!(interp.err, InstrStop::Stop);
+    assert_eq!(interp.stack(), [Word::from(0x57ac_u64)]);
 }
