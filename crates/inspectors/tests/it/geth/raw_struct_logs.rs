@@ -3,7 +3,7 @@
 use super::*;
 use alloy_primitives::Log;
 use evm2::{
-    BaseEvmConfig, EvmConfig, NoopInspector, TxResultExt, OpcodeConfig,
+    BaseEvmConfig, EvmConfig, NoopInspector, OpcodeConfig, TxResultExt,
     evm::precompile::PrecompileOutput,
     interpreter::{
         GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult,
@@ -12,11 +12,8 @@ use evm2::{
     precompiles::{Precompile, PrecompileId},
 };
 use evm2_inspectors::tracing::{
-    DebugInspectorError, DebugTrace, RawDefaultFrame, StructLogMode,
-    types::{CallKind, CallTraceNode, SelfdestructTrace},
-};
-use evm2_inspectors::tracing::{
     DebugInspectorError, DebugTrace, RawDefaultFrame, RawStructLogInspector, StructLogMode,
+    types::{CallKind, CallTraceNode, SelfdestructTrace},
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
