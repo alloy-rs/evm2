@@ -195,7 +195,7 @@ impl JsInspector {
             JsTracerObject::evaluate(&script, &config, &mut ctx)?;
 
         let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
-            reusables(&mut ctx, enter_fn.is_some(), exit_fn.is_some())?;
+            reusables(&mut ctx, enter_fn.is_some())?;
 
         Ok(Self {
             ctx,
@@ -254,7 +254,7 @@ impl JsInspector {
         // user-defined properties or restore overwritten methods. Rebuild them once per
         // transaction, while retaining the parsed script and reusing wrappers within a transaction.
         let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
-            reusables(&mut self.ctx, enter_fn.is_some(), exit_fn.is_some())?;
+            reusables(&mut self.ctx, enter_fn.is_some())?;
 
         self.reusable_step_log = reusable_step_log;
         self.reusable_call_frame = reusable_call_frame;
@@ -1064,11 +1064,11 @@ impl JsTracerObject {
 
 /// Creates the callback objects of a tracer.
 ///
-/// Setting their properties walks the prototype chain, so tracer code can make it throw.
+/// Setting their properties walks the prototype chain, so tracer code can make it throw. The frame
+/// wrappers exist only when the tracer has its `enter` and `exit` hooks, which come together.
 fn reusables(
     ctx: &mut Context,
-    has_enter: bool,
-    has_exit: bool,
+    has_frame_hooks: bool,
 ) -> Result<
     (ReusableStepLog, Option<ReusableCallFrame>, Option<ReusableFrameResult>, ReusableEvmDb),
     JsInspectorError,
@@ -1076,8 +1076,8 @@ fn reusables(
     let mut create = || {
         Ok::<_, JsError>((
             ReusableStepLog::new(ctx)?,
-            has_enter.then(|| ReusableCallFrame::new(ctx)).transpose()?,
-            has_exit.then(|| ReusableFrameResult::new(ctx)).transpose()?,
+            has_frame_hooks.then(|| ReusableCallFrame::new(ctx)).transpose()?,
+            has_frame_hooks.then(|| ReusableFrameResult::new(ctx)).transpose()?,
             ReusableEvmDb::new(ctx)?,
         ))
     };
