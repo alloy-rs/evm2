@@ -704,9 +704,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         }
     }
 
-    /// Runs a frame that steps a sparse set of opcodes. Behind a call, so that its loops are not
-    /// copies inlined into `run_inner`, where they compile worse than the loop for no inspector.
-    #[inline(never)]
+    /// Runs a frame that steps a sparse set of opcodes.
+    #[inline(always)]
     fn run_inspected_table(&mut self, instructions: &InstrTable<T>) -> InstrStop {
         dispatch::run(self, instructions)
     }
