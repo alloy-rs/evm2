@@ -4833,7 +4833,7 @@ mod tests {
         spec_id: SpecId,
         ext: T::EvmExt,
         code: &[u8],
-    ) -> (MessageResult<T>, Bytes) {
+    ) -> Result<(MessageResult<T>, Bytes), ExecutionError> {
         let caller = Address::repeat_byte(0x11);
         let created = Address::repeat_byte(0x22);
         let mut database = InMemoryDB::default();
@@ -4860,29 +4860,59 @@ mod tests {
             code: Bytecode::new_legacy(initcode.into()),
             ..MessageExt::default()
         };
-        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message)?;
         let deployed = evm.state.account(&created).unwrap().load_code().unwrap().original_bytes();
-        (result, deployed)
+        Ok((result, deployed))
     }
 
     #[test]
     fn deployed_code_validation_defaults_to_eip3541() {
         let program = [0xef, 0xf0, 0x00, 0x01];
-        let (result, deployed) = deploy::<BaseEvmTypes>(SpecId::LONDON, (), &program);
+        let (result, deployed) = deploy::<BaseEvmTypes>(SpecId::LONDON, (), &program).unwrap();
         assert_eq!(result.stop, InstrStop::CreateContractStartingWithEF);
         assert_eq!(result.gas.remaining(), 0);
         assert!(deployed.is_empty());
 
         // Before London, EIP-3541 is inactive and `0xEF` code deploys.
-        let (result, deployed) = deploy::<BaseEvmTypes>(SpecId::BERLIN, (), &[0xef]);
+        let (result, deployed) = deploy::<BaseEvmTypes>(SpecId::BERLIN, (), &[0xef]).unwrap();
         assert_eq!(result.stop, InstrStop::Return);
         assert_eq!(deployed[..], [0xef]);
+    }
+
+    /// Types whose deployed code validation fails with a fatal stop.
+    struct FatalValidationTypes;
+
+    impl EvmTypesHost for FatalValidationTypes {
+        type ConfigSelector = BaseEvmConfigSelector;
+        type SpecId = SpecId;
+        type Tx = ();
+        type EvmExt = ();
+        type MessageExt = ();
+        type MessageResultExt = ();
+        type TxEnvExt = ();
+        type TxResultExt = ();
+        type BlockEnvExt = ();
+        type Host<'a> = Evm<'a, Self>;
+
+        fn validate_deployed_code(_evm: &Evm<'_, Self>, _code: &[u8]) -> Result<(), InstrStop> {
+            Err(InstrStop::FatalExternalError)
+        }
+    }
+
+    #[test]
+    fn fatal_deployed_code_validation_ends_the_message() {
+        let (result, deployed) =
+            deploy::<FatalValidationTypes>(SpecId::LONDON, (), &[op::STOP]).unwrap();
+        assert_eq!(result.stop, InstrStop::FatalExternalError);
+        assert_eq!(result.created_address, None);
+        assert!(deployed.is_empty());
     }
 
     #[test]
     fn chain_validates_deployed_code() {
         let program = [0xef, 0xf0, 0x00, 0x01];
-        let (result, deployed) = deploy::<ProgramTestTypes>(SpecId::LONDON, true, &program);
+        let (result, deployed) =
+            deploy::<ProgramTestTypes>(SpecId::LONDON, true, &program).unwrap();
         assert_eq!(result.stop, InstrStop::Return);
         assert_eq!(result.created_address, Some(Address::repeat_byte(0x22)));
         assert_eq!(deployed[..], program);
@@ -4892,7 +4922,8 @@ mod tests {
         for (programs, code) in
             [(true, &[0xef][..]), (true, &program[..3]), (true, &[0xef, 0x00]), (false, &program)]
         {
-            let (result, deployed) = deploy::<ProgramTestTypes>(SpecId::LONDON, programs, code);
+            let (result, deployed) =
+                deploy::<ProgramTestTypes>(SpecId::LONDON, programs, code).unwrap();
             assert_eq!(result.stop, InstrStop::CreateContractStartingWithEF, "{code:?}");
             assert_eq!(result.gas.remaining(), 0);
             assert_eq!(result.created_address, None);

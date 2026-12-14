@@ -86,7 +86,10 @@ pub trait EvmTypesHost: Sized + 'static {
     /// code size check of [`EvmFeatures::CODE_SIZE_CHECK`] and before charging the code deposit.
     /// `Ok(())` lets the creation go on. `Err(stop)` fails it with `stop`: the creation reverts its
     /// state changes and deploys nothing, and as for every exceptional halt, a halting `stop`
-    /// consumes the message's gas.
+    /// consumes the message's gas. A fatal `stop`, such as [`InstrStop::FatalExternalError`], is
+    /// not a failed creation: it ends the create message with that stop, and a create opcode
+    /// propagates it to its own frame instead of pushing 0, as for a fatal stop from an
+    /// instruction.
     ///
     /// The default implements EIP-3541: while [`EvmFeatures::EIP3541`] is active, code starting
     /// with `0xEF` fails with [`InstrStop::CreateContractStartingWithEF`]. A chain that deploys
