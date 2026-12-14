@@ -17,11 +17,16 @@ impl Program {
         spec: SpecId,
         addresses: &[Address],
         call_addresses: &[Address],
+        control_flow: bool,
     ) -> (Bytes, FuzzFeatures) {
         self.code.clear();
         self.stack_height = 0;
         self.features = FuzzFeatures::default();
         self.spec = spec;
+        if control_flow {
+            self.control_flow(rng, spec);
+            return (Bytes::copy_from_slice(&self.code), self.features);
+        }
         let statements = rng.range_inclusive(1, 48);
         for _ in 0..statements {
             match rng.range(100) {
@@ -453,6 +458,185 @@ impl Program {
         }
     }
 
+    fn control_flow(&mut self, rng: &mut Gen, spec: SpecId) {
+        if spec == SpecId::AMSTERDAM && rng.one_in(4) {
+            self.memory_join(rng);
+            return;
+        }
+        let relative = spec == SpecId::AMSTERDAM && rng.one_in(2);
+        if relative && rng.one_in(3) {
+            // An invalid immediate must halt before the following stack underflow.
+            self.edge_shuffle(rng);
+            self.emit(op::ADD, 2, 1);
+            return;
+        }
+        for _ in 0..rng.range_inclusive(18, 40) {
+            self.push_u64(rng.range(256) as u64);
+        }
+        for _ in 0..rng.range_inclusive(1, 3) {
+            if rng.one_in(2) {
+                self.diamond(rng);
+            } else {
+                self.memory_loop(rng);
+            }
+        }
+        if relative {
+            self.edge_shuffle(rng);
+        }
+        self.emit(op::DUP16, 0, 1);
+        self.emit(op::XOR, 2, 1);
+        self.emit(op::MSIZE, 0, 1);
+        self.emit(op::MSTORE, 2, 0);
+        if rng.one_in(8) {
+            self.emit(op::STOP, 0, 0);
+        } else {
+            self.emit(op::MSIZE, 0, 1);
+            self.push_u64(0);
+            self.emit(op::RETURN, 2, 0);
+        }
+        self.skipped_block(rng);
+    }
+
+    // Exercise the memory analysis around its former 16-word limit (#810).
+    // One incoming path invalidates a word before the join. The other preserves it.
+    fn memory_join(&mut self, rng: &mut Gen) {
+        let words = rng.pick(&[15, 16, 17]);
+        let stride = rng.pick(&[32, 64, 96]);
+        self.push_u64(rng.pick(&[0, 16, 32]));
+        self.emit(op::CALLDATALOAD, 1, 1);
+        let live = self.conditional_jump();
+        for word in 1..=words {
+            self.push_u64(0);
+            self.push_u64(word * stride);
+            self.emit(op::MSTORE, 2, 0);
+        }
+        self.push_u64(0);
+        self.emit(op::CALLDATALOAD, 1, 1);
+        let invalidate = self.conditional_jump();
+        let direct = self.push_jump_placeholder();
+        self.emit(op::JUMP, 1, 0);
+
+        let join = self.code.len();
+        self.patch_jump(direct);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.push_u64(1);
+        self.push_u64(0);
+        self.emit(op::MSTORE, 2, 0);
+        self.push_u64(words * stride);
+        self.emit(op::MLOAD, 1, 1);
+        let high = self.conditional_jump();
+        self.push_u64(2 * stride);
+        self.emit(op::MLOAD, 1, 1);
+        let low = self.conditional_jump();
+        // The dead POP and its successors match the live tail byte for byte.
+        self.emit(op::POP, 1, 0);
+        self.patch_jump(low);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.patch_jump(high);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.emit(op::STOP, 0, 0);
+
+        self.patch_jump(invalidate);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.push_u64(1);
+        self.push_u64(stride);
+        self.emit(op::MSTORE8, 2, 0);
+        self.push_u64(join as u64);
+        self.emit(op::JUMP, 1, 0);
+
+        self.patch_jump(live);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.push_word(rng.biased_word());
+        self.push_u64(64);
+        self.emit(op::CALLDATALOAD, 1, 1);
+        let skip = self.conditional_jump();
+        self.emit(op::POP, 1, 0);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.emit(op::STOP, 0, 0);
+        self.patch_jump(skip);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.emit(op::STOP, 0, 0);
+    }
+
+    fn conditional_jump(&mut self) -> usize {
+        let dest = self.push_jump_placeholder();
+        self.emit(op::JUMPI, 2, 0);
+        dest
+    }
+
+    fn edge_shuffle(&mut self, rng: &mut Gen) {
+        let opcode = rng.pick(&[op::DUPN, op::SWAPN, op::EXCHANGE]);
+        let immediate = rng.pick(&[0, 81, 82, 90, 91, 127, 128, 129, 255]);
+        self.emit_with_immediate(opcode, immediate, 0, usize::from(opcode == op::DUPN));
+    }
+
+    fn memory_loop(&mut self, rng: &mut Gen) {
+        self.push_u64(rng.range_inclusive(2, 8) as u64);
+        let head = self.code.len();
+        self.emit(op::JUMPDEST, 0, 0);
+        // Keep the counter below the operands. Append one word per iteration.
+        self.wide_arithmetic(rng);
+        self.emit(op::MSIZE, 0, 1);
+        self.emit(op::MSTORE, 2, 0);
+        self.push_u64(1);
+        self.emit(op::SWAP1, 0, 0);
+        self.emit(op::SUB, 2, 1);
+        self.emit(op::DUP1, 0, 1);
+        self.push_u64(head as u64);
+        self.emit(op::JUMPI, 2, 0);
+        self.emit(op::POP, 1, 0);
+    }
+
+    fn wide_arithmetic(&mut self, rng: &mut Gen) {
+        let sign_bit = U256::ONE << 255;
+        let edge = rng.biased_word();
+        self.push_word(rng.pick(&[
+            U256::ZERO,
+            U256::ONE,
+            U256::from(3),
+            sign_bit,
+            U256::MAX,
+            edge,
+        ]));
+        self.push_word(rng.pick(&[U256::MAX, sign_bit, edge]));
+        if rng.one_in(2) {
+            self.emit(op::DUP3, 0, 1);
+            self.emit(op::XOR, 2, 1);
+        }
+        self.emit(rng.pick(&[op::EXP, op::DIV, op::SDIV, op::MOD]), 2, 1);
+    }
+
+    fn diamond(&mut self, rng: &mut Gen) {
+        self.emit(op::CALLDATASIZE, 0, 1);
+        self.push_u64(1);
+        self.emit(op::AND, 2, 1);
+        let other = self.conditional_jump();
+        self.forward_jump(rng);
+        let first = self.code.len() - 1;
+        self.wide_arithmetic(rng);
+        let join = self.push_jump_placeholder();
+        self.emit(op::JUMP, 1, 0);
+        let end = self.code.len();
+        self.skipped_block(rng);
+        self.patch_jump(other);
+        // Both arms have the same stack effect and jump to the same continuation.
+        if rng.one_in(2) {
+            let duplicate_join = self.code.len() + (join - first);
+            self.code.extend_from_within(first..end);
+            self.patch_jump(duplicate_join);
+        } else {
+            self.stack_height -= 1;
+            self.emit(op::JUMPDEST, 0, 0);
+            self.wide_arithmetic(rng);
+        }
+        self.patch_jump(join);
+        self.emit(op::JUMPDEST, 0, 0);
+        self.emit(op::SWAP16, 0, 0);
+        self.emit(op::MSIZE, 0, 1);
+        self.emit(op::MSTORE, 2, 0);
+    }
+
     fn jump(&mut self, rng: &mut Gen) {
         match rng.range(10) {
             0 => self.invalid_jump(rng),
@@ -483,8 +667,7 @@ impl Program {
 
     fn forward_jumpi(&mut self, rng: &mut Gen) {
         self.push_u64(u64::from(!rng.one_in(2)));
-        let dest = self.push_jump_placeholder();
-        self.emit(op::JUMPI, 2, 0);
+        let dest = self.conditional_jump();
         self.skipped_block(rng);
         self.patch_jump(dest);
         self.emit(op::JUMPDEST, 0, 0);
@@ -716,6 +899,31 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzzer::{
+        backend::{Backend, Backends},
+        case::CaseGenerator,
+    };
+
+    #[test]
+    fn memory_loop_returns_one_word_per_iteration() {
+        let mut backends = Backends::new(&[Backend::Evm2, Backend::Revm]).unwrap();
+        let mut generator = CaseGenerator::default();
+        for seed in 0..32 {
+            let mut case = generator.generate(&mut Gen::new(seed), 100).clone();
+            case.extra_txs.clear();
+            let mut program = Program { spec: case.spec, ..Default::default() };
+            program.memory_loop(&mut Gen::new(seed));
+            assert_eq!(program.stack_height, 0);
+            let count = usize::from(program.code[1]);
+            assert!((2..=8).contains(&count));
+            program.emit(op::MSIZE, 0, 1);
+            program.push_u64(0);
+            program.emit(op::RETURN, 2, 0);
+            case.accounts[1].code = program.code.into();
+            let outcome = backends.compare(&case).unwrap();
+            assert_eq!(outcome.output.unwrap().len(), count * 32, "seed {seed}");
+        }
+    }
 
     #[test]
     fn random_push_encoding() {
@@ -762,7 +970,7 @@ mod tests {
         let mut seen = FuzzFeatures::default();
         for _ in 0..256 {
             let (_, features) =
-                program.generate(&mut rng, SpecId::FRONTIER, &addresses, &addresses);
+                program.generate(&mut rng, SpecId::FRONTIER, &addresses, &addresses, false);
             if !features.contains(FuzzFeatures::FORK_INVALID_OPCODE) {
                 seen |= features;
             }

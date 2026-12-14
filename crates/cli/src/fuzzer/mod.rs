@@ -131,7 +131,7 @@ fn run_generated(opts: &Options) -> Result<(), String> {
                     }
 
                     let mut rng = Gen::new(seed ^ case_index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                    let case = generator.generate(&mut rng);
+                    let case = generator.generate(&mut rng, opts.control_flow_weight);
                     let context = FuzzCaseContext::Generated { seed, case_index };
                     compare_case(&mut backends, case, context, &mut coverage).inspect_err(
                         |_| {

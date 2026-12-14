@@ -1,10 +1,13 @@
 use crate::fuzzer::{
-    case::{EvmCase, FuzzTxKind},
+    case::{EvmCase, FuzzTxKind, TARGET},
     features::FuzzFeatures,
     normalize::{FuzzError, FuzzOutcomeKind, Outcome},
 };
 use alloy_primitives::map::HashMap;
-use evm2::SpecId;
+use evm2::{
+    SpecId,
+    interpreter::{op, opcode::OpCode},
+};
 use std::hash::Hash;
 
 #[derive(Debug, Default)]
@@ -12,6 +15,8 @@ pub(crate) struct Coverage {
     cases: u64,
     pub(super) fallbacks: u64,
     pub(super) no_frame: u64,
+    opcodes: HashMap<u8, u64>,
+    backward: u64,
     forks: HashMap<SpecId, u64>,
     tx_kinds: HashMap<FuzzTxKind, u64>,
     txs_per_case: HashMap<usize, u64>,
@@ -28,6 +33,35 @@ impl Coverage {
 
     pub(crate) fn record_case(&mut self, case: &EvmCase) {
         self.cases += 1;
+        // Count encoded instructions, including dead code. Skip immediate data.
+        if let Some(target) = case.accounts.iter().find(|a| a.address == TARGET) {
+            let code = &target.code;
+            let mut pc = 0;
+            let mut destination = None;
+            while let Some(&byte) = code.get(pc) {
+                let Some(opcode) = OpCode::new(byte) else {
+                    pc += 1;
+                    destination = None;
+                    continue;
+                };
+                inc(&mut self.opcodes, byte);
+                if matches!(byte, op::JUMP | op::JUMPI)
+                    && let Some(dest) = destination
+                    && dest < pc
+                    && code[dest] == op::JUMPDEST
+                {
+                    self.backward += 1;
+                }
+                let next = pc + 1 + opcode.immediate_size() as usize;
+                destination = match byte {
+                    op::PUSH1 | op::PUSH2 => code
+                        .get(pc + 1..next)
+                        .map(|data| data.iter().fold(0usize, |n, &b| n * 256 + b as usize)),
+                    _ => None,
+                };
+                pc = next;
+            }
+        }
         inc(&mut self.forks, case.spec);
         let tx_count = case.txs().count();
         inc(&mut self.txs_per_case, tx_count);
@@ -67,6 +101,8 @@ impl Coverage {
         self.cases += other.cases;
         self.fallbacks += other.fallbacks;
         self.no_frame += other.no_frame;
+        self.backward += other.backward;
+        merge_counts(&mut self.opcodes, other.opcodes);
         merge_counts(&mut self.forks, other.forks);
         merge_counts(&mut self.tx_kinds, other.tx_kinds);
         merge_counts(&mut self.txs_per_case, other.txs_per_case);
@@ -83,6 +119,14 @@ impl Coverage {
         println!("coverage:");
         println!("  cases: {}", self.cases);
         println!("  not compiled: {} fallbacks, {} without a frame", self.fallbacks, self.no_frame);
+        println!(
+            "  target bytecode: {} distinct opcodes, {} JUMP, {} JUMPI, {} JUMPDEST, {} backward",
+            self.opcodes.len(),
+            self.opcodes.get(&op::JUMP).unwrap_or(&0),
+            self.opcodes.get(&op::JUMPI).unwrap_or(&0),
+            self.opcodes.get(&op::JUMPDEST).unwrap_or(&0),
+            self.backward
+        );
         print_counts("forks", &self.forks, |spec| format!("{spec:?}").to_lowercase());
         print_counts("tx kinds", &self.tx_kinds, ToString::to_string);
         print_counts("txs/case", &self.txs_per_case, ToString::to_string);
@@ -112,5 +156,39 @@ fn print_counts<K>(label: &str, counts: &HashMap<K, u64>, name: impl Fn(&K) -> S
     counts.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     for (key, count) in counts {
         println!("    {key}: {count}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuzzer::case::CaseAccount;
+
+    #[test]
+    fn coverage_skips_immediates_and_counts_back_edges() {
+        let case = EvmCase {
+            accounts: vec![CaseAccount {
+                address: TARGET,
+                code: [
+                    op::JUMPDEST,
+                    op::PUSH1,
+                    op::JUMP,
+                    op::PUSH1,
+                    0,
+                    op::JUMPI,
+                    op::DUPN,
+                    op::JUMP,
+                    op::PUSH2,
+                ]
+                .into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut coverage = Coverage::default();
+        coverage.record_case(&case);
+        assert_eq!(coverage.backward, 1);
+        assert_eq!(coverage.opcodes[&op::JUMPI], 1);
+        assert!(!coverage.opcodes.contains_key(&op::JUMP));
     }
 }

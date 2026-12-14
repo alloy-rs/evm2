@@ -337,7 +337,7 @@ mod tests {
         let mut evm2 = Evm2Backend::default();
         let mut revm = RevmBackend::default();
         for seed in 0..512 {
-            let case = generator.generate(&mut Gen::new(seed));
+            let case = generator.generate(&mut Gen::new(seed), 0);
             let expected = RevmBackend::default().run(case);
             assert_eq!(revm.run(case), expected, "revm seed {seed}");
             assert_eq!(Evm2Backend::default().run(case), expected, "fresh evm2 seed {seed}");
