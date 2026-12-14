@@ -1353,6 +1353,18 @@ fn moved_borrowed_inspector() -> ! {
     panic!("{MESSAGE}");
 }
 
+/// Aborts the process: an EVM was moved out of the host of a running interpreter frame, and the
+/// moved EVM still points at that frame, which is about to return. A panic would not do, since the
+/// moved EVM can outlive a caught unwind.
+#[cold]
+#[inline(never)]
+fn moved_running_evm() -> ! {
+    const MESSAGE: &str = "an EVM was moved out of the host of a running interpreter frame";
+    // A panic while another one unwinds aborts, also without `std`.
+    let _abort = core::mem::DropGuard::new((), |()| panic!("{MESSAGE}"));
+    panic!("{MESSAGE}");
+}
+
 struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     evm: &'guard mut Evm<'evm, T>,
     was_running: bool,
@@ -1361,8 +1373,17 @@ struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     /// The value of the enclosing refund counter to restore when the guard ends, also by
     /// unwinding.
     refund_on_exit: Option<i64>,
-    /// The frame to make current again when the guard ends, also by unwinding.
-    frame_on_exit: Option<Option<NonNull<Interpreter<'static, 'static, T>>>>,
+    /// The frame this guard entered and the frame to make current again when the guard ends,
+    /// also by unwinding.
+    frame_on_exit: Option<FrameOnExit<T>>,
+}
+
+/// The frames an [`ExecutionGuard`] that runs an interpreter frame switches between.
+struct FrameOnExit<T: EvmTypesHost> {
+    /// The frame the guard made current.
+    entered: NonNull<Interpreter<'static, 'static, T>>,
+    /// The frame that was current before it.
+    previous: Option<NonNull<Interpreter<'static, 'static, T>>>,
 }
 
 impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
@@ -1373,8 +1394,13 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
         if let Some(refund) = self.refund_on_exit {
             self.evm.enclosing_refund = refund;
         }
-        if let Some(frame) = self.frame_on_exit {
-            self.evm.current_frame = frame;
+        if let Some(FrameOnExit { entered, previous }) = self.frame_on_exit.take() {
+            // Frames below this one restore it when they return, so the EVM holds it unless code
+            // that got the host moved the EVM out, which then keeps pointing at this frame.
+            if self.evm.current_frame != Some(entered) {
+                moved_running_evm();
+            }
+            self.evm.current_frame = previous;
         }
     }
 }
@@ -2084,12 +2110,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         interp_ref.set_parent(guard.evm.current_frame);
         // The initialize hook can send messages, whose hooks must get this frame and not the
         // caller, whose memory the input slice points into.
-        let prev_frame = guard
-            .evm
-            .current_frame
-            .replace(NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>());
+        let entered = NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>();
+        let prev_frame = guard.evm.current_frame.replace(entered);
         // A hook can catch a panic of a message it sent, which must not leave this frame current.
-        guard.frame_on_exit = Some(prev_frame);
+        guard.frame_on_exit = Some(FrameOnExit { entered, previous: prev_frame });
         // Messages sent from the initialize hook must see the refunds of every frame below them.
         if guard.evm.active_inspector().is_some() {
             let enclosing_refund = guard.evm.enclosing_refund;
@@ -2121,8 +2145,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         } else {
             interp_ref.run(guard.evm)
         };
-        guard.evm.current_frame = prev_frame;
-        guard.evm.interpreter_pool.push(interp);
+        // The guard makes the caller's frame current again.
+        drop(guard);
+        self.interpreter_pool.push(interp);
         stop
     }
 
@@ -2205,15 +2230,20 @@ impl<T: EvmTypesHost> Evm<'_, T> {
     /// called the precompile's caller. Messages whose frames have not started yet or have returned
     /// are not listed, so inspector call and create hooks see the frames of the message's caller.
     ///
-    /// The iterator is empty while no frame runs, such as in a transaction handler around its
-    /// initial message or in a precompile that a transaction calls directly. A transaction
-    /// dispatched from inside a running one sees only its own frames.
+    /// Only frames that the EVM runs for a message are listed: a frame run directly with
+    /// [`Interpreter::run`] or [`Interpreter::run_inspect`] is not, and its instructions see the
+    /// frames of the message that runs it, if any. The iterator is empty while no frame runs, such
+    /// as in a transaction handler around its initial message or in a precompile that a
+    /// transaction calls directly. A transaction dispatched from inside a running one sees only its
+    /// own frames.
     #[inline]
     pub fn frames(&self) -> impl Iterator<Item = &Message<T>> + '_ {
         let mut next = self.current_frame;
         core::iter::from_fn(move || {
             // SAFETY: Every frame below the running one is suspended on this call stack, and the
-            // borrow of the EVM keeps the running frame from sending a message or returning.
+            // borrow of the EVM keeps the running frame from sending a message or returning. An
+            // EVM moved out of a frame's host aborts the process before that frame returns, so a
+            // moved EVM never points at a returned frame.
             let frame = unsafe { next?.as_ref() };
             next = frame.parent();
             Some(frame.message())
@@ -3503,6 +3533,65 @@ mod tests {
         let stderr = std::string::String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "the moved EVM was not caught: {stderr}");
         assert!(stderr.contains("was moved out of `Evm::transact_with_inspector`"), "{stderr}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(output.status.signal(), Some(6), "expected an abort: {stderr}");
+        }
+    }
+
+    /// Runs a frame whose inspector moves the EVM out of the host and leaks it, so the moved EVM
+    /// keeps pointing at the frame after it returns.
+    fn move_evm_out_of_running_frame() {
+        struct MovingInspector;
+
+        impl Inspector<BaseEvmTypes> for MovingInspector {
+            fn log(&mut self, _log: &Log, host: &mut Evm<'_, BaseEvmTypes>) {
+                core::mem::forget(core::mem::replace(host, lifecycle_evm()));
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_inspector(MovingInspector);
+        let mut message = MessageExt {
+            gas_limit: 100_000,
+            code: legacy_bytecode([op::PUSH0, op::PUSH0, op::LOG0, op::STOP]),
+            ..Default::default()
+        };
+        let _ = Host::execute_message(&mut evm, &mut message);
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    #[cfg_attr(miri, ignore = "spawns a process")]
+    fn moving_evm_out_of_running_frame_aborts() {
+        const CHILD: &str = "EVM2_TEST_MOVE_EVM_OUT_OF_RUNNING_FRAME";
+        if std::env::var_os(CHILD).is_some() {
+            move_evm_out_of_running_frame();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "evm::tests::moving_evm_out_of_running_frame_aborts",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = std::string::String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "the moved EVM was not caught: {stderr}");
+        assert!(
+            stderr.contains("an EVM was moved out of the host of a running interpreter frame"),
+            "{stderr}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
