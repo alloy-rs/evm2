@@ -923,7 +923,12 @@ fn load_acc_and_calc_gas<T: EvmTypesHost>(
         if delegated_account.is_cold {
             cost += additional_cold_cost;
         }
-        code = delegated_account.code;
+        // The access above is charged either way: only the code that runs changes.
+        code = if ecx.host().delegation_resolves_to_empty_code(&delegated_address) {
+            Bytecode::default()
+        } else {
+            delegated_account.code
+        };
         code_address = delegated_address;
     }
     let features = ecx.version().features;
