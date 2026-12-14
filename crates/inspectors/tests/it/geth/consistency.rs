@@ -97,5 +97,5 @@ fn flat_call_runtime_oog_root_matches_mux() {
     let root = &standalone[0];
     assert_eq!(root["action"]["from"], json!(caller));
     assert_eq!(root["action"]["to"], json!(recipient));
-    assert_eq!(root["error"], "Out of gas");
+    assert_eq!(root["error"], "out of gas");
 }

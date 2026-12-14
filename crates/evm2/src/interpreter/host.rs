@@ -223,6 +223,31 @@ pub trait Host<T: EvmTypesHost> {
         target: &Address,
         skip_cold_load: bool,
     ) -> Result<SelfDestructResult, HostError>;
+
+    /// Marks whether an inspector hook that the interpreter called holds the host, and returns the
+    /// previous mark.
+    ///
+    /// Not public API: only the interpreter calls it, when a hook takes the host from a frame and
+    /// after the hook returns or unwinds.
+    #[doc(hidden)]
+    #[inline]
+    fn replace_inspector_hook_running(
+        &mut self,
+        _running: bool,
+        _: super::private::HookToken,
+    ) -> bool {
+        false
+    }
+
+    /// Tells whether an EIP-7702 delegation to `target` resolves to empty code.
+    ///
+    /// The call opcodes and the transaction's top-level call ask this after charging the access
+    /// of the delegation target, and run empty code when it returns `true`. The default returns
+    /// `false`. [`Evm`](crate::Evm) forwards to
+    /// [`EvmTypesHost::delegation_resolves_to_empty_code`](crate::EvmTypesHost::delegation_resolves_to_empty_code).
+    fn delegation_resolves_to_empty_code(&self, _target: &Address) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

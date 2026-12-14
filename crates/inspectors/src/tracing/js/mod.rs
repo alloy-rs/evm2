@@ -184,7 +184,8 @@ impl LegacyCallHooks {
 #[derive(Debug, Default)]
 struct PendingStep {
     snapshot: alloc::boxed::Box<StepSnapshot>,
-    gas_spent_before: u64,
+    /// The remaining gas plus spilled state gas when the step started.
+    gas_before: u64,
     frame_refund: i64,
     instruction: FaultStep,
     pre_op: Option<bindings::PreOp>,
@@ -324,19 +325,8 @@ impl JsInspector {
         let JsTracerObject { obj, result_fn, fault_fn, enter_fn, exit_fn, step_fn } =
             JsTracerObject::evaluate(&script, &config, &mut ctx)?;
 
-        let reusable_step_log =
-            ReusableStepLog::new(&mut ctx).map_err(JsInspectorError::EvalCode)?;
-        let reusable_call_frame = enter_fn
-            .as_ref()
-            .map(|_| ReusableCallFrame::new(&mut ctx))
-            .transpose()
-            .map_err(JsInspectorError::EvalCode)?;
-        let reusable_frame_result = exit_fn
-            .as_ref()
-            .map(|_| ReusableFrameResult::new(&mut ctx))
-            .transpose()
-            .map_err(JsInspectorError::EvalCode)?;
-        let reusable_db = ReusableEvmDb::new(&mut ctx).map_err(JsInspectorError::EvalCode)?;
+        let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
+            reusables(&mut ctx, enter_fn.is_some(), exit_fn.is_some())?;
 
         Ok(Self {
             ctx,
@@ -398,19 +388,8 @@ impl JsInspector {
         // Callback objects are mutable JS objects: replacing their Rust state does not remove
         // user-defined properties or restore overwritten methods. Rebuild them once per
         // transaction, while retaining the parsed script and reusing wrappers within a transaction.
-        let reusable_step_log =
-            ReusableStepLog::new(&mut self.ctx).map_err(JsInspectorError::EvalCode)?;
-        let reusable_call_frame = enter_fn
-            .as_ref()
-            .map(|_| ReusableCallFrame::new(&mut self.ctx))
-            .transpose()
-            .map_err(JsInspectorError::EvalCode)?;
-        let reusable_frame_result = exit_fn
-            .as_ref()
-            .map(|_| ReusableFrameResult::new(&mut self.ctx))
-            .transpose()
-            .map_err(JsInspectorError::EvalCode)?;
-        let reusable_db = ReusableEvmDb::new(&mut self.ctx).map_err(JsInspectorError::EvalCode)?;
+        let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
+            reusables(&mut self.ctx, enter_fn.is_some(), exit_fn.is_some())?;
 
         self.reusable_step_log = reusable_step_log;
         self.reusable_call_frame = reusable_call_frame;
@@ -469,7 +448,8 @@ impl JsInspector {
     ) -> Result<serde_json::Value, JsInspectorError> {
         let flat = self.legacy_hooks.as_ref().is_some_and(|hooks| hooks.deep);
         let result = self.result_inner(res, tx, block, db, flat)?;
-        let result = to_serde_value(result, &mut self.ctx)?;
+        let result = to_serde_value(result, &mut self.ctx)
+            .map_err(|err| with_message_suffix(err, "", &mut self.ctx))?;
         self.ensure_not_interrupted()?;
         if flat {
             return Ok(LegacyCallHooks::expand_json(result)?);
@@ -544,7 +524,9 @@ impl JsInspector {
             transaction_ctx: self.transaction_context,
             error,
         };
-        let ctx = ctx.into_js_object(&mut self.ctx)?;
+        let ctx = ctx
+            .into_js_object(&mut self.ctx)
+            .map_err(|err| with_message_suffix(err, "", &mut self.ctx))?;
         let deep_result = if self.legacy_hooks.as_ref().is_some_and(|hooks| hooks.deep) {
             Some(
                 self.ctx
@@ -564,7 +546,7 @@ impl JsInspector {
             }
         });
         self.ensure_not_interrupted()?;
-        Ok(result?)
+        Ok(result.map_err(|err| with_message_suffix(err, "", &mut self.ctx))?)
     }
 
     fn emit_selfdestruct(&mut self, contract: &Address, target: &Address, value: &U256) {
@@ -854,7 +836,9 @@ impl JsInspector {
         let cost = if error.is_some() && interp.result().is_err_and(InstrStop::is_halt) {
             0
         } else {
-            interp.gas().spent().saturating_sub(pending.gas_spent_before)
+            // The gas the step took, state gas that spilled past the reservoir aside, as the
+            // struct logger counts it.
+            pending.gas_before.saturating_sub(interp.gas().remaining_excluding_state_spill())
         };
         let info = StepInfo {
             cost,
@@ -927,7 +911,7 @@ impl JsInspector {
         if let Some(pending) = self.pending_steps.get_mut(index)
             && core::mem::take(&mut pending.active)
         {
-            pending.gas_spent_before = pending.gas_spent_before.saturating_add(forwarded);
+            pending.gas_before = pending.gas_before.saturating_sub(forwarded);
             self.invoke_step_hook(interp, false, None);
         }
     }
@@ -949,7 +933,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             self.pending_steps.resize_with(index + 1, PendingStep::default);
         }
         let pending = &mut self.pending_steps[index];
-        pending.gas_spent_before = interp.gas().spent();
+        pending.gas_before = interp.gas().remaining_excluding_state_spill();
         pending.frame_refund = interp.gas().refunded();
         pending.instruction = FaultStep {
             pc: interp.pc() as u64,
@@ -1256,30 +1240,35 @@ impl JsTracerObject {
         config: &serde_json::Value,
         ctx: &mut Context,
     ) -> Result<Self, JsInspectorError> {
-        let obj = script.evaluate(ctx).map_err(JsInspectorError::EvalCode)?;
+        let obj = script
+            .evaluate(ctx)
+            .map_err(|err| JsInspectorError::EvalCode(with_message_suffix(err, "", ctx)))?;
         let obj = obj.as_object().ok_or(JsInspectorError::ExpectedJsObject)?;
+
+        // Tracer getters can throw.
+        let get = |name, ctx: &mut Context| {
+            obj.get(name, ctx).map_err(|err| with_message_suffix(err, "", ctx))
+        };
 
         // ensure all the fields are callables, if present
 
-        let result_fn = obj
-            .get(js_string!("result"), ctx)?
+        let result_fn = get(js_string!("result"), ctx)?
             .as_object()
             .ok_or(JsInspectorError::ResultFunctionMissing)?;
         if !result_fn.is_callable() {
             return Err(JsInspectorError::ResultFunctionMissing);
         }
 
-        let fault_fn = obj
-            .get(js_string!("fault"), ctx)?
+        let fault_fn = get(js_string!("fault"), ctx)?
             .as_object()
             .ok_or(JsInspectorError::FaultFunctionMissing)?;
         if !fault_fn.is_callable() {
             return Err(JsInspectorError::FaultFunctionMissing);
         }
 
-        let enter_fn = obj.get(js_string!("enter"), ctx)?.as_object().filter(|o| o.is_callable());
-        let exit_fn = obj.get(js_string!("exit"), ctx)?.as_object().filter(|o| o.is_callable());
-        let step_fn = obj.get(js_string!("step"), ctx)?.as_object().filter(|o| o.is_callable());
+        let enter_fn = get(js_string!("enter"), ctx)?.as_object().filter(|o| o.is_callable());
+        let exit_fn = get(js_string!("exit"), ctx)?.as_object().filter(|o| o.is_callable());
+        let step_fn = get(js_string!("step"), ctx)?.as_object().filter(|o| o.is_callable());
 
         if enter_fn.is_some() != exit_fn.is_some() {
             return Err(JsInspectorError::EnterExitMismatch);
@@ -1287,20 +1276,42 @@ impl JsTracerObject {
 
         // Like geth, `setup` receives the config as a JSON string, `{}` if there is none, and a
         // non-callable `setup` is ignored.
-        if let Some(setup_fn) = obj.get(js_string!("setup"), ctx)?.as_object()
+        if let Some(setup_fn) = get(js_string!("setup"), ctx)?.as_object()
             && setup_fn.is_callable()
         {
             let config = match config {
                 serde_json::Value::Null => js_string!("{}"),
                 config => js_string!(config.to_string()),
             };
-            setup_fn
-                .call(&(obj.clone().into()), &[config.into()], ctx)
-                .map_err(JsInspectorError::SetupCallFailed)?;
+            setup_fn.call(&(obj.clone().into()), &[config.into()], ctx).map_err(|err| {
+                JsInspectorError::SetupCallFailed(with_message_suffix(err, "", ctx))
+            })?;
         }
 
         Ok(Self { obj, result_fn, fault_fn, enter_fn, exit_fn, step_fn })
     }
+}
+
+/// Creates the callback objects of a tracer.
+///
+/// Setting their properties walks the prototype chain, so tracer code can make it throw.
+fn reusables(
+    ctx: &mut Context,
+    has_enter: bool,
+    has_exit: bool,
+) -> Result<
+    (ReusableStepLog, Option<ReusableCallFrame>, Option<ReusableFrameResult>, ReusableEvmDb),
+    JsInspectorError,
+> {
+    let mut create = || {
+        Ok::<_, JsError>((
+            ReusableStepLog::new(ctx)?,
+            has_enter.then(|| ReusableCallFrame::new(ctx)).transpose()?,
+            has_exit.then(|| ReusableFrameResult::new(ctx)).transpose()?,
+            ReusableEvmDb::new(ctx)?,
+        ))
+    };
+    create().map_err(|err| JsInspectorError::EvalCode(with_message_suffix(err, "", ctx)))
 }
 
 /// Represents an active call
@@ -1445,7 +1456,7 @@ mod tests {
     use alloc::{string::ToString, vec, vec::Vec};
     use alloy_consensus::{TxEip1559, TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, B256, Bytes, TxKind, U256, bytes, hex};
-    use boa_engine::error::{EngineError, RuntimeLimitError};
+    use boa_engine::error::RuntimeLimitError;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles, SpecId, Version,
         bytecode::Bytecode,
@@ -2449,10 +2460,10 @@ mod tests {
                     let JsInspectorError::SetupCallFailed(error) = error else {
                         panic!("unexpected error: {error}");
                     };
-                    assert!(matches!(
-                        error.as_engine(),
-                        Some(EngineError::RuntimeLimit(RuntimeLimitError::Recursion))
-                    ));
+                    assert_eq!(
+                        error.as_native().unwrap().message(),
+                        RuntimeLimitError::Recursion.to_string()
+                    );
                 }
             })
             .unwrap()
@@ -2576,5 +2587,87 @@ mod tests {
         let expected = err.try_native(&mut ctx).unwrap().with_message("boom suffix");
         let actual = with_message_suffix(err, " suffix", &mut ctx);
         assert_eq!(actual.as_native().unwrap(), &expected);
+    }
+
+    const SELF_REFERENCING_ERROR: &str = "const e = new Error(); e.message = e; throw e;";
+
+    #[test]
+    fn result_error_is_printable() {
+        let code = format!(
+            "{{ fault: function() {{}}, result: function() {{ {SELF_REFERENCING_ERROR} }} }}"
+        );
+        let err = try_run_trace(&code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (unknown at :1:57)");
+    }
+
+    #[test]
+    fn setup_error_is_printable() {
+        let code = format!(
+            "{{ setup: function() {{ {SELF_REFERENCING_ERROR} }}, fault: function() {{}}, result: function() {{}} }}"
+        );
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "failed to call setup(): Error (unknown at :1:34)");
+    }
+
+    #[test]
+    fn script_error_is_printable() {
+        let code = format!("(function() {{ {SELF_REFERENCING_ERROR} }})()");
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "failed to evaluate JS code: Error (unknown at :1:65)");
+    }
+
+    #[test]
+    fn getter_error_is_printable() {
+        let code =
+            format!("{{ get result() {{ {SELF_REFERENCING_ERROR} }}, fault: function() {{}} }}");
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "Error (unknown at :1:29)");
+    }
+
+    #[test]
+    fn callback_object_error_is_printable() {
+        let code = format!(
+            "{{ setup: function() {{ Object.defineProperty(Object.prototype, 'op', {{ set() {{ {SELF_REFERENCING_ERROR} }} }}); }}, fault: function() {{}}, result: function() {{}} }}"
+        );
+        let err = JsInspector::new(code, serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), "failed to evaluate JS code: Error (unknown at :1:90)");
+    }
+
+    #[test]
+    fn context_object_error_is_printable() {
+        let code = format!(
+            "{{ step: function() {{ Object.defineProperty(Object.prototype, 'gas', {{ configurable: true, set() {{ {SELF_REFERENCING_ERROR} }} }}); }}, fault: function() {{}}, result: function() {{}} }}"
+        );
+        let err = try_run_trace(&code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (unknown at :1:110)");
+    }
+
+    #[test]
+    fn deep_result_json_is_bounded() {
+        let deep = "var o = {}; for (var i = 0; i < 100000; i++) { o = {a: o}; }";
+        for body in [
+            "return o;",
+            "var s = JSON.stringify; JSON.stringify = function(v) { return s(v); }; return o;",
+            "JSON.stringify = function() { throw 1; }; return o;",
+            "JSON.isRawJSON = function() { return true; }; return o;",
+        ] {
+            let code =
+                format!("{{ fault: function() {{}}, result: function() {{ {deep} {body} }} }}");
+            let err = try_run_trace(&code, None, true).unwrap_err().to_string();
+            assert!(
+                err.starts_with("RangeError: result exceeds maximum depth of 127 "),
+                "{body}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn result_conversion_error_is_printable() {
+        // Boa formats an error by recursing into its `message`.
+        let code = "{ fault: function() {}, result: function() { return { \
+                    get x() { const err = new Error(); err.message = err; throw err; } \
+                    }; } }";
+        let err = try_run_trace(code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (native)");
     }
 }

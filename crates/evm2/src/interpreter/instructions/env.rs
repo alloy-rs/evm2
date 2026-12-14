@@ -39,7 +39,10 @@ fn copy_data(
     if len != 0 {
         let memory_offset = memory_offset.to_usize()?;
         memory.resize_evm(gas, gas_params, memory_offset, len)?;
-        memory.set_data(memory_offset, data_offset.to_usize_saturated(), len, data);
+        // SAFETY: `resize_evm` succeeded for this range.
+        unsafe {
+            memory.set_data_unchecked(memory_offset, data_offset.to_usize_saturated(), len, data)
+        };
     }
     Ok(())
 }

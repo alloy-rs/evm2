@@ -281,6 +281,30 @@ impl Account {
             storage: &self.storage,
         }
     }
+
+    /// See [`AccountHandle::is_empty_for_new_account_gas`].
+    #[inline]
+    pub(crate) fn is_empty_for_new_account_gas(&self, features: EvmFeatures) -> bool {
+        if features.contains(EvmFeatures::EIP161) {
+            return self.present.as_ref().is_none_or(AccountInfo::is_empty);
+        }
+        self.present.is_none() && !self.flags.contains(AccountFlags::TOUCHED)
+    }
+
+    /// Returns the account's bytecode when loading it needs no database read: empty when the
+    /// account is absent or has the empty code hash, otherwise the bytecode cached in the overlay.
+    #[inline]
+    pub(crate) fn cached_code(&self) -> Option<Bytecode> {
+        let Some(account) = self.present.as_ref() else {
+            return Some(Bytecode::default());
+        };
+        if account.is_empty_code_hash() {
+            return Some(Bytecode::default());
+        }
+        let code = account.code.as_ref().filter(|code| !code.is_empty())?.clone();
+        code.seed_hash(account.code_hash);
+        Some(code)
+    }
 }
 
 /// A mutable, journaled handle to an account loaded into the transaction overlay.
@@ -466,30 +490,24 @@ impl<'a, 'db> AccountHandle<'a, 'db> {
     /// account counts as empty.
     #[inline]
     pub fn is_empty_for_new_account_gas(&self, features: EvmFeatures) -> bool {
-        if features.contains(EvmFeatures::EIP161) {
-            return self.tracked.present.as_ref().is_none_or(AccountInfo::is_empty);
-        }
-        self.tracked.present.is_none() && !self.is_touched()
+        self.tracked.is_empty_for_new_account_gas(features)
     }
 
-    /// Loads the account's bytecode, reading it from the backing database by code hash when it is
-    /// not already cached in the overlay.
+    /// Loads the account's bytecode, reading it from the backing database by code hash and caching
+    /// it in the overlay when it is not already cached there.
     ///
     /// Returns empty bytecode when the account is absent or has the empty code hash.
     #[inline]
     pub fn load_code(&mut self) -> DbResult<Bytecode> {
-        let Some(account) = self.tracked.present.as_ref() else {
-            return Ok(Bytecode::default());
-        };
-        if account.is_empty_code_hash() {
-            return Ok(Bytecode::default());
+        if let Some(code) = self.tracked.cached_code() {
+            return Ok(code);
         }
-        let code_hash = account.code_hash;
-        let code = match account.code.as_ref() {
-            Some(code) if !code.is_empty() => code.clone(),
-            _ => self.inner.database.get_code_by_hash(&code_hash)?,
+        let Some(account) = self.tracked.present.as_mut() else {
+            unreachable!("absent accounts have cached empty code");
         };
-        code.seed_hash(code_hash);
+        let code = self.inner.database.get_code_by_hash(&account.code_hash)?;
+        code.seed_hash(account.code_hash);
+        account.code = Some(code.clone());
         Ok(code)
     }
 

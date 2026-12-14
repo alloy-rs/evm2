@@ -1,5 +1,6 @@
 use crate::{
-    BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Inspector, Precompiles, SpecId, Version,
+    BaseEvmConfigSelector, BaseEvmTypes, Evm, EvmFeatures, EvmTypes, EvmTypesHost, ExecutionConfig,
+    Inspector, Precompiles, SpecId, Version,
     bytecode::Bytecode,
     env::BlockEnvExt,
     ethereum::{
@@ -7,8 +8,8 @@ use crate::{
         eip7702::{AuthRefunds, Eip7702Authorization, RuntimeAuthCharges, apply_auth_list},
         ethereum_tx_registry, prepare_initial_frame,
     },
-    evm::{AccountInfo, InMemoryDB, SYSTEM_ADDRESS},
-    interpreter::{GasTracker, Host, InstrStop, MessageExt, Word, op},
+    evm::{AccountInfo, InMemoryDB, SYSTEM_ADDRESS, precompile::NoPrecompiles},
+    interpreter::{GasTracker, Host, InstrStop, MessageExt, Word, gas::WARM_STORAGE_READ_COST, op},
     registry::TxRegistry,
     test_utils::{legacy_bytecode, push, push_address, push_all, return_top_word},
     version::GasId,
@@ -789,4 +790,141 @@ fn apply_auth_list_accepts_custom_filtered_authorizations() {
     // Only the existing, applied authority is refunded.
     let per_auth = evm.version().gas_params.get(GasId::TxEip7702AuthRefund);
     assert_eq!(refunds.execution_refund, per_auth);
+}
+
+/// Types whose EVM extension decides whether every EIP-7702 delegation resolves to empty code.
+struct EmptyDelegationTypes;
+
+impl EvmTypesHost for EmptyDelegationTypes {
+    type ConfigSelector = BaseEvmConfigSelector;
+    type SpecId = SpecId;
+    type Tx = TxEnvelope;
+    type EvmExt = bool;
+    type MessageExt = ();
+    type MessageResultExt = ();
+    type TxEnvExt = ();
+    type TxResultExt = ();
+    type BlockEnvExt = ();
+    type Host<'a> = Evm<'a, Self>;
+
+    fn delegation_resolves_to_empty_code(evm: &Evm<'_, Self>, _target: &Address) -> bool {
+        *evm.ext()
+    }
+}
+
+const DELEGATION_CALLER: Address = Address::repeat_byte(0xca);
+const DELEGATED_EOA: Address = Address::repeat_byte(0xe0);
+const EMPTY_ACCOUNT: Address = Address::repeat_byte(0xe1);
+const DELEGATE: Address = Address::repeat_byte(0xde);
+const CALL_WRAPPER: Address = Address::repeat_byte(0xc1);
+const EMPTY_CALL_WRAPPER: Address = Address::repeat_byte(0xc2);
+
+/// Runs a call to `to` that has no value and no input, and returns its result and whether the
+/// delegate's code ran, which it shows by storing 1 in slot 1 of the account whose storage it
+/// uses.
+fn run_delegation_call<T>(
+    spec: SpecId,
+    resolves_to_empty: T::EvmExt,
+    to: Address,
+) -> (crate::TxResult<T>, bool)
+where
+    T: EvmTypes<SpecId = SpecId, Tx = TxEnvelope, BlockEnvExt = ()>,
+{
+    // Stores 1 in slot 1 of the account it runs for.
+    let delegate_code = [op::PUSH1, 1, op::PUSH1, 1, op::SSTORE, op::STOP];
+    // Calls `target` with all the gas and stores the call's success in slot 2.
+    let wrapper = |target: Address| {
+        let mut code = Vec::new();
+        push_all(&mut code, [0, 0, 0, 0, 0]);
+        push_address(&mut code, &target);
+        code.extend([op::GAS, op::CALL, op::PUSH1, 2, op::SSTORE, op::STOP]);
+        legacy_bytecode(code)
+    };
+    let mut database = InMemoryDB::default();
+    database.insert_account_info(
+        &DELEGATION_CALLER,
+        AccountInfo { balance: U256::from(u64::MAX), ..Default::default() },
+    );
+    database.insert_account_info(
+        &DELEGATED_EOA,
+        AccountInfo::default().with_nonce(1).with_code(Bytecode::new_eip7702(DELEGATE)),
+    );
+    database.insert_account_info(&EMPTY_ACCOUNT, AccountInfo::default().with_nonce(1));
+    database.insert_account_info(
+        &DELEGATE,
+        AccountInfo::default().with_code(legacy_bytecode(delegate_code)),
+    );
+    database.insert_account_info(
+        &CALL_WRAPPER,
+        AccountInfo::default().with_nonce(1).with_code(wrapper(DELEGATED_EOA)),
+    );
+    database.insert_account_info(
+        &EMPTY_CALL_WRAPPER,
+        AccountInfo::default().with_nonce(1).with_code(wrapper(EMPTY_ACCOUNT)),
+    );
+    let mut evm = Evm::<T>::new_with_ext(
+        spec,
+        Default::default(),
+        ethereum_tx_registry(spec),
+        database,
+        NoPrecompiles::default(),
+        resolves_to_empty,
+    );
+    let tx = Recovered::new_unchecked(
+        TxEnvelope::Legacy(TxLegacy {
+            gas_limit: 1_000_000,
+            to: TxKind::Call(to),
+            ..Default::default()
+        }),
+        DELEGATION_CALLER,
+    );
+    let result = evm.transact(&tx).unwrap().commit();
+    // The delegate's code stores for the account that is called, the wrapper's call for itself.
+    let store_account = if to == CALL_WRAPPER { DELEGATED_EOA } else { to };
+    let ran = evm.state.storage_slot(&store_account, Word::ONE).unwrap().current() == Word::ONE;
+    (result, ran)
+}
+
+#[rstest::rstest]
+fn delegation_runs_the_delegate_code_by_default(
+    #[values(SpecId::PRAGUE, SpecId::AMSTERDAM)] spec: SpecId,
+    #[values(DELEGATED_EOA, CALL_WRAPPER)] to: Address,
+) {
+    let (result, ran) = run_delegation_call::<EmptyDelegationTypes>(spec, false, to);
+    assert!(result.status);
+    assert!(ran);
+
+    let (base, base_ran) = run_delegation_call::<BaseEvmTypes>(spec, (), to);
+    assert!(base_ran);
+    assert_eq!(base.total_gas_spent, result.total_gas_spent);
+}
+
+#[rstest::rstest]
+fn delegation_resolving_to_empty_code_runs_no_code(
+    #[values(SpecId::PRAGUE, SpecId::AMSTERDAM)] spec: SpecId,
+) {
+    // A top-level call to the delegated account is a no-op like a call to an empty account, plus
+    // the delegation access from Amsterdam on (EIP-2780).
+    let (direct, ran) = run_delegation_call::<EmptyDelegationTypes>(spec, true, DELEGATED_EOA);
+    assert!(direct.status);
+    assert!(!ran);
+    let (empty, _) = run_delegation_call::<EmptyDelegationTypes>(spec, true, EMPTY_ACCOUNT);
+    let version = Version::base(spec);
+    let delegation_access = if version.features.contains(EvmFeatures::EIP2780) {
+        u64::from(WARM_STORAGE_READ_COST) + version.gas_params.cold_account_additional_cost()
+    } else {
+        0
+    };
+    assert_eq!(direct.total_gas_spent, empty.total_gas_spent + delegation_access);
+
+    // A CALL to it from a contract succeeds as a no-op too, and costs the delegation access (warm
+    // read plus the cold delegate) on top of a call to an empty account.
+    let (call, ran) = run_delegation_call::<EmptyDelegationTypes>(spec, true, CALL_WRAPPER);
+    assert!(call.status);
+    assert!(!ran);
+    let (empty_call, _) =
+        run_delegation_call::<EmptyDelegationTypes>(spec, true, EMPTY_CALL_WRAPPER);
+    let access =
+        u64::from(WARM_STORAGE_READ_COST) + version.gas_params.cold_account_additional_cost();
+    assert_eq!(call.total_gas_spent, empty_call.total_gas_spent + access);
 }

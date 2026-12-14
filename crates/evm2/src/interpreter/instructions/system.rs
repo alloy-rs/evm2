@@ -108,7 +108,12 @@ fn load_acc_and_calc_gas<T: EvmTypesHost, H: Host<T> + ?Sized>(
         if delegated_account.is_cold {
             cost += additional_cold_cost;
         }
-        code = delegated_account.code;
+        // The access above is charged either way: only the code that runs changes.
+        code = if host.delegation_resolves_to_empty_code(&delegated_address) {
+            Bytecode::default()
+        } else {
+            delegated_account.code
+        };
         code_address = delegated_address;
     }
     let mut new_account_state_gas = 0;
@@ -328,10 +333,7 @@ pub fn call_with<T: EvmTypesHost>(
     merge_call_gas(gas.tracker_mut(), &result, new_account_state_gas)?;
     after(gas, state, &message, &result)?;
     let copy_len = min(return_memory_range.len(), result.output.len());
-    unsafe {
-        let output = result.output.get_unchecked(..copy_len);
-        state.memory().set_unchecked(return_memory_range.start, output);
-    }
+    state.memory().set(return_memory_range.start, &result.output[..copy_len]);
     state.swap_return_data(&mut result.output);
     stack.push_u64(result.is_success() as u64)?;
     // A stop a hook set.
@@ -420,6 +422,49 @@ pub fn create_with<T: EvmTypesHost>(
         &MessageResult<T>,
     ) -> Result,
 ) -> Result {
+    let mut message = Message::<T>::default();
+    let Some(charged_create_state_gas) =
+        prepare_create(stack.reborrow(), gas, state, is_create2, &mut message)?
+    else {
+        return Ok(());
+    };
+    before(gas, state, &mut message)?;
+    let mut result =
+        state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
+    if result.stop.is_fatal() {
+        return Err(result.stop);
+    }
+    gas.merge_child_gas(result.gas, result.stop);
+
+    // EIP-8037: when the opcode charged the conditional `create_state_gas`
+    // and the create then fails to deploy (revert, halt, or an early-fail leaving
+    // `created_address == None` — depth, out-of-funds, nonce overflow), no new account leaf is
+    // created, so refund the charge to the reservoir via `refill_reservoir` (matching 0→x→0 storage
+    // restoration). A successful deployment keeps the charge; an alive target was never charged.
+    let create_failed = result.created_address.is_none() || !result.is_success();
+    if charged_create_state_gas && create_failed {
+        gas.refill_reservoir(state.gas_params().create_state_gas());
+    }
+    after(gas, state, &message, &result)?;
+    // EIP-211 exposes CREATE failure data only for REVERT; other failures clear returndata.
+    if result.stop.is_revert() {
+        state.swap_return_data(&mut result.output);
+    } else {
+        state.clear_return_data();
+    }
+    stack.push(result.created_address_for_parent())?;
+    // A stop a hook set.
+    state.result()
+}
+
+#[inline(never)]
+fn prepare_create<T: EvmTypesHost>(
+    mut stack: StackMut<'_>,
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, T>,
+    is_create2: bool,
+    message: &mut Message<T>,
+) -> Result<Option<bool>> {
     require_non_staticcall(state)?;
 
     let [value, offset, len] = stack.popn::<3>()?;
@@ -485,7 +530,7 @@ pub fn create_with<T: EvmTypesHost>(
         {
             state.clear_return_data();
             stack.push_u64(0)?;
-            return Ok(());
+            return Ok(None);
         }
 
         // The destination is loaded here and made warm. Balance, nonce, and depth pre-access
@@ -507,7 +552,7 @@ pub fn create_with<T: EvmTypesHost>(
     };
     gas.spend(gas_limit)?;
 
-    let mut message = MessageExt {
+    *message = MessageExt {
         kind,
         depth,
         gas_limit,
@@ -525,33 +570,7 @@ pub fn create_with<T: EvmTypesHost>(
         ext: T::MessageExt::default(),
         _non_exhaustive: (),
     };
-    before(gas, state, &mut message)?;
-    let mut result =
-        state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
-    if result.stop.is_fatal() {
-        return Err(result.stop);
-    }
-    gas.merge_child_gas(result.gas, result.stop);
-
-    // EIP-8037: when the opcode charged the conditional `create_state_gas`
-    // and the create then fails to deploy (revert, halt, or an early-fail leaving
-    // `created_address == None` — depth, out-of-funds, nonce overflow), no new account leaf is
-    // created, so refund the charge to the reservoir via `refill_reservoir` (matching 0→x→0 storage
-    // restoration). A successful deployment keeps the charge; an alive target was never charged.
-    let create_failed = result.created_address.is_none() || !result.is_success();
-    if charged_create_state_gas && create_failed {
-        gas.refill_reservoir(state.gas_params().create_state_gas());
-    }
-    after(gas, state, &message, &result)?;
-    // EIP-211 exposes CREATE failure data only for REVERT; other failures clear returndata.
-    if result.stop.is_revert() {
-        state.swap_return_data(&mut result.output);
-    } else {
-        state.clear_return_data();
-    }
-    stack.push(result.created_address_for_parent())?;
-    // A stop a hook set.
-    state.result()
+    Ok(Some(charged_create_state_gas))
 }
 
 #[instruction(dynamic_gas)]

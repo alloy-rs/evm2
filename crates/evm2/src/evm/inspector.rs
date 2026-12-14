@@ -106,6 +106,9 @@ impl Default for InspectorConfig {
 }
 
 /// EVM execution inspector.
+///
+/// Messages that a hook sends through its host run uninspected: the hook holds the inspector, so
+/// their hooks cannot run on it.
 #[auto_impl(&mut, Box)]
 pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
     /// Called after a frame interpreter has been initialized.
@@ -144,6 +147,14 @@ pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         let _ = log;
         let _ = host;
+    }
+
+    /// Called after a transaction handler returns successfully, including a transaction whose
+    /// execution reverted. `count` is the surviving transaction log count after handler-level
+    /// rollbacks, even when receipt log collection is disabled.
+    #[inline]
+    fn logs_end(&mut self, count: usize) {
+        let _ = count;
     }
 
     /// Called before a call message executes.
@@ -289,6 +300,12 @@ impl<T: EvmTypesHost, L: Inspector<T>, R: Inspector<T>> Inspector<T> for (L, R) 
     }
 
     #[inline]
+    fn logs_end(&mut self, count: usize) {
+        self.0.logs_end(count);
+        self.1.logs_end(count);
+    }
+
+    #[inline]
     fn call(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
@@ -378,6 +395,13 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for Option<I> {
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         if let Some(inspector) = self {
             inspector.log(log, host);
+        }
+    }
+
+    #[inline]
+    fn logs_end(&mut self, count: usize) {
+        if let Some(inspector) = self {
+            inspector.logs_end(count);
         }
     }
 
@@ -1912,6 +1936,38 @@ mod tests {
     }
 
     #[test]
+    fn step_hook_clearing_memory_zeroes_paid_memory_on_the_next_access() {
+        struct ClearMemory;
+
+        impl Inspector<BaseEvmTypes> for ClearMemory {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                if interp.opcode() == op::MLOAD {
+                    interp.memory_mut().clear();
+                }
+            }
+        }
+
+        let code = vec![
+            op::PUSH1,
+            0xaa,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH0,
+            op::MLOAD,
+            op::PUSH0,
+            op::MSTORE,
+            op::MSIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        let (result, _, _) =
+            run_evm_with_inspector(code, &MessageExt::default(), 100_000, ClearMemory);
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(result.output[..], [0; 32]);
+    }
+
+    #[test]
     fn call_hook_overwriting_caller_memory_changes_child_input() {
         struct OverwriteCallerMemory;
 
@@ -2417,6 +2473,70 @@ mod tests {
             let inspector = evm.clear_inspector_as::<FailingPcInspector>().unwrap();
             assert_eq!(result.stop, InstrStop::InvalidFEOpcode, "{steps:?}");
             assert_eq!(inspector.step_ends.last(), Some(&(2, op::STOP, 0)), "{steps:?}");
+        }
+    }
+
+    #[derive(Default)]
+    struct StackInspector {
+        steps: OpcodeSet,
+        step_ends: Vec<(u8, Vec<Word>)>,
+    }
+
+    impl Inspector<BaseEvmTypes> for StackInspector {
+        fn inspector_config(&self) -> InspectorConfig {
+            InspectorConfig::new().with_steps(self.steps)
+        }
+
+        fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.step_ends.push((interp.opcode(), interp.stack().to_vec()));
+        }
+    }
+
+    /// Pushes a word, but fails before it writes the output slot.
+    #[instruction(EvmTypes = BaseEvmTypes)]
+    fn fail_before_push() -> Result<out> {
+        let _ = out;
+        Err::<(), _>(InstrStop::InvalidFEOpcode)?;
+    }
+
+    /// The base config with [`fail_before_push`] installed at [`CUSTOM_CALL`].
+    struct FailBeforePushConfig;
+
+    impl EvmConfig<BaseEvmTypes> for FailBeforePushConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<fail_before_push>(CUSTOM_CALL, 0);
+            config
+        };
+    }
+
+    #[test]
+    fn step_end_sees_the_stack_unchanged_when_a_push_fails() {
+        for steps in [OpcodeSet::ALL, opcode_set([CUSTOM_CALL])] {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                ExecutionConfig::for_config::<FailBeforePushConfig>(),
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            evm.set_inspector(StackInspector { steps, ..Default::default() });
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode(vec![op::PUSH1, 7, CUSTOM_CALL]),
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            let inspector = evm.clear_inspector_as::<StackInspector>().unwrap();
+            assert_eq!(result.stop, InstrStop::InvalidFEOpcode, "{steps:?}");
+            assert_eq!(
+                inspector.step_ends.last(),
+                Some(&(CUSTOM_CALL, vec![Word::from(7)])),
+                "{steps:?}"
+            );
         }
     }
 
