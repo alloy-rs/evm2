@@ -1016,8 +1016,19 @@ fn reverted_create_reports_gas_and_revert_data() {
     }
 }
 
+/// The call depth limit nests 1025 frames, which needs about 2.1 MiB of stack with the match
+/// backend, more than the default test thread has.
 #[test]
 fn failed_frames_use_parity_labels() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(failed_frames_use_parity_labels_on_big_stack)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn failed_frames_use_parity_labels_on_big_stack() {
     for (code, child, spec, labels) in [
         (
             &hex!("5f5f5f5ff5505f5f5f5ff500")[..],

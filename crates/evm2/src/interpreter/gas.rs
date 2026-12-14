@@ -133,6 +133,7 @@ pub(crate) const EIP2780_TX_VALUE_COST: u32 = 6_000;
 
 /// Tracks execution, state, and refunded gas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)] // Compiled code addresses `remaining` through the enclosing Gas pointer.
 pub struct GasTracker {
     remaining: u64,
     gas_limit: u64,
@@ -305,7 +306,8 @@ impl GasTracker {
     /// Returns used gas after refund.
     #[inline]
     pub const fn used(&self) -> u64 {
-        self.spent().saturating_sub(self.refunded as u64)
+        let refund = if self.refunded > 0 { self.refunded as u64 } else { 0 };
+        self.spent().saturating_sub(refund)
     }
 
     /// Sets spent execution gas.
@@ -534,6 +536,9 @@ pub struct Gas {
     tracker: GasTracker,
     memory: MemoryGas,
 }
+
+// The JIT loads/stores execution gas through a pointer to Gas itself.
+const _: () = assert!(core::mem::offset_of!(Gas, tracker.remaining) == 0);
 
 impl Gas {
     /// Creates gas with `limit` execution gas.
@@ -1047,5 +1052,17 @@ mod tests {
         let mut gas = GasTracker::new_with_execution_gas_and_reservoir(0, 5);
         assert!(gas.try_spend_state(5).is_ok());
         assert_eq!((gas.reservoir(), gas.remaining(), gas.state_gas_spent()), (0, 0, 5));
+    }
+
+    #[test]
+    fn used_clamps_negative_refund_to_zero() {
+        let mut gas = Gas::new(100_000);
+        gas.spend(50_000).unwrap();
+
+        gas.set_refunded(4_800);
+        assert_eq!(gas.used(), 45_200);
+
+        gas.set_refunded(-4_800);
+        assert_eq!(gas.used(), 50_000);
     }
 }
