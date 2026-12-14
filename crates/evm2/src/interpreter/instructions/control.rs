@@ -1,3 +1,4 @@
+use super::i256::is_zero;
 use crate::{
     EvmTypesHost,
     interpreter::{
@@ -23,7 +24,7 @@ pub fn jump(cx: _, [target]: [Word]) -> Result {
 
 #[instruction]
 pub fn jumpi(cx: _, [target, cond]: [Word]) -> Result {
-    if !cond.is_zero() {
+    if !is_zero(cond) {
         jump_inner(target, &mut cx)?;
     } else {
         unsafe { cx.pc.advance_unchecked(1) };
