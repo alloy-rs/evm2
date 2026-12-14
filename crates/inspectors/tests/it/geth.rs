@@ -1247,6 +1247,43 @@ fn call_tracer_reports_entry_reservoir() {
 }
 
 #[test]
+fn flat_call_tracer_reports_no_state_gas() {
+    // Calls a child that creates a storage slot, which the empty reservoir funds from execution
+    // gas.
+    let (contract, mut db) = contract_with_code(&hex!("5f5f5f5f5f60435af100"));
+    db.insert_account_info(
+        &Address::with_last_byte(0x43),
+        AccountInfo::default().with_code(Bytecode::new_raw(hex!("602a5f5500").to_vec().into())),
+    );
+    let inspector =
+        DebugInspector::new(serde_json::from_value(json!({"tracer": "flatCallTracer"})).unwrap())
+            .unwrap();
+    let mut evm = Context::mainnet()
+        .with_db(db)
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::AMSTERDAM)
+        .build_mainnet_with_inspector(inspector);
+    let tx = TxEnv { kind: TxKind::Call(contract), gas_limit: 1_000_000, ..Default::default() };
+    let result = evm.inspect_tx(tx.clone()).unwrap();
+    assert!(result.result.is_success());
+    let (ctx, inspector) = evm.ctx_inspector();
+    let block = *ctx.block();
+    let trace = inspector
+        .get_result(None, &tx.envelope(), &block, &result.tx_result, ctx.db_mut())
+        .unwrap();
+    let flat = serde_json::to_value(trace).unwrap();
+    let flat = flat.as_array().unwrap();
+    assert_eq!(flat.len(), 2);
+
+    // The child's gas includes the state gas it drew from execution gas.
+    let child_gas_used = flat[1]["result"]["gasUsed"].as_str().unwrap();
+    assert!(u64::from_str_radix(child_gas_used.trim_start_matches("0x"), 16).unwrap() > 97_920);
+    for frame in flat {
+        assert!(frame["action"].get("stateGasReservoir").is_none());
+        assert!(frame["result"].get("stateGasUsed").is_none());
+    }
+}
+
+#[test]
 fn test_geth_mux_tracer() {
     /*
     contract LogTracing {

@@ -463,17 +463,26 @@ pub(crate) fn flat_call_traces(
             .copied()
             .filter(move |&i| !filtering || !exclusion.excludes(&nodes[i]));
         let mut trace = node.parity_transaction_trace(address);
+        // The flat call tracer reports no EIP-8037 state gas, and a frame's `gasUsed` includes the
+        // state gas it drew from execution gas.
+        match &mut trace.action {
+            Action::Call(action) => action.state_gas_reservoir = None,
+            Action::Create(action) => action.state_gas_reservoir = None,
+            _ => {}
+        }
+        let used = if idx == 0 { gas_used } else { node.trace.gas_used };
+        match &mut trace.result {
+            Some(TraceOutput::Call(CallOutput { gas_used, state_gas_used, .. }))
+            | Some(TraceOutput::Create(CreateOutput { gas_used, state_gas_used, .. })) => {
+                *gas_used = used;
+                *state_gas_used = None;
+            }
+            None => {}
+        }
         let error = node.trace.as_error_msg(TraceStyle::Geth);
         trace.error = if convert { error.map(convert_flat_error) } else { error };
         if filtering {
             trace.subtraces = children.clone().count();
-        }
-        if idx == 0 {
-            match &mut trace.result {
-                Some(TraceOutput::Call(out)) => out.gas_used = gas_used,
-                Some(TraceOutput::Create(out)) => out.gas_used = gas_used,
-                None => {}
-            }
         }
         let last = selfdestruct_child(node, &mut trace);
         (trace, children, last)
