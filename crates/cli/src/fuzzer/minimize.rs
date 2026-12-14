@@ -1,14 +1,21 @@
 use crate::fuzzer::{
-    backend::EvmBackend,
+    backend::{Backends, Failure},
     case::{EvmCase, TARGET},
 };
 use evm2::interpreter::op;
 
-pub(crate) fn differs(backends: &mut [&mut dyn EvmBackend; 2], case: &EvmCase) -> bool {
-    backends[0].run(case) != backends[1].run(case)
+fn differs(backends: &mut Backends, case: &EvmCase) -> bool {
+    matches!(backends.compare(case), Err(Failure::Mismatch { .. }))
 }
 
-pub(crate) fn minimize_case(backends: &mut [&mut dyn EvmBackend; 2], mut case: EvmCase) -> EvmCase {
+pub(crate) fn minimize_case(backends: &mut Backends, mut case: EvmCase) -> EvmCase {
+    // Remove trailing transactions first so a failure in the target can stand alone.
+    while let Some(tx) = case.extra_txs.pop() {
+        if !differs(backends, &case) {
+            case.extra_txs.push(tx);
+            break;
+        }
+    }
     minimize_accounts(backends, &mut case);
     minimize_storage(backends, &mut case);
     minimize_calldata(backends, &mut case);
@@ -16,7 +23,7 @@ pub(crate) fn minimize_case(backends: &mut [&mut dyn EvmBackend; 2], mut case: E
     case
 }
 
-fn minimize_accounts(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_accounts(backends: &mut Backends, case: &mut EvmCase) {
     let mut index = 2;
     while index < case.accounts.len() {
         let mut candidate = case.clone();
@@ -29,7 +36,7 @@ fn minimize_accounts(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase
     }
 }
 
-fn minimize_storage(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_storage(backends: &mut Backends, case: &mut EvmCase) {
     for account_index in 0..case.accounts.len() {
         while let Some(key) = case.accounts[account_index].storage.keys().min().copied() {
             let mut candidate = case.clone();
@@ -43,7 +50,7 @@ fn minimize_storage(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase)
     }
 }
 
-fn minimize_calldata(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_calldata(backends: &mut Backends, case: &mut EvmCase) {
     let mut len = case.tx.input.len();
     while len > 0 {
         let next = len / 2;
@@ -58,7 +65,7 @@ fn minimize_calldata(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase
     }
 }
 
-fn minimize_target_code(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_target_code(backends: &mut Backends, case: &mut EvmCase) {
     let Some(target_index) = case.accounts.iter().position(|account| account.address == TARGET)
     else {
         return;
