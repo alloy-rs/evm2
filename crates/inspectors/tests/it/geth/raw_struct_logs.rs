@@ -1259,12 +1259,15 @@ fn assert_call_trace_json_matches_the_builders<E>(
 #[test]
 fn call_trace_json_matches_the_builders() {
     for spec in [SpecId::CANCUN, SpecId::AMSTERDAM] {
-        for code in [call(op::CALL, RETURNER, ALL_GAS), busy_code(), vec![op::INVALID]] {
-            let inspector = TracingInspector::new(TracingInspectorConfig::default_parity());
+        let logging =
+            [vec![op::PUSH1, 0, op::PUSH1, 0, op::LOG0], call(op::CALL, RETURNER, ALL_GAS)]
+                .concat();
+        for code in [call(op::CALL, RETURNER, ALL_GAS), logging, busy_code(), vec![op::INVALID]] {
+            let config = TracingInspectorConfig::default_parity().record_logs();
             let mut evm = Context::mainnet()
                 .with_db(db_with(code))
                 .modify_cfg_chained(|cfg| cfg.spec = spec)
-                .build_mainnet_with_inspector(inspector);
+                .build_mainnet_with_inspector(TracingInspector::new(config));
             let result = evm.inspect_tx(call_contract()).unwrap();
             assert_call_trace_json_matches_the_builders(&evm.inspector, &result.tx_result.result);
         }

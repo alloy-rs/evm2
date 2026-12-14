@@ -205,3 +205,33 @@ impl TracingInspector {
         buf
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(parent: Option<usize>, children: &[usize], depth: u16) -> CallTraceNode {
+        let mut node = CallTraceNode { parent, children: children.to_vec(), ..Default::default() };
+        node.trace.success = true;
+        node.trace.depth = depth;
+        node
+    }
+
+    #[test]
+    fn only_bounded_consistent_call_trees_are_written_directly() {
+        let nodes = [node(None, &[1, 2], 0), node(Some(0), &[], 1), node(Some(0), &[], 1)];
+        for parity in [false, true] {
+            assert!(encode(&nodes, 0, parity).is_some());
+        }
+
+        let mut deep = nodes.clone();
+        deep[2].trace.depth = 2;
+        let mut too_deep = nodes.clone();
+        too_deep[0].trace.depth = 65;
+        too_deep[1].trace.depth = 66;
+        too_deep[2].trace.depth = 66;
+        for edited in [deep, too_deep] {
+            assert!(encode(&edited, 0, false).is_none());
+        }
+    }
+}
