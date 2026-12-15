@@ -468,13 +468,13 @@ impl<T: EvmTypesHost, C: EvmConfig<T>, const I: usize> Charged<T, C, I> {
 /// # Safety
 ///
 /// `window` must hold the `input` words of the pattern.
-#[inline]
+#[inline(always)]
 unsafe fn gather<const I: usize>(window: *const Word) -> [Word; VALS] {
     let input = Pattern::<I>::PLAN.input;
     let mut v = [Word::ZERO; VALS];
     macro_rules! inputs {
         ($($k:literal)*) => {$(
-            if $k < input {
+            if const { $k < Pattern::<I>::PLAN.input } {
                 // SAFETY: The value is within the stack's length.
                 v[$k] = unsafe { window.add(input - 1 - $k).read() };
             }
@@ -489,17 +489,19 @@ unsafe fn gather<const I: usize>(window: *const Word) -> [Word; VALS] {
 /// # Safety
 ///
 /// `window` must have room for the `out_len` words of the pattern.
-#[inline]
+#[inline(always)]
 unsafe fn scatter<const I: usize>(window: *mut Word, v: &[Word; VALS]) {
-    let (input, out_len) = (Pattern::<I>::PLAN.input, Pattern::<I>::PLAN.out_len);
     macro_rules! outputs {
         ($($k:literal)*) => {$(
-            if $k < out_len {
-                let id = Pattern::<I>::PLAN.out[$k] as usize % VALS;
+            if const { $k < Pattern::<I>::PLAN.out_len } {
                 // A slot keeps its word when it holds the input that was there.
-                if !(id < input && input - 1 - id == $k) {
+                if const {
+                    let id = Pattern::<I>::PLAN.out[$k] as usize % VALS;
+                    let input = Pattern::<I>::PLAN.input;
+                    !(id < input && input - 1 - id == $k)
+                } {
                     // SAFETY: The slot is below the checked limit.
-                    unsafe { window.add($k).write(v[id]) };
+                    unsafe { window.add($k).write(v[const { Pattern::<I>::PLAN.out[$k] as usize % VALS }]) };
                 }
             }
         )*};
