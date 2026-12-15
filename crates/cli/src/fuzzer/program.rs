@@ -473,7 +473,13 @@ impl Program {
         // Include the deepest sampled SWAPN (index 235) as well as shallow stacks.
         let depth = if relative && rng.one_in(2) { 236 } else { rng.range_inclusive(18, 40) };
         for _ in 0..depth {
-            self.push_u64(rng.range(256) as u64);
+            let byte = rng.range(256) as u8;
+            if relative {
+                // Keep the same random draw while exercising every limb of the shuffled word.
+                self.push_word(U256::from_be_bytes([byte; 32]));
+            } else {
+                self.push_u64(u64::from(byte));
+            }
         }
         for _ in 0..rng.range_inclusive(1, 3) {
             if rng.one_in(2) {
@@ -953,7 +959,15 @@ mod tests {
                 op::JUMPDEST,
             ]);
             case.accounts[1].code = program.code.into();
-            assert_ne!(backends.compare(&case).unwrap().output.unwrap(), output);
+            let replaced = backends.compare(&case).unwrap().output.unwrap();
+            assert_eq!(output.len(), replaced.len());
+            assert!(
+                output
+                    .chunks_exact(32)
+                    .zip(replaced.chunks_exact(32))
+                    .any(|(a, b)| a[..8] != b[..8]),
+                "seed {seed}"
+            );
         }
     }
 
