@@ -1,14 +1,14 @@
 use super::require_non_staticcall;
 use crate::{
     EvmFeatures, EvmTypesHost,
-    evm::SStore,
     interpreter::{
-        Gas, Host, InstrStop, InterpreterState, Result, StackMut, Word, private::GasInstructionCx,
+        Gas, GasInstructionCx, HookPoints, Host, InstrStop, InterpreterState, Result, StackMut,
+        Word,
     },
     utils::WordExt,
     version::GasId,
 };
-use alloy_primitives::{Address, B256};
+use alloy_primitives::B256;
 use evm2_macros::instruction;
 
 #[instruction(dynamic_gas)]
@@ -33,26 +33,16 @@ pub fn sload(cx: _, [key]: [Word]) -> Result<out> {
 
 #[instruction(dynamic_gas)]
 pub fn sstore(cx: _, [key, value]: [Word]) -> Result {
-    sstore_with(cx.gas, cx.state, key, value, |_, _, _, _| Ok(()))
+    sstore_inner::<_, hook!()>(cx.gas, cx.state, key, value)
 }
 
-/// Executes `SSTORE` with a hook between the storage write and its dynamic gas.
-///
-/// This is the body of [`sstore`], for custom `SSTORE` instructions that need extra behavior.
-/// Use it from an `#[instruction(dynamic_gas)]` function with `cx.gas` and `cx.state`.
-///
-/// `after_write` runs right after the host write and before any dynamic gas, state gas, or refund
-/// is charged. It receives the interpreter [`Gas`], the state, the destination address, and the
-/// [`SStore`] result of the write. It may charge gas through `Gas` or fail through
-/// [`InterpreterState::fail`] and return the error. An `Err` stops the instruction and skips the
-/// remaining charges. The JIT does not run the hook.
+/// The body of [`sstore`], running the hook points of `P`.
 #[inline(always)]
-pub fn sstore_with<T: EvmTypesHost>(
+fn sstore_inner<T: EvmTypesHost, P: HookPoints<T>>(
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     key: &Word,
     value: &Word,
-    after_write: impl FnOnce(&mut Gas, &mut InterpreterState<'_, '_, T>, &Address, &SStore) -> Result,
 ) -> Result {
     require_non_staticcall(state)?;
     let is_eip2200 = state.feature(EvmFeatures::EIP2200);
@@ -78,7 +68,7 @@ pub fn sstore_with<T: EvmTypesHost>(
         .host()
         .sstore(destination, key, value, skip_cold_load)
         .map_err(|error| state.fail(error))?;
-    after_write(gas, state, destination, &state_load)?;
+    P::after_sstore_write(gas, state, destination, &state_load)?;
 
     // EIP-2200 net gas metering depends on original, present, and new slot values:
     // clean slots pay set/reset costs, dirty slots generally only pay the load cost,
