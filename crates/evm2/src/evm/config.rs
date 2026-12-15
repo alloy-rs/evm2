@@ -1,10 +1,10 @@
 //! EVM configuration.
 
 use crate::{
-    Evm, OpcodeConfig, OpcodeView, SpecId,
+    Evm, EvmFeatures, OpcodeConfig, OpcodeView, SpecId,
     ethereum::TxEnvelope,
     interpreter::{
-        Host,
+        Host, InstrStop,
         dispatch::{ConfigInstrTables, InstrTable, SelectorInstrTables},
     },
     version::Version,
@@ -78,6 +78,29 @@ pub trait EvmTypesHost: Sized + 'static {
     #[inline]
     fn delegation_resolves_to_empty_code(_evm: &Evm<'_, Self>, _target: &Address) -> bool {
         false
+    }
+
+    /// Validates the code that a create message returns, before the EVM deploys it.
+    ///
+    /// The EVM calls this for each create message whose initcode returns successfully, after the
+    /// code size check of [`EvmFeatures::CODE_SIZE_CHECK`] and before charging the code deposit.
+    /// `Ok(())` lets the creation go on. `Err(stop)` fails it with `stop`: the creation reverts its
+    /// state changes and deploys nothing, and as for every exceptional halt, a halting `stop`
+    /// consumes the message's gas. A fatal `stop`, such as [`InstrStop::FatalExternalError`], is
+    /// not a failed creation: it ends the create message with that stop, and a create opcode
+    /// propagates it to its own frame instead of pushing 0, as for a fatal stop from an
+    /// instruction.
+    ///
+    /// The default implements EIP-3541: while [`EvmFeatures::EIP3541`] is active, code starting
+    /// with `0xEF` fails with [`InstrStop::CreateContractStartingWithEF`]. A chain that deploys
+    /// other `0xEF` code, such as the programs of another VM, overrides this; an override that
+    /// keeps rejecting the rest must check [`EvmFeatures::EIP3541`] itself.
+    #[inline]
+    fn validate_deployed_code(evm: &Evm<'_, Self>, code: &[u8]) -> Result<(), InstrStop> {
+        if evm.features.contains(EvmFeatures::EIP3541) && code.first() == Some(&0xef) {
+            return Err(InstrStop::CreateContractStartingWithEF);
+        }
+        Ok(())
     }
 }
 
