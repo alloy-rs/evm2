@@ -323,7 +323,7 @@ impl MemWords {
         Self { words: SmallVec::new(), pristine: !stack_observed }
     }
 
-    /// Returns whether [`Self::transfer`] may clear words for `opcode`, which scans every word.
+    /// Returns whether [`Self::transfer`] may clear words for `opcode`.
     const fn is_write(opcode: u8) -> bool {
         matches!(
             opcode,
