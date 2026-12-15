@@ -485,14 +485,14 @@ impl CallTraceNode {
     ///
     /// Like ethereum/execution-apis#895, this is execution gas only: state gas drawn from
     /// execution gas is reported in [`Self::parity_state_gas_used`] instead.
-    pub(crate) const fn parity_gas_used(&self) -> u64 {
+    pub(super) const fn parity_gas_used(&self) -> u64 {
         self.trace.gas_used.saturating_sub(self.trace.state_gas_spilled)
     }
 
     /// Returns the net state gas of the frame for a parity trace result, `None` before EIP-8037.
     ///
     /// Like ethereum/execution-apis#895, a reverted frame reports zero.
-    pub(crate) fn parity_state_gas_used(&self) -> Option<i64> {
+    pub(super) fn parity_state_gas_used(&self) -> Option<i64> {
         self.trace
             .state_gas_reservoir
             .map(|_| if self.trace.success { self.trace.state_gas_used } else { 0 })
