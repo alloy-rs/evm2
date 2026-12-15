@@ -3,12 +3,18 @@
 use super::*;
 use alloy_primitives::Log;
 use evm2::{
-    NoopInspector,
+    BaseEvmConfig, EvmConfig, NoopInspector, OpcodeConfig, TxResultExt,
     evm::precompile::PrecompileOutput,
-    interpreter::{GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult},
+    interpreter::{
+        GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult,
+        instructions as instr,
+    },
     precompiles::{Precompile, PrecompileId},
 };
-use evm2_inspectors::tracing::{DebugInspectorError, DebugTrace, RawDefaultFrame, StructLogMode};
+use evm2_inspectors::tracing::{
+    DebugInspectorError, DebugTrace, RawDefaultFrame, RawStructLogInspector, StructLogMode,
+    types::{CallKind, CallTraceNode, SelfdestructTrace},
+};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const CALLER: Address = address!("1000000000000000000000000000000000000001");
@@ -1219,4 +1225,242 @@ fn raw_struct_logs_count_steps_while_a_pending_create_can_clear_the_budget() {
     let forced = run(&roots, config, limits, OpcodeSet::ALL);
     assert_eq!(forced["structLogs"], json!([]));
     assert_eq!(run(&roots, config, limits, OpcodeSet::EMPTY), forced);
+}
+
+/// Asserts that the call trace JSON entry points write the bytes of the typed builders.
+fn assert_call_trace_json_matches_the_builders<E>(
+    inspector: &TracingInspector,
+    tx_result: &TxResultExt<E>,
+) {
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    for config in [
+        CallConfig::default(),
+        CallConfig::default().with_log(),
+        CallConfig::default().only_top_call(),
+    ] {
+        let expected = inspector.geth_builder().geth_call_traces_with_result_gas(config, tx_result);
+        assert_eq!(
+            text(inspector.geth_call_trace_json(config, tx_result)),
+            text(serde_json::to_vec(&expected).unwrap())
+        );
+    }
+    let gas = tx_result.tx_gas_used();
+    let expected = inspector
+        .clone()
+        .into_parity_builder()
+        .with_transaction_gas_used(gas)
+        .into_transaction_traces();
+    assert_eq!(
+        text(inspector.clone().into_parity_call_trace_json(gas)),
+        text(serde_json::to_vec(&expected).unwrap())
+    );
+}
+
+#[test]
+fn call_trace_json_matches_the_builders() {
+    for spec in [SpecId::CANCUN, SpecId::AMSTERDAM] {
+        let logging =
+            [vec![op::PUSH1, 0, op::PUSH1, 0, op::LOG0], call(op::CALL, RETURNER, ALL_GAS)]
+                .concat();
+        for code in [call(op::CALL, RETURNER, ALL_GAS), logging, busy_code(), vec![op::INVALID]] {
+            let config = TracingInspectorConfig::default_parity().record_logs();
+            let mut evm = Context::mainnet()
+                .with_db(db_with(code))
+                .modify_cfg_chained(|cfg| cfg.spec = spec)
+                .build_mainnet_with_inspector(TracingInspector::new(config));
+            let result = evm.inspect_tx(call_contract()).unwrap();
+            assert_call_trace_json_matches_the_builders(&evm.inspector, &result.tx_result.result);
+        }
+    }
+}
+
+#[test]
+fn call_trace_json_matches_the_builders_for_edited_success_trees() {
+    let precompile = call(op::CALL, 4, ALL_GAS);
+    // Frames 1 to 6: a static call, a call with two nested calls, a delegate call and a call code.
+    let calls = [
+        call(op::STATICCALL, RETURNER, ALL_GAS),
+        call(op::CALL, NESTED, ALL_GAS),
+        call(op::DELEGATECALL, WRITER, ALL_GAS),
+        call(op::CALLCODE, RETURNER, ALL_GAS),
+    ]
+    .concat();
+    let edits: [fn(&mut Vec<CallTraceNode>); 10] = [
+        // unedited.
+        |_| {},
+        // values around u64.
+        |nodes| {
+            nodes[2].trace.value = U256::MAX;
+            nodes[5].trace.value = U256::from(u64::MAX) + U256::from(1);
+            nodes[6].trace.value = U256::from(u64::MAX);
+        },
+        // swapped child lists.
+        |nodes| nodes[0].children.swap(0, 1),
+        // parent link elsewhere.
+        |nodes| nodes[4].parent = Some(0),
+        // selfdestruct.
+        |nodes| {
+            nodes[3].trace.selfdestruct = Some(Box::new(SelfdestructTrace {
+                address: Some(CONTRACT),
+                refund_target: Some(CALLER),
+                transferred_value: Some(U256::from(1)),
+            }));
+        },
+        // create.
+        |nodes| nodes[3].trace.kind = CallKind::Create,
+        // auth call.
+        |nodes| nodes[3].trace.kind = CallKind::AuthCall,
+        // orphan frame.
+        |nodes| {
+            nodes[2].children.pop();
+        },
+        // revert status.
+        |nodes| nodes[3].trace.status = Some(InstrStop::Revert),
+        // failure without status.
+        |nodes| {
+            nodes[4].trace.success = false;
+            nodes[4].trace.output = hex!(
+                "08c379a0000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000017800000000000000000000000000000000000000000000000000000000000000"
+            )
+            .into();
+        },
+    ];
+    // The Parity builder leaves out the precompile call. It does not support edited child lists
+    // around it.
+    for (code, edits) in [(calls.clone(), &edits[..]), ([calls, precompile].concat(), &edits[..1])]
+    {
+        for &edit in edits {
+            let inspector = TracingInspector::new(TracingInspectorConfig::default_parity());
+            let mut evm = Context::mainnet()
+                .with_db(db_with(code.clone()))
+                .modify_cfg_chained(|cfg| cfg.spec = SpecId::CANCUN)
+                .build_mainnet_with_inspector(inspector);
+            let result = evm.inspect_tx(call_contract()).unwrap();
+            edit(evm.inspector.traces_mut().nodes_mut());
+            assert_call_trace_json_matches_the_builders(&evm.inspector, &result.tx_result.result);
+        }
+    }
+}
+
+#[test]
+fn standalone_json_matches_the_typed_frame_on_reuse() {
+    let tx = call_contract();
+    for spec in [SpecId::CANCUN, SpecId::AMSTERDAM] {
+        let all = GethDefaultTracingOptions {
+            enable_memory: Some(true),
+            enable_return_data: Some(true),
+            ..Default::default()
+        };
+        // The limit cuts the logs to none, to one log, and in the middle of the trace.
+        for config in [
+            all,
+            GethDefaultTracingOptions { disable_stack: Some(true), ..all },
+            GethDefaultTracingOptions { limit: Some(1), ..all },
+            GethDefaultTracingOptions { limit: Some(5_000), ..all },
+        ] {
+            let mut recorder = RawStructLogInspector::new(config);
+            let mut buffer = Vec::new();
+            for code in [busy_code(), vec![], vec![op::INVALID], busy_code()] {
+                let db = db_with(code);
+                let expected: Value =
+                    serde_json::from_str(&trace(&db, spec, &tx, config, StructLogMode::Typed))
+                        .unwrap();
+                buffer = recorder
+                    .trace_transaction_json(&mut evm(db, spec), &tx.envelope(), buffer)
+                    .unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&buffer).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_json_follows_the_byte_budget_and_recovers_from_a_halt() {
+    let db = db_with(busy_code());
+    let tx = call_contract();
+    let limits = |bytes, behavior| {
+        TraceLimits::default().set_max_recorded_bytes(Some(bytes)).set_behavior(behavior)
+    };
+    let mut recorder = RawStructLogInspector::new(Default::default());
+    let mut buffer = Vec::new();
+    for bytes in [0, 100, 5_000, 1 << 30] {
+        recorder.set_limits(limits(bytes, TraceLimitBehavior::Skip));
+        buffer = recorder
+            .trace_transaction_json(&mut evm(db.clone(), SpecId::OSAKA), &tx.envelope(), buffer)
+            .unwrap();
+        let expected =
+            format!(r#"{{"structLogs":[{}]"#, raw_logs_within(&db, &tx, bytes).join(","));
+        assert!(String::from_utf8(buffer.clone()).unwrap().starts_with(&expected), "{bytes}");
+    }
+
+    // A halt leaves the recorder usable as an inspector of the next transaction.
+    recorder.set_limits(limits(100, TraceLimitBehavior::Halt));
+    let mut halted = evm(db.clone(), SpecId::OSAKA);
+    assert!(recorder.trace_transaction_json(&mut halted, &tx.envelope(), buffer).is_err());
+    recorder.set_limits(limits(1 << 30, TraceLimitBehavior::Halt));
+    let result = evm(db.clone(), SpecId::OSAKA)
+        .transact_with_inspector(&tx.envelope(), &mut recorder)
+        .unwrap()
+        .discard();
+    let typed = trace(&db, SpecId::OSAKA, &tx, Default::default(), StructLogMode::Typed);
+    assert_eq!(
+        serde_json::to_value(recorder.take_frame(&result)).unwrap(),
+        serde_json::from_str::<Value>(&typed).unwrap()
+    );
+}
+
+/// The base config with `SLOAD` replaced by `ORIGIN`, which pushes the caller without popping the
+/// key.
+struct OriginSloadConfig;
+
+impl EvmConfig<BaseEvmTypes> for OriginSloadConfig {
+    const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+    const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+        let mut config =
+            OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        config.set_instruction::<instr::origin<BaseEvmTypes>>(op::SLOAD, 100);
+        config
+    };
+}
+
+#[test]
+fn standalone_json_reads_the_storage_of_a_replaced_sload_from_the_database() {
+    let mut db = db_with(vec![op::PUSH1, 5, op::SLOAD, op::STOP]);
+    db.insert_account_storage(&CONTRACT, &U256::from(5), &U256::from(0xdead_beef_u64));
+    let tx = call_contract();
+    let config = GethDefaultTracingOptions::default();
+    let custom_evm = || {
+        Evm::<BaseEvmTypes>::new_with_execution_config(
+            ExecutionConfig::for_config::<OriginSloadConfig>(),
+            SpecId::OSAKA,
+            *Context::mainnet().block(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            db.clone(),
+            Precompiles::base(SpecId::OSAKA),
+        )
+    };
+
+    let mut recorder = RawStructLogInspector::new(config);
+    let result =
+        custom_evm().transact_with_inspector(&tx.envelope(), &mut recorder).unwrap().discard();
+    let expected = serde_json::to_value(recorder.take_frame(&result)).unwrap();
+    let sload = logs_of(&expected, "SLOAD")[0];
+    assert_eq!(
+        sload["storage"].as_object().unwrap().values().next().unwrap(),
+        &json!(format!("{:#066x}", 0xdead_beef_u64))
+    );
+
+    let mut recorder = RawStructLogInspector::new(config);
+    let json = recorder.trace_transaction_json(&mut custom_evm(), &tx.envelope(), Vec::new());
+    assert_eq!(serde_json::from_slice::<Value>(&json.unwrap()).unwrap(), expected);
+}
+
+fn evm(db: InMemoryDB, spec: SpecId) -> Evm<'static, BaseEvmTypes> {
+    Evm::new(
+        spec,
+        *Context::mainnet().block(),
+        ethereum_tx_registry(spec),
+        db,
+        Precompiles::base(spec),
+    )
 }

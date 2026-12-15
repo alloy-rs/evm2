@@ -18,7 +18,7 @@
 //! immediate, so a configuration that defines another one (EIP-8024's DUPN, SWAPN and EXCHANGE)
 //! fuses nothing.
 //!
-//! A superinstruction runs each opcode through the [`InstructionLogic`] of its configuration's
+//! A superinstruction runs each opcode through the [`SlotLogic`] of its configuration's
 //! instruction, on words it keeps in registers, so custom instructions fuse too. PUSH, DUP, SWAP
 //! and POP only rename words, and a final jump to a constant that translation checked skips the
 //! run-time check. The dispatch checks the stack bounds once for the whole sequence, and charges
@@ -33,7 +33,7 @@
 //! An opcode that a sequence runs gets a program counter at its own place in the code, and must
 //! not move it. JUMP and JUMPI, which end a sequence, are the only ones that do.
 //!
-//! [`InstructionLogic`]: super::private::InstructionLogic
+//! [`SlotLogic`]: super::SlotLogic
 
 mod patterns;
 mod translate;
@@ -44,7 +44,7 @@ mod arch {
 }
 
 use super::{
-    InterpreterState, Pc, Result, StackMut, Word, op,
+    InstrStop, InterpreterState, Pc, Result, StackMut, Word, op,
     opcode::OpCode,
     private::{Instruction, InstructionFlags, split_gas_state},
 };
@@ -175,7 +175,7 @@ pub(crate) const fn ops<T: EvmTypesHost, C: EvmConfig<T>>() -> Ops {
         }
         let fusable = if is_structural(op) {
             !config.is_overridden(&base, op) && (jumpdest || !matches!(op, op::JUMP | op::JUMPI))
-        } else if let Some(logic) = config.instruction_logic(op) {
+        } else if let Some(logic) = config.slot_logic(op) {
             let info = OpCode::new_or_unknown(op);
             logic.inputs == info.inputs()
                 && logic.outputs == info.outputs()
@@ -483,7 +483,7 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
                     // SAFETY: The immediate is in the padded code.
                     v[out] = unsafe { immediate(code.add(step.imm as usize), (op - op::PUSH0) as usize) };
                 } else if !is_structural(op) {
-                    let Some(logic) = (const { C::OPCODE_CONFIG.instruction_logic(PATTERNS[I].op($i)) }) else {
+                    let Some(logic) = (const { C::OPCODE_CONFIG.slot_logic(PATTERNS[I].op($i)) }) else {
                         unreachable!()
                     };
                     let before = const { StaticGas::<T, C>::charges(PATTERNS[I]).before[$i] };
@@ -552,16 +552,14 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
             unsafe { pc.set_unchecked(state.bytecode(), target) };
         }
         _ => {
-            // The jump's own logic checks the target and moves `pc`; the condition holds.
-            let Some(jump) = (const {
-                C::OPCODE_CONFIG.instruction_logic(PATTERNS[I].op(PATTERNS[I].len() - 1))
-            }) else {
-                unreachable!()
-            };
-            let mut slots = [v[cond as usize % VALS], v[target as usize % VALS]];
-            let slots = if cond == NONE { &mut slots[1..] } else { &mut slots[..] };
-            // SAFETY: `slots` holds the condition and the target the jump reads.
-            unsafe { (jump.run)(pc, state, slots)? };
+            // The condition holds; the target is checked as `JUMP` does.
+            let target = v[target as usize % VALS].to_usize_saturated();
+            if !state.bytecode().is_valid_jumpdest(target) {
+                cold_path();
+                return Err(InstrStop::InvalidJump);
+            }
+            // SAFETY: `target` is a jump destination.
+            unsafe { pc.set_unchecked(state.bytecode(), target) };
         }
     }
     // Run the JUMPDEST the jump lands on, unless translation fused it with what follows, and

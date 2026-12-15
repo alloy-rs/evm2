@@ -451,7 +451,6 @@ mod tests {
         bytecode::Bytecode,
         interpreter::{InstrStop, Interpreter, Message, Word, op, sx::PATTERNS},
         test_utils::{TestHost, TestTypes, legacy_bytecode, test_message},
-        utils::WordExt,
         version::OpcodeConfig,
     };
     use alloc::{vec, vec::Vec};

@@ -1,6 +1,10 @@
-use super::{Gas, InterpreterState, Pc, Result, StackMut, Word};
-use crate::EvmTypesHost;
+use super::{
+    Gas, GasInstructionCx, Hookable, Hooks, InterpreterState, Pc, Result, SlotLogic, StackMut,
+    Word, Words, logic::combine_results,
+};
+use crate::{EvmTypesHost, utils::WordExt};
 use bitflags::bitflags;
+use core::hint::cold_path;
 
 /// Function signature of an `#[instruction]`.
 pub(crate) type InstructionImplFn<T> =
@@ -31,89 +35,165 @@ pub trait Instruction<T: EvmTypesHost = crate::BaseEvmTypes> {
     /// The properties of this instruction.
     const FLAGS: InstructionFlags = InstructionFlags::DYNAMIC_GAS;
 
-    /// The instruction's effect on its stack slots, without the stack, for instructions with a
-    /// fixed number of stack inputs and outputs. `#[instruction]` sets it unless
-    /// `no_stack_preamble`.
-    const LOGIC: Option<InstructionLogic<T>> = None;
+    /// The instruction's [`SlotLogic`], for instructions with a fixed number of stack inputs and
+    /// outputs that run no child messages. `#[instruction]` sets it unless `no_stack_preamble`,
+    /// `moves_pc` or `hooked`.
+    const SLOT_LOGIC: Option<SlotLogic<T>> = None;
 
     /// Executes this instruction.
     fn execute(pc: &mut Pc, stack: StackMut<'_>, state: &mut InterpreterState<'_, '_, T>)
     -> Result;
 }
 
-/// An instruction's effect on the stack slots it reads and writes, without the stack.
-///
-/// `run` gets the `max(inputs, outputs)` slots the instruction uses, deepest first, in the
-/// stack's own layout: the inputs fill the first `inputs` slots with the top of the stack last,
-/// and the instruction leaves its outputs in the first `outputs` slots the same way. It does
-/// everything else the instruction does, such as charging dynamic gas or moving `pc`, but checks
-/// no stack bounds and charges no static gas, which the dispatch does.
-pub struct InstructionLogic<T: EvmTypesHost> {
-    /// Stack words the instruction reads.
-    pub(crate) inputs: u8,
-    /// Stack words the instruction writes.
-    pub(crate) outputs: u8,
-    /// Runs the instruction on its slots.
-    pub(crate) run: InstructionLogicFn<T>,
+/// Fails to compile unless `out` is an output word. `#[instruction]` calls it where it turns
+/// `out.write(x)` into an assignment.
+#[inline(always)]
+pub const fn assert_output_word(out: &&mut Word) {
+    let _ = out;
 }
 
-impl<T: EvmTypesHost> InstructionLogic<T> {
-    /// Returns the logic that `run` gives an instruction that reads `inputs` words and writes
-    /// `outputs`.
-    ///
-    /// # Safety
-    ///
-    /// `run` must read and write no more than `max(inputs, outputs)` slots, and must do what the
-    /// instruction does to the words that it reads and writes.
-    #[inline]
-    pub const unsafe fn new(inputs: u8, outputs: u8, run: InstructionLogicFn<T>) -> Self {
-        Self { inputs, outputs, run }
+/// Executes `I`, an instruction with automatic stack handling, through its logic with hooks `H`:
+/// the stack handler of [`Hooked<I, H>`](super::Hooked).
+#[inline(always)]
+pub fn execute_through_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Base>>(
+    pc: &mut Pc,
+    mut stack: StackMut<'_>,
+    state: &mut InterpreterState<'_, '_, T>,
+) -> Result {
+    // The stack checks room for at most one output.
+    const { assert!(I::Outputs::LEN <= 1) };
+    let slots = stack.instr_stack_setup(I::Inputs::LEN, I::Outputs::LEN)?;
+    // SAFETY: The stack holds the inputs.
+    let inputs = unsafe { I::Inputs::read(slots) };
+    // SAFETY: `gas` is only used through `cx`.
+    let (gas, state) = unsafe { split_gas_state(state) };
+    let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
+    let outputs = match I::logic_hooked::<H>(&mut cx, inputs) {
+        Ok(outputs) => outputs,
+        Err(stop) => {
+            // The stack already grew, but the new slot holds no output, so shrink it back as the
+            // stack handler does.
+            if I::Inputs::LEN < I::Outputs::LEN {
+                stack.instr_stack_rollback(I::Inputs::LEN, I::Outputs::LEN);
+            }
+            return Err(stop);
+        }
+    };
+    // The outputs are usually in general-purpose registers, so write them with whole-word stores
+    // as instructions do.
+    for i in 0..I::Outputs::LEN {
+        // SAFETY: The stack has room for the outputs.
+        unsafe { (*slots.add(I::Outputs::LEN - 1 - i)).write(outputs.as_ref()[i]) };
     }
+    Ok(())
 }
 
-/// Function signature of the `run` of an [`InstructionLogic`].
+/// Runs the logic `body` of instruction `I` with hooks `H` on `SLOTS` local stack slots.
 ///
-/// # Safety
-///
-/// The slots must hold the `max(inputs, outputs)` words of the instruction.
-pub type InstructionLogicFn<T> =
-    unsafe fn(pc: &mut Pc, state: &mut InterpreterState<'_, '_, T>, slots: &mut [Word]) -> Result;
-
-impl<T: EvmTypesHost> Clone for InstructionLogic<T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
+/// A failure of `body` wins over the hooks, and a hook error replaces a successful halt.
+#[inline(always)]
+pub fn run_hooked_on_slots<
+    'state,
+    'host,
+    T: EvmTypesHost,
+    I: Hookable<T>,
+    H: Hooks<T, I>,
+    const SLOTS: usize,
+>(
+    cx: &mut GasInstructionCx<'_, 'state, 'host, T>,
+    inputs: I::Inputs,
+    body: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, *mut Word) -> Result,
+) -> Result<I::Outputs> {
+    const { assert!(SLOTS >= I::Inputs::LEN && SLOTS >= I::Outputs::LEN) };
+    let mut stop = Ok(());
+    let outputs = H::around(cx, inputs, |cx, inputs| {
+        if H::HOOKED {
+            stop = cx.state.result();
+            stop?;
+        }
+        let mut slots = [Word::ZERO; SLOTS];
+        let slots = slots.as_mut_ptr();
+        // SAFETY: The slots hold the inputs.
+        unsafe { inputs.write(slots) };
+        stop = body(cx, slots);
+        stop?;
+        // SAFETY: The slots hold the outputs.
+        Ok(unsafe { I::Outputs::read(slots) })
+    });
+    finish_hooked(cx.state, H::HOOKED, stop, outputs)
 }
 
-impl<T: EvmTypesHost> Copy for InstructionLogic<T> {}
+/// Executes `body`, the stack handling body of instruction `I`, with hooks `H`.
+///
+/// A failure of `body` wins over the hooks, and a hook error replaces a successful halt.
+#[inline(always)]
+pub fn run_hooked_on_stack<
+    'stack,
+    'state,
+    'host,
+    T: EvmTypesHost,
+    I: Hookable<T, Inputs = [Word; 0], Outputs = [Word; 0]>,
+    H: Hooks<T, I>,
+>(
+    pc: &mut Pc,
+    stack: StackMut<'stack>,
+    state: &mut InterpreterState<'state, 'host, T>,
+    body: impl FnOnce(&mut GasInstructionCx<'_, 'state, 'host, T>, StackMut<'stack>) -> Result,
+) -> Result {
+    // SAFETY: `gas` is only used through `cx`.
+    let (gas, state) = unsafe { split_gas_state(state) };
+    let mut cx = GasInstructionCx { pc, gas, state, _non_exhaustive: () };
+    let mut stop = Ok(());
+    let result = H::around(&mut cx, [], |cx, _| {
+        if H::HOOKED {
+            stop = cx.state.result();
+            stop?;
+        }
+        stop = body(cx, stack);
+        stop?;
+        Ok([])
+    });
+    finish_hooked(cx.state, H::HOOKED, stop, result).map(drop)
+}
 
-impl<T: EvmTypesHost> core::fmt::Debug for InstructionLogic<T> {
-    #[inline]
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("InstructionLogic")
-            .field("inputs", &self.inputs)
-            .field("outputs", &self.outputs)
-            .finish_non_exhaustive()
+/// The final result of an instruction whose body returned `stop` and whose hooks returned
+/// `result`: a failure of the body wins, and a hook error replaces a successful halt.
+///
+/// A hook error that replaces a successful halt also drops the output that `RETURN` recorded, as
+/// the frame no longer returns it. A hook that replaces it with
+/// [`InstrStop::Revert`](super::InstrStop::Revert) sets the revert data itself, such as with the
+/// logic of `REVERT`. With `hooked` hooks, a stop that an inspector set while a hook ran a child
+/// message ends the instruction and wins over the results of the hooks, and over the body's result
+/// unless the body failed. If a hook ran the message before the body, the body does not run, so it
+/// cannot change the output that goes with the stop.
+#[inline(always)]
+fn finish_hooked<T: EvmTypesHost, O>(
+    state: &mut InterpreterState<'_, '_, T>,
+    hooked: bool,
+    stop: Result,
+    result: Result<O>,
+) -> Result<O> {
+    let mut result = combine_results(stop, result);
+    if hooked
+        && stop.err().is_none_or(|halt| halt.is_success())
+        && let Err(inspector_stop) = state.result()
+    {
+        result = Err(inspector_stop);
     }
+    if let (Err(halt), Err(err)) = (stop, &result)
+        && halt.is_success()
+        && *err != halt
+        && !err.is_revert()
+    {
+        state.set_output(0..0);
+    }
+    result
 }
 
 /// Instruction execution context.
 pub struct InstructionCx<'a, 'state, 'host, T: EvmTypesHost> {
     /// Program counter state.
     pub pc: &'a mut Pc,
-    /// Interpreter state.
-    pub state: &'a mut InterpreterState<'state, 'host, T>,
-    #[doc(hidden)] // Not public API. Please use an existing constructor.
-    pub _non_exhaustive: (),
-}
-
-/// Instruction execution context with mutable gas state.
-pub struct GasInstructionCx<'a, 'state, 'host, T: EvmTypesHost> {
-    /// Program counter state.
-    pub pc: &'a mut Pc,
-    /// Gas state.
-    pub gas: &'a mut Gas,
     /// Interpreter state.
     pub state: &'a mut InterpreterState<'state, 'host, T>,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
@@ -127,13 +207,6 @@ impl<T: EvmTypesHost> core::fmt::Debug for InstructionCx<'_, '_, '_, T> {
     }
 }
 
-impl<T: EvmTypesHost> core::fmt::Debug for GasInstructionCx<'_, '_, '_, T> {
-    #[inline]
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("GasInstructionCx").finish_non_exhaustive()
-    }
-}
-
 #[inline(always)]
 pub fn instr_stack_setup(
     stack: &mut StackMut<'_>,
@@ -141,6 +214,22 @@ pub fn instr_stack_setup(
     output: usize,
 ) -> Result<*mut Word> {
     stack.instr_stack_setup(input, output)
+}
+
+/// Restores the stack length that [`instr_stack_setup`] committed when the instruction returned an
+/// error, including a stop, since the instruction may not have written its output.
+#[inline(always)]
+pub const fn instr_stack_rollback(
+    stack: &mut StackMut<'_>,
+    input: usize,
+    output: usize,
+    result: Result,
+) -> Result {
+    if result.is_err() {
+        cold_path();
+        stack.instr_stack_rollback(input, output);
+    }
+    result
 }
 
 /// Splits a mutable instruction state into separate gas and state references.

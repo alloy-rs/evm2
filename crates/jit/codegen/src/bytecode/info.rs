@@ -160,6 +160,7 @@ const HOST_INSTRUCTIONS: &[u8] = &[
     op::EXTCODECOPY,
     op::EXTCODEHASH,
     op::BLOCKHASH,
+    op::NUMBER,
     op::SELFBALANCE,
     op::SLOAD,
     op::SSTORE,

@@ -1,8 +1,8 @@
 use crate::{
     BaseEvmConfig, EvmConfig, EvmTypesHost, SpecId,
     interpreter::{
-        instructions as instr, op,
-        private::{Instruction, InstructionFlags, InstructionImplFn, InstructionLogic},
+        SlotLogic, instructions as instr, op,
+        private::{Instruction, InstructionFlags, InstructionImplFn},
     },
 };
 use core::fmt;
@@ -197,7 +197,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
 
     /// Returns the logic of the instruction for `opcode`, if it has one.
     #[inline(always)]
-    pub(crate) const fn instruction_logic(&self, opcode: u8) -> Option<InstructionLogic<T>> {
+    pub(crate) const fn slot_logic(&self, opcode: u8) -> Option<SlotLogic<T>> {
         self.instruction_impls.logic[opcode as usize]
     }
 
@@ -219,7 +219,7 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         if self.base_complete {
             self.adds_opcodes |= self.is_unknown_opcode(opcode);
         }
-        self.instruction_impls.logic[opcode as usize] = I::LOGIC;
+        self.instruction_impls.logic[opcode as usize] = I::SLOT_LOGIC;
         if self.instruction_impls.set(opcode, I::execute, I::FLAGS) {
             self.bump_revision(opcode);
         }
@@ -301,7 +301,7 @@ impl StaticGasTable {
 struct InstructionImplTable<T: EvmTypesHost> {
     instrs: [Option<InstructionImplFn<T>>; 256],
     flags: [InstructionFlags; 256],
-    logic: [Option<InstructionLogic<T>>; 256],
+    logic: [Option<SlotLogic<T>>; 256],
 }
 
 impl<T: EvmTypesHost> InstructionImplTable<T> {

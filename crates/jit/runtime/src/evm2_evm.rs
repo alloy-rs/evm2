@@ -1470,8 +1470,11 @@ mod custom_host_tests {
         bytecode::Bytecode,
         config::BaseEvmConfigSelector,
         env::BlockEnvExt,
-        evm::{EmptyDB, precompile::NoPrecompiles},
-        interpreter::{MessageExt, MessageResult, Word, instructions::sstore_with, op},
+        evm::{EmptyDB, SStore, precompile::NoPrecompiles},
+        interpreter::{
+            Gas, Hooked, Hooks, InterpreterState, MessageExt, MessageResult, Word,
+            instructions::sstore, op,
+        },
         registry::TxRegistry,
         tier::TierConfig,
     };
@@ -1572,14 +1575,23 @@ mod custom_host_tests {
     }
 
     const SSTORE_SURCHARGE: u64 = 1_000;
+    const NUMBER_SURCHARGE: u64 = 5;
     const ADDED_OPCODE: u8 = 0x0c;
 
-    #[instruction(EvmTypes = TableTypes, dynamic_gas)]
-    fn surcharged_sstore(cx: _, [key, value]: [Word]) -> Result {
-        sstore_with(cx.gas, cx.state, key, value, |gas, _state, _address, sstore| {
+    struct SstoreSurcharge;
+
+    impl Hooks<TableTypes, sstore<TableTypes>> for SstoreSurcharge {
+        fn after_sstore_write(
+            gas: &mut Gas,
+            _state: &mut InterpreterState<'_, '_, TableTypes>,
+            _address: &Address,
+            sstore: &SStore,
+        ) -> evm2::interpreter::Result {
             if sstore.is_noop() { Ok(()) } else { gas.spend(SSTORE_SURCHARGE) }
-        })
+        }
     }
+
+    type SurchargedSstore = Hooked<sstore<TableTypes>, SstoreSurcharge>;
 
     #[instruction(EvmTypes = TableTypes, dynamic_gas)]
     fn charged_sload(cx: _, [_key]: [Word]) -> Result<out> {
@@ -1589,6 +1601,12 @@ mod custom_host_tests {
             cx.state.memory().set(0, B256::with_last_byte(2).as_slice());
         }
         *out = Word::from(0xbeef_u64);
+    }
+
+    #[instruction(EvmTypes = TableTypes, dynamic_gas)]
+    fn charged_number(cx: _) -> Result<out> {
+        cx.gas.spend(NUMBER_SURCHARGE)?;
+        *out = Word::from(0x1234_u64);
     }
 
     #[instruction(EvmTypes = TableTypes)]
@@ -1643,7 +1661,7 @@ mod custom_host_tests {
         const OPCODE_CONFIG: &'static OpcodeConfig<TableTypes> = &{
             let mut config = OpcodeConfig::base::<BaseEvmConfig<BASE_SPEC_ID>>();
             config.set_static_gas(op::ADD, 1);
-            config.set_instruction::<surcharged_sstore>(op::SSTORE, 0);
+            config.set_instruction::<SurchargedSstore>(op::SSTORE, 0);
             let sload_gas = config.static_gas(op::SLOAD);
             config.set_instruction::<charged_sload>(op::SLOAD, sload_gas);
             let tload_gas = config.static_gas(op::TLOAD);
@@ -1654,6 +1672,8 @@ mod custom_host_tests {
             config.set_instruction::<position_extcodesize>(op::EXTCODESIZE, extcodesize_gas);
             let blockhash_gas = config.static_gas(op::BLOCKHASH);
             config.set_instruction::<pushing_blockhash>(op::BLOCKHASH, blockhash_gas);
+            let number_gas = config.static_gas(op::NUMBER);
+            config.set_instruction::<charged_number>(op::NUMBER, number_gas);
             let selfbalance_gas = config.static_gas(op::SELFBALANCE);
             config.set_instruction::<memory_clearing_selfbalance>(op::SELFBALANCE, selfbalance_gas);
             config.set_instruction::<added>(ADDED_OPCODE, 2);
@@ -1858,6 +1878,29 @@ mod custom_host_tests {
             assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
             assert_eq!(compiled.output(), interpreted.output());
         }
+    }
+
+    #[test]
+    fn host_table_overridden_number_is_compiled() {
+        // The first `NUMBER` has a dead output, but its host instruction still charges gas.
+        let (compiled_stop, compiled, stop, interpreted) = run_both(
+            table_host(),
+            &[
+                op::NUMBER,
+                op::POP,
+                op::NUMBER,
+                op::PUSH0,
+                op::MSTORE,
+                op::PUSH1,
+                32,
+                op::PUSH0,
+                op::RETURN,
+            ],
+        );
+        assert_eq!(compiled_stop, Some(stop));
+        assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
+        assert_eq!(interpreted.output()[24..], 0x1234_u64.to_be_bytes());
+        assert_eq!(compiled.output(), interpreted.output());
     }
 
     #[test]
