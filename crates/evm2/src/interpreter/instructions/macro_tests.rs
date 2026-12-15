@@ -608,10 +608,10 @@ fn around_hook_cannot_hide_a_failure() {
     assert_eq!(interp.err, InstrStop::Revert);
     assert_eq!(interp.output(), [0], "the hook's revert data stays");
 
-    // The failed push leaves a zero in the slot that the popped word used.
+    // The failed push leaves the stack as it was, as the stack handler does.
     let interp = run_with(&[0x55], &[op::POP, CHARGED_TIMESTAMP_OPCODE, op::STOP]);
     assert_eq!(interp.err, InstrStop::OutOfGas);
-    assert_eq!(interp.stack(), [Word::ZERO]);
+    assert!(interp.stack().is_empty());
 }
 
 #[test]

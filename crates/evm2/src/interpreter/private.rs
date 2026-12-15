@@ -64,11 +64,10 @@ pub fn execute_through_logic<T: EvmTypesHost, I: Hookable<T>, H: Hooks<T, I::Bas
     let outputs = match I::logic_hooked::<H>(&mut cx, inputs) {
         Ok(outputs) => outputs,
         Err(stop) => {
-            // The stack already grew, and inspectors read it before they see the error, so the
-            // new slot must hold a word.
+            // The stack already grew, but the new slot holds no output, so shrink it back as the
+            // stack handler does.
             if I::Inputs::LEN < I::Outputs::LEN {
-                // SAFETY: The stack has room for the output.
-                unsafe { (*slots).write(Word::ZERO) };
+                stack.instr_stack_rollback(I::Inputs::LEN, I::Outputs::LEN);
             }
             return Err(stop);
         }
