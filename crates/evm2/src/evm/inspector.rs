@@ -2476,6 +2476,70 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct StackInspector {
+        steps: OpcodeSet,
+        step_ends: Vec<(u8, Vec<Word>)>,
+    }
+
+    impl Inspector<BaseEvmTypes> for StackInspector {
+        fn inspector_config(&self) -> InspectorConfig {
+            InspectorConfig::new().with_steps(self.steps)
+        }
+
+        fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.step_ends.push((interp.opcode(), interp.stack().to_vec()));
+        }
+    }
+
+    /// Pushes a word, but fails before it writes the output slot.
+    #[instruction(EvmTypes = BaseEvmTypes)]
+    fn fail_before_push() -> Result<out> {
+        let _ = out;
+        Err::<(), _>(InstrStop::InvalidFEOpcode)?;
+    }
+
+    /// The base config with [`fail_before_push`] installed at [`CUSTOM_CALL`].
+    struct FailBeforePushConfig;
+
+    impl EvmConfig<BaseEvmTypes> for FailBeforePushConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<fail_before_push>(CUSTOM_CALL, 0);
+            config
+        };
+    }
+
+    #[test]
+    fn step_end_sees_the_stack_unchanged_when_a_push_fails() {
+        for steps in [OpcodeSet::ALL, opcode_set([CUSTOM_CALL])] {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                ExecutionConfig::for_config::<FailBeforePushConfig>(),
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            evm.set_inspector(StackInspector { steps, ..Default::default() });
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode(vec![op::PUSH1, 7, CUSTOM_CALL]),
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            let inspector = evm.clear_inspector_as::<StackInspector>().unwrap();
+            assert_eq!(result.stop, InstrStop::InvalidFEOpcode, "{steps:?}");
+            assert_eq!(
+                inspector.step_ends.last(),
+                Some(&(CUSTOM_CALL, vec![Word::from(7)])),
+                "{steps:?}"
+            );
+        }
+    }
+
     #[test]
     fn selfdestruct_is_inspected_from_opcode() {
         let contract = Address::repeat_byte(0x11);

@@ -32,6 +32,9 @@ pub use builder::{
     parity::{self, ParityTraceBuilder, PrecompileExclusion},
 };
 
+#[cfg(feature = "std")]
+mod call_json;
+
 mod config;
 pub use config::{StackSnapshotType, TracingInspectorConfig};
 
@@ -783,7 +786,12 @@ impl TracingInspector {
         if self.config.record_stack_snapshots.is_all()
             || self.config.record_stack_snapshots.is_pushes()
         {
-            let outputs = if step.op.is_valid() { step.op.outputs() as usize } else { 0 };
+            // A failed step pushed nothing.
+            let outputs = if step.op.is_valid() && interp.result().is_ok() {
+                step.op.outputs() as usize
+            } else {
+                0
+            };
             let stack = interp.stack();
             step.push_stack = Some(
                 stack
