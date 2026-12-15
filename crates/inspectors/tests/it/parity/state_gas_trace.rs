@@ -431,3 +431,115 @@ fn precompile_call_reports_its_reservoir() {
     // The precompile has an empty subtrace.
     assert_eq!(call.sub.as_ref().map(|sub| sub.ops.len()), Some(0));
 }
+
+/// The `trace-call-amsterdam-create-state-gas` fixture of ethereum/execution-apis#895: the
+/// account-creation state gas of a CREATE is the `stateGasCost` of its step, and the code deposit
+/// is the state gas of the created frame.
+#[test]
+fn execution_apis_create_fixture() {
+    let mut evm = Context::mainnet()
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::AMSTERDAM)
+        .with_db(InMemoryDB::default())
+        .build_mainnet_with_inspector(TracingInspector::new(parity_config()));
+    evm.inspect_tx(TxEnv {
+        gas_limit: 0x927c0,
+        kind: TransactTo::Create,
+        data: hex!("6960fe60005360016000f3600052600a60166000f05000").to_vec().into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let builder = evm.into_inspector().into_parity_builder();
+    let vm_trace = builder.vm_trace();
+    let traces = builder.into_transaction_traces();
+
+    assert_eq!(
+        serde_json::to_value(&traces).unwrap(),
+        json!([
+            {
+                "action": {
+                    "from": "0x0000000000000000000000000000000000000000",
+                    "gas": "0x5fb9a",
+                    "stateGasReservoir": "0x0",
+                    "init": "0x6960fe60005360016000f3600052600a60166000f05000",
+                    "value": "0x0",
+                    "creationMethod": "create"
+                },
+                "result": {
+                    "gasUsed": "0x2f11",
+                    "stateGasUsed": "0x2d32a",
+                    "address": "0xbd770416a3345f91e4b34576cb804a576fa48eb1",
+                    "code": "0x"
+                },
+                "subtraces": 1,
+                "traceAddress": [],
+                "type": "create"
+            },
+            {
+                "action": {
+                    "from": "0xbd770416a3345f91e4b34576cb804a576fa48eb1",
+                    "gas": "0x2f376",
+                    "stateGasReservoir": "0x0",
+                    "init": "0x60fe60005360016000f3",
+                    "value": "0x0",
+                    "creationMethod": "create"
+                },
+                "result": {
+                    "gasUsed": "0x18",
+                    "stateGasUsed": "0x5fa",
+                    "address": "0xf4d9599afd90b5038b18e3b551bc21a97ed21c37",
+                    "code": "0xfe"
+                },
+                "subtraces": 0,
+                "traceAddress": [0],
+                "type": "create"
+            }
+        ])
+    );
+
+    // `(op, pc, cost, stateGasCost, ex.used)`; no op reports `ex.stateUsed`, as the reservoir
+    // stays empty.
+    let ops = |ops: &[VmInstruction]| {
+        ops.iter()
+            .map(|op| {
+                assert_eq!(state_used(op), None, "{op:?}");
+                (
+                    op.op.clone().unwrap(),
+                    op.pc,
+                    op.cost,
+                    op.state_gas_cost,
+                    op.ex.as_ref().unwrap().used,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let op = |name: &str, pc, cost, state_gas_cost, used| {
+        (name.to_string(), pc, cost, state_gas_cost, used)
+    };
+    // The fixture's CREATE step also counts the 0x2f376 gas forwarded to the child, which the
+    // parity builder does not add yet.
+    assert_eq!(
+        ops(&vm_trace.ops),
+        [
+            op("PUSH10", 0, 3, None, 392_087),
+            op("PUSH1", 11, 3, None, 392_084),
+            op("MSTORE", 13, 6, None, 392_078),
+            op("PUSH1", 14, 3, None, 392_075),
+            op("PUSH1", 16, 3, None, 392_072),
+            op("PUSH1", 18, 3, None, 392_069),
+            op("CREATE", 20, 205_400 - 0x2f376, Some(NEW_ACCOUNT_STATE_GAS as i64), 194_913),
+            op("POP", 21, 2, None, 194_911),
+            op("STOP", 22, 0, None, 194_911),
+        ]
+    );
+    assert_eq!(
+        ops(&vm_trace.ops[6].sub.as_ref().unwrap().ops),
+        [
+            op("PUSH1", 0, 3, None, 193_395),
+            op("PUSH1", 2, 3, None, 193_392),
+            op("MSTORE8", 4, 6, None, 193_386),
+            op("PUSH1", 5, 3, None, 193_383),
+            op("PUSH1", 7, 3, None, 193_380),
+            op("RETURN", 9, 0, None, 193_380),
+        ]
+    );
+}
