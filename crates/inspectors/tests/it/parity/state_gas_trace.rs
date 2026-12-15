@@ -543,3 +543,25 @@ fn execution_apis_create_fixture() {
         ]
     );
 }
+
+#[test]
+fn call_trace_json_writes_the_builder_state_gas() {
+    // The direct JSON encoding of plain call trees writes the bytes of the builder, with state gas
+    // drawn from execution gas, a negative child, and a non-empty reservoir.
+    for (code, child, gas_limit) in [
+        (SSTORE_THEN_DELEGATECALL, &hex!("5f5f5500")[..], 1_000_000),
+        (SSTORE_THEN_DELEGATECALL, &hex!("5f5f5500")[..], FULL_RESERVOIR_GAS_LIMIT),
+        (CALL_CHILD, SSTORE_NEW_SLOT, 1_000_000),
+    ] {
+        let inspector =
+            inspect_funded_code(code, child, SpecId::AMSTERDAM, parity_config(), 0, gas_limit);
+        let expected = inspector
+            .clone()
+            .into_parity_builder()
+            .with_transaction_gas_used(54_321)
+            .into_transaction_traces();
+        let json = String::from_utf8(inspector.into_parity_call_trace_json(54_321)).unwrap();
+        assert_eq!(json, serde_json::to_string(&expected).unwrap());
+        assert!(json.contains(r#""stateGasUsed":"#), "{json}");
+    }
+}
