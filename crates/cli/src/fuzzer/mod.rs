@@ -99,7 +99,8 @@ pub(crate) fn run(opts: Options) -> Result<(), String> {
 
 fn run_generated(opts: &Options) -> Result<(), String> {
     let seed = opts.seed.unwrap_or_else(rand::random);
-    println!("seed: {seed}");
+    let control_flow_weight = opts.control_flow_weight;
+    println!("seed: {seed}, --control-flow-weight {control_flow_weight}");
     let workers = resolve_threads(opts.threads);
     if workers != 1 {
         println!("workers: {workers}");
@@ -131,8 +132,9 @@ fn run_generated(opts: &Options) -> Result<(), String> {
                     }
 
                     let mut rng = Gen::new(seed ^ case_index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                    let case = generator.generate(&mut rng, opts.control_flow_weight);
-                    let context = FuzzCaseContext::Generated { seed, case_index };
+                    let case = generator.generate(&mut rng, control_flow_weight);
+                    let context =
+                        FuzzCaseContext::Generated { seed, case_index, control_flow_weight };
                     compare_case(&mut backends, case, context, &mut coverage).inspect_err(
                         |_| {
                             stop.store(true, Ordering::Relaxed);
@@ -176,15 +178,18 @@ fn resolve_threads(threads: usize) -> usize {
 
 #[derive(Clone, Copy, Debug)]
 enum FuzzCaseContext<'a> {
-    Generated { seed: u64, case_index: u64 },
+    Generated { seed: u64, case_index: u64, control_flow_weight: u8 },
     Path(&'a Path),
 }
 
 impl fmt::Display for FuzzCaseContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Generated { seed, case_index } => {
-                write!(f, "generated case {case_index}, seed {seed}")
+            Self::Generated { seed, case_index, control_flow_weight } => {
+                write!(
+                    f,
+                    "generated case {case_index}, seed {seed}, --control-flow-weight {control_flow_weight}"
+                )
             }
             Self::Path(path) => write!(f, "{}", path.display()),
         }
@@ -214,7 +219,7 @@ fn compare_case(
         }
         Err(Failure::Mismatch { backend, details }) => {
             eprintln!("differential mismatch at {context}\ncase: {case:#?}\n{details}");
-            if let FuzzCaseContext::Generated { seed, case_index } = context {
+            if let FuzzCaseContext::Generated { seed, case_index, .. } = context {
                 let path = write_failure_case(seed, case_index, case)?;
                 eprintln!("wrote failing case to {}", path.display());
                 // Shrink only against the backend that failed, even in a three-way run.

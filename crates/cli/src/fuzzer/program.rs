@@ -470,7 +470,9 @@ impl Program {
             self.emit(op::ADD, 2, 1);
             return;
         }
-        for _ in 0..rng.range_inclusive(18, 40) {
+        // Include the deepest sampled SWAPN (index 235) as well as shallow stacks.
+        let depth = if relative && rng.one_in(2) { 236 } else { rng.range_inclusive(18, 40) };
+        for _ in 0..depth {
             self.push_u64(rng.range(256) as u64);
         }
         for _ in 0..rng.range_inclusive(1, 3) {
@@ -482,11 +484,17 @@ impl Program {
         }
         if relative {
             self.edge_shuffle(rng);
+            // Preserve word order so exchanging two non-top words changes the output.
+            while self.stack_height > 0 {
+                self.emit(op::MSIZE, 0, 1);
+                self.emit(op::MSTORE, 2, 0);
+            }
+        } else {
+            self.emit(op::DUP16, 0, 1);
+            self.emit(op::XOR, 2, 1);
+            self.emit(op::MSIZE, 0, 1);
+            self.emit(op::MSTORE, 2, 0);
         }
-        self.emit(op::DUP16, 0, 1);
-        self.emit(op::XOR, 2, 1);
-        self.emit(op::MSIZE, 0, 1);
-        self.emit(op::MSTORE, 2, 0);
         if rng.one_in(8) {
             self.emit(op::STOP, 0, 0);
         } else {
@@ -547,7 +555,7 @@ impl Program {
         self.patch_jump(live);
         self.emit(op::JUMPDEST, 0, 0);
         self.push_word(rng.biased_word());
-        self.push_u64(64);
+        self.push_u64(48);
         self.emit(op::CALLDATALOAD, 1, 1);
         let skip = self.conditional_jump();
         self.emit(op::POP, 1, 0);
@@ -901,8 +909,53 @@ mod tests {
     use super::*;
     use crate::fuzzer::{
         backend::{Backend, Backends},
-        case::CaseGenerator,
+        case::{CaseGenerator, EvmCase},
     };
+
+    #[test]
+    fn memory_join_reaches_both_live_exits() {
+        let mut case: EvmCase =
+            serde_json::from_str(include_str!("../../fuzzer/corpus/failures/jit-913.json"))
+                .unwrap();
+        let mut program = Program { spec: case.spec, ..Default::default() };
+        program.memory_join(&mut Gen::new(1));
+        // Make the skip exit distinguishable from the fallthrough STOP.
+        *program.code.last_mut().unwrap() = op::INVALID;
+        case.accounts[1].code = program.code.into();
+        let mut backends = Backends::new(&[Backend::Evm2, Backend::Revm]).unwrap();
+        for len in [48, 49] {
+            case.tx.input = vec![1; len].into();
+            let outcome = backends.compare(&case).unwrap();
+            assert_eq!(outcome.output.is_some(), len == 48);
+        }
+    }
+
+    #[test]
+    fn populated_shuffles_change_the_returned_words() {
+        let mut case: EvmCase =
+            serde_json::from_str(include_str!("../../fuzzer/corpus/failures/jit-913.json"))
+                .unwrap();
+        let mut backends = Backends::new(&[Backend::Evm2, Backend::Revm]).unwrap();
+        // Each seed produces a populated shuffle with immediate zero.
+        for (seed, opcode) in [(32, op::DUPN), (85, op::EXCHANGE), (168, op::SWAPN)] {
+            let mut program = Program { spec: case.spec, ..Default::default() };
+            program.control_flow(&mut Gen::new(seed), case.spec);
+            let pc = program
+                .code
+                .windows(4)
+                .position(|w| w == [opcode, 0, op::MSIZE, op::MSTORE])
+                .unwrap();
+            case.accounts[1].code = program.code.clone().into();
+            let output = backends.compare(&case).unwrap().output.unwrap();
+            // Replace the shuffle with the same stack effect and instruction width.
+            program.code[pc..pc + 2].copy_from_slice(&[
+                if opcode == op::DUPN { op::DUP1 } else { op::JUMPDEST },
+                op::JUMPDEST,
+            ]);
+            case.accounts[1].code = program.code.into();
+            assert_ne!(backends.compare(&case).unwrap().output.unwrap(), output);
+        }
+    }
 
     #[test]
     fn memory_loop_returns_one_word_per_iteration() {

@@ -6,6 +6,7 @@ use crate::fuzzer::{
 use alloy_primitives::map::HashMap;
 use evm2::{
     SpecId,
+    bytecode::analyze_legacy,
     interpreter::{op, opcode::OpCode},
 };
 use std::hash::Hash;
@@ -34,25 +35,37 @@ impl Coverage {
     pub(crate) fn record_case(&mut self, case: &EvmCase) {
         self.cases += 1;
         // Count encoded instructions, including dead code. Skip immediate data.
-        if let Some(target) = case.accounts.iter().find(|a| a.address == TARGET) {
+        if let Some(target) = case.accounts.iter().rfind(|a| a.address == TARGET) {
             let code = &target.code;
             let mut pc = 0;
             let mut destination = None;
+            // Jump analysis skips only PUSH data, even on Amsterdam.
+            let jumpdests = analyze_legacy(code);
+            let count = jumpdests.as_slice().iter().map(|b| u64::from(b.count_ones())).sum::<u64>();
+            if count != 0 {
+                *self.opcodes.entry(op::JUMPDEST).or_default() += count;
+            }
             while let Some(&byte) = code.get(pc) {
                 let Some(opcode) = OpCode::new(byte) else {
                     pc += 1;
                     destination = None;
                     continue;
                 };
-                inc(&mut self.opcodes, byte);
+                if !opcode.is_jumpdest() {
+                    inc(&mut self.opcodes, byte);
+                }
                 if matches!(byte, op::JUMP | op::JUMPI)
                     && let Some(dest) = destination
                     && dest < pc
-                    && code[dest] == op::JUMPDEST
+                    && jumpdests.is_valid(dest)
                 {
                     self.backward += 1;
                 }
-                let next = pc + 1 + opcode.immediate_size() as usize;
+                let next = if opcode.is_push() || case.spec == SpecId::AMSTERDAM {
+                    pc + 1 + opcode.immediate_size() as usize
+                } else {
+                    pc + 1
+                };
                 destination = match byte {
                     op::PUSH1 | op::PUSH2 => code
                         .get(pc + 1..next)
@@ -167,6 +180,7 @@ mod tests {
     #[test]
     fn coverage_skips_immediates_and_counts_back_edges() {
         let case = EvmCase {
+            spec: SpecId::AMSTERDAM,
             accounts: vec![CaseAccount {
                 address: TARGET,
                 code: [
@@ -190,5 +204,39 @@ mod tests {
         assert_eq!(coverage.backward, 1);
         assert_eq!(coverage.opcodes[&op::JUMPI], 1);
         assert!(!coverage.opcodes.contains_key(&op::JUMP));
+    }
+
+    #[test]
+    fn coverage_uses_effective_code_and_valid_jump_destinations() {
+        for spec in [SpecId::OSAKA, SpecId::AMSTERDAM] {
+            let mut case = EvmCase { spec, ..Default::default() };
+            for code in [
+                vec![op::STOP],
+                vec![
+                    op::PUSH1,
+                    op::JUMPDEST,
+                    op::PUSH1,
+                    1,
+                    op::JUMP,
+                    op::DUPN,
+                    op::JUMPDEST,
+                    op::SWAPN,
+                    op::JUMPDEST,
+                    op::EXCHANGE,
+                    op::JUMPDEST,
+                ],
+            ] {
+                case.accounts.push(CaseAccount {
+                    address: TARGET,
+                    code: code.into(),
+                    ..Default::default()
+                });
+            }
+            let mut coverage = Coverage::default();
+            coverage.record_case(&case);
+            assert_eq!(coverage.backward, 0);
+            assert_eq!(coverage.opcodes[&op::JUMPDEST], 3);
+            assert!(!coverage.opcodes.contains_key(&op::STOP));
+        }
     }
 }
