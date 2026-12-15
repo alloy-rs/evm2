@@ -235,9 +235,13 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     ///
     /// Before calling it, the current erased database, precompile provider, and optional inspector
     /// must be verified with [`Evm::evm_is_send`] or [`Evm::evm_is_send_with_inspector`].
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Evm::transact_async_send`].
     #[cfg(feature = "async")]
     #[inline]
-    pub fn system_call_async_send(
+    pub unsafe fn system_call_async_send(
         &mut self,
         tx: SystemTx,
     ) -> impl Future<Output = r#async::AsyncResult<ExecutedTx<'_, 'a, T>, HandlerError>> + Send + '_

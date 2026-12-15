@@ -1584,11 +1584,28 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     /// fn assert_send(_: impl Send) {}
     ///
     /// fn transact(evm: &mut Evm<'static, RcExtTypes>, tx: &Recovered<TxEnvelope>) {
-    ///     assert_send(evm.transact_async_send(tx));
+    ///     assert_send(unsafe { evm.transact_async_send(tx) });
+    /// }
+    /// ```
+    ///
+    /// # Safety
+    ///
+    /// The future runs all of the EVM's user code (transaction handlers, `EvmTypes` methods,
+    /// instructions and their hooks, the inspector, precompiles) on a fiber that suspends on
+    /// pending async database reads and may resume or be dropped on another thread. That code
+    /// must not keep a thread-bound value, such as a non-`Send` guard or a thread-local borrow,
+    /// live across any call that may read the database.
+    ///
+    /// ```compile_fail,E0133
+    /// use alloy_consensus::transaction::Recovered;
+    /// use evm2::{BaseEvmTypes, Evm, ethereum::TxEnvelope};
+    ///
+    /// fn transact(evm: &mut Evm<'static, BaseEvmTypes>, tx: &Recovered<TxEnvelope>) {
+    ///     drop(evm.transact_async_send(tx));
     /// }
     /// ```
     #[cfg(feature = "async")]
-    pub fn transact_async_send<'fut>(
+    pub unsafe fn transact_async_send<'fut>(
         &'fut mut self,
         tx: &'fut Recovered<T::Tx>,
     ) -> impl Future<Output = r#async::AsyncResult<ExecutedTx<'fut, 'a, T>, registry::HandlerError>>
