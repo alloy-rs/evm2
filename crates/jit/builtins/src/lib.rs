@@ -1030,6 +1030,15 @@ pub unsafe fn __revmc_builtin_selfdestruct<T: EvmTypesHost>(
         ecx.gas.spend_state(ecx.gas_params().new_account_state_gas())?;
     }
 
+    // The revert undoes the self-destruction above.
+    if ecx
+        .host()
+        .selfdestruct_reverts(address)
+        .map_err(|error| ecx.interpreter_mut().fail(error))?
+    {
+        return Err(InstrStop::Revert.into());
+    }
+
     if !res.previously_destroyed {
         ecx.gas.record_refund(ecx.gas_params().get(GasId::SelfdestructRefund) as i64);
     }

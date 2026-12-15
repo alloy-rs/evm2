@@ -1,6 +1,6 @@
 use crate::{
-    BaseEvmConfigSelector, BaseEvmTypes, Evm, EvmFeatures, EvmTypes, EvmTypesHost, ExecutionConfig,
-    Inspector, Precompiles, SpecId, Version,
+    BaseEvmConfigSelector, BaseEvmTypes, DatabaseError, Evm, EvmFeatures, EvmTypes, EvmTypesHost,
+    ExecutionConfig, Inspector, Precompiles, SpecId, Version,
     bytecode::Bytecode,
     env::BlockEnvExt,
     ethereum::{
@@ -927,4 +927,96 @@ fn delegation_resolving_to_empty_code_runs_no_code(
     let access =
         u64::from(WARM_STORAGE_READ_COST) + version.gas_params.cold_account_additional_cost();
     assert_eq!(call.total_gas_spent, empty_call.total_gas_spent + access);
+}
+
+/// Types whose EVM extension decides whether `SELFDESTRUCT` reverts in every frame.
+struct RevertingSelfdestructTypes;
+
+impl EvmTypesHost for RevertingSelfdestructTypes {
+    type ConfigSelector = BaseEvmConfigSelector;
+    type SpecId = SpecId;
+    type Tx = TxEnvelope;
+    type EvmExt = bool;
+    type MessageExt = ();
+    type MessageResultExt = ();
+    type TxEnvExt = ();
+    type TxResultExt = ();
+    type BlockEnvExt = ();
+    type Host<'a> = Evm<'a, Self>;
+
+    fn selfdestruct_reverts(
+        evm: &mut Evm<'_, Self>,
+        _contract: &Address,
+    ) -> Result<bool, DatabaseError> {
+        Ok(*evm.ext())
+    }
+}
+
+const SELFDESTRUCT_CALLER: Address = Address::repeat_byte(0x5c);
+const SELFDESTRUCTING: Address = Address::repeat_byte(0x5d);
+const BENEFICIARY: Address = Address::repeat_byte(0x5e);
+
+/// Calls a contract holding 1000 wei that self-destructs to an empty [`BENEFICIARY`], returning
+/// the result and the balances of the contract and the beneficiary afterwards.
+fn run_selfdestruct<T>(spec: SpecId, reverts: T::EvmExt) -> (crate::TxResult<T>, U256, U256)
+where
+    T: EvmTypes<SpecId = SpecId, Tx = TxEnvelope, BlockEnvExt = ()>,
+{
+    let mut code = Vec::new();
+    push_address(&mut code, &BENEFICIARY);
+    code.push(op::SELFDESTRUCT);
+    let mut database = InMemoryDB::default();
+    database.insert_account_info(
+        &SELFDESTRUCT_CALLER,
+        AccountInfo { balance: U256::from(u64::MAX), ..Default::default() },
+    );
+    database.insert_account_info(
+        &SELFDESTRUCTING,
+        AccountInfo { balance: U256::from(1_000), ..Default::default() }
+            .with_nonce(1)
+            .with_code(legacy_bytecode(code)),
+    );
+    let mut evm = Evm::<T>::new_with_ext(
+        spec,
+        Default::default(),
+        ethereum_tx_registry(spec),
+        database,
+        NoPrecompiles::default(),
+        reverts,
+    );
+    let tx = Recovered::new_unchecked(
+        TxEnvelope::Legacy(TxLegacy {
+            gas_limit: 1_000_000,
+            to: TxKind::Call(SELFDESTRUCTING),
+            ..Default::default()
+        }),
+        SELFDESTRUCT_CALLER,
+    );
+    let result = evm.transact(&tx).unwrap().commit();
+    let mut balance = |address| {
+        evm.state.account_info_untracked(&address).unwrap().map_or(U256::ZERO, |info| info.balance)
+    };
+    (result, balance(SELFDESTRUCTING), balance(BENEFICIARY))
+}
+
+#[rstest::rstest]
+fn selfdestruct_reverts_when_the_host_says_so(
+    #[values(SpecId::CANCUN, SpecId::PRAGUE)] spec: SpecId,
+) {
+    let (base, ..) = run_selfdestruct::<BaseEvmTypes>(spec, ());
+    let (destructed, contract, beneficiary) =
+        run_selfdestruct::<RevertingSelfdestructTypes>(spec, false);
+    assert!(destructed.status);
+    assert_eq!((contract, beneficiary), (U256::ZERO, U256::from(1_000)));
+    assert_eq!(destructed.total_gas_spent, base.total_gas_spent);
+
+    // The revert keeps the gas left after the opcode's charges, which are the same, and undoes
+    // the transfer.
+    let (reverted, contract, beneficiary) =
+        run_selfdestruct::<RevertingSelfdestructTypes>(spec, true);
+    assert!(!reverted.status);
+    assert_eq!(reverted.stop, InstrStop::Revert);
+    assert!(reverted.output.is_empty());
+    assert_eq!((contract, beneficiary), (U256::from(1_000), U256::ZERO));
+    assert_eq!(reverted.total_gas_spent, destructed.total_gas_spent);
 }
