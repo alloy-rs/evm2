@@ -10,7 +10,7 @@ use crate::{
     },
     version::Version,
 };
-use alloy_primitives::Address;
+use alloy_primitives::{Address, Bytes};
 use core::fmt::Debug;
 use derive_where::derive_where;
 
@@ -65,9 +65,23 @@ pub trait EvmTypesHost: Sized + 'static {
     #[doc(hidden)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
 
-    /// Whether [`Evm`] runs [`Self::message_start`] and [`Self::message_end`]. Set it when
-    /// overriding either; without it, messages skip both and pay nothing for them.
+    /// Enables [`Self::before_message`], [`Self::message_start`] and [`Self::message_end`].
     const MESSAGE_HOOKS: bool = false;
+
+    /// Checks the message after inspector edits, before depth, balance and creation checks.
+    /// Halted messages and inspector replacements skip this hook. Returning `Some(data)`
+    /// reverts with that data and all forwarded gas, skipping setup and both start/end hooks.
+    /// The inspector still sees the revert. An execution error aborts the transaction.
+    ///
+    /// This runs outside the message checkpoint. Accesses belong to the caller; do not write
+    /// state here expecting it to roll back with the message.
+    #[inline(always)]
+    fn before_message(
+        _host: &mut Self::Host<'_>,
+        _message: &Message<Self>,
+    ) -> Result<Option<Bytes>, ExecutionError> {
+        Ok(None)
+    }
 
     /// Called once a message's value transfer or account creation is done, right before its code
     /// or precompile runs. Journal entries before `checkpoint` belong to the caller.
