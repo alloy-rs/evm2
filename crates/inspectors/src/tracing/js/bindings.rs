@@ -468,8 +468,13 @@ impl ReusableEvmDb {
     }
 
     /// Borrows the in-flight state only for the duration of a callback.
-    pub(crate) fn with_state_scope<R>(&self, state: &mut State<'_>, f: impl FnOnce() -> R) -> R {
-        self.with_scope(&mut StateDbReader { state }, f)
+    pub(crate) fn with_state_scope<R>(
+        &self,
+        state: &mut State<'_>,
+        pre_op: Option<&PreOp>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        self.with_scope(&mut StateDbReader { state, pre_op }, f)
     }
 
     /// Borrows a transaction's pending state and backing database during a callback.
@@ -519,12 +524,49 @@ impl core::fmt::Debug for dyn EvmDbReader {
     }
 }
 
+/// The state an SSTORE or SELFDESTRUCT changes before evm2 delivers its JS step, as it was before
+/// the opcode.
+#[derive(Debug)]
+pub(crate) enum PreOp {
+    /// The value of the slot SSTORE overwrites.
+    Store { address: Address, key: Word, value: Option<Word> },
+    /// Previously loaded source and target metadata. The outer option distinguishes a cached
+    /// absent account from an address the opcode has yet to load.
+    Destruct(Box<[(Address, Option<Option<AccountInfo>>); 2]>),
+}
+
+impl PreOp {
+    pub(crate) fn store(state: &State<'_>, address: Address, key: Word) -> Self {
+        Self::Store { address, key, value: state.get_storage(&address, &key) }
+    }
+
+    pub(crate) fn destruct(state: &State<'_>, source: Address, target: Address) -> Self {
+        let changes = state.transaction_changes();
+        Self::Destruct(Box::new([source, target].map(|address| {
+            (address, changes.account_changes_for(&address).map(|a| a.current.cloned()))
+        })))
+    }
+}
+
 struct StateDbReader<'a, 'db> {
+    pre_op: Option<&'a PreOp>,
     state: &'a mut State<'db>,
 }
 
 impl EvmDbReader for StateDbReader<'_, '_> {
     fn read_basic(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+        if let Some(PreOp::Destruct(accounts)) = self.pre_op
+            && let Some((_, info)) = accounts.iter().find(|(addr, _)| addr == address)
+        {
+            if let Some(info) = info {
+                return Ok(info.clone());
+            }
+            // SELFDESTRUCT first loaded this account, so its transaction original is the
+            // pre-op value. If it never reached the load, read through only on a JS query.
+            if let Some(account) = self.state.transaction_changes().account_changes_for(address) {
+                return Ok(account.original.cloned());
+            }
+        }
         self.state.account_info_untracked(address)
     }
 
@@ -533,7 +575,20 @@ impl EvmDbReader for StateDbReader<'_, '_> {
     }
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
-        self.state.read_committed_storage(address, slot)
+        if let Some(PreOp::Store { address: store, key, value }) = self.pre_op
+            && store == address
+            && key == slot
+        {
+            if let Some(value) = value {
+                return Ok(*value);
+            }
+            if let Some(account) = self.state.transaction_changes().account_changes_for(address)
+                && let Some(loaded) = account.storage.slots.get(slot)
+            {
+                return Ok(loaded.value.original);
+            }
+        }
+        self.state.storage_slot_untracked(address, slot)
     }
 }
 
@@ -576,7 +631,9 @@ impl EvmDbReader for ChangesDbReader<'_> {
     }
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
-        // Storage is always read from the backing database, not the transaction changes.
+        if let Some(value) = self.changes.changes().storage_after_commit(address, slot) {
+            return Ok(value);
+        }
         self.db.get_storage(address, slot)
     }
 }
@@ -1354,6 +1411,64 @@ mod tests {
         fn get_block_hash(&mut self, _number: &Word) -> Result<B256, Self::Error> {
             Ok(B256::ZERO)
         }
+    }
+
+    #[test]
+    fn result_storage_reads_only_pending_writes() {
+        let address = Address::with_last_byte(1);
+        let slot = Word::from(7);
+        let value = Word::from(6);
+        let account = AccountInfo::default().with_balance(Word::ONE);
+        let mut db = Db::new(BackingDb { address, account: account.clone(), slot, value });
+        let mut changes = PendingState::default();
+        changes.insert_account(address, None, None);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            value
+        );
+        changes.insert_account(address, Some(account.clone()), None);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            Word::ZERO
+        );
+        changes.insert_account(address, Some(account.clone()), Some(account));
+        // A read cached against a discarded storage baseline is absent from the commit write set.
+        changes.insert_storage(address, slot, Word::ZERO, Word::ZERO);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            value
+        );
+
+        changes.insert_storage(address, slot, value, Word::ZERO);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            Word::ZERO
+        );
+    }
+
+    #[test]
+    fn pre_op_reads_first_loaded_values_without_prefetching() {
+        let source = Address::with_last_byte(1);
+        let target = Address::with_last_byte(2);
+        let key = Word::ONE;
+        let account = AccountInfo::default().with_balance(Word::from(9));
+        let mut state = State::new(Db::new(BackingDb {
+            address: target,
+            account: account.clone(),
+            slot: key,
+            value: Word::from(6),
+        }));
+        let destruct = PreOp::destruct(&state, source, target);
+        let store = PreOp::store(&state, target, key);
+        assert!(state.overlay_db().cache.accounts.is_empty());
+        assert!(state.overlay_db().cache.storage.is_empty());
+
+        state.account(&target).unwrap().set_balance(Word::ONE);
+        state.storage_slot(&target, key).unwrap().write(Word::ZERO);
+        let mut reader = StateDbReader { pre_op: Some(&destruct), state: &mut state };
+        assert_eq!(reader.read_basic(&target).unwrap(), Some(account));
+        reader.pre_op = Some(&store);
+        assert_eq!(reader.read_state(&target, &key).unwrap(), Word::from(6));
     }
 
     #[test]

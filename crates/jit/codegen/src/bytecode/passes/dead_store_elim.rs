@@ -106,8 +106,10 @@ impl Bytecode<'_> {
                     _ => None,
                 };
 
-                // Check if all outputs are dead and the instruction can be turned into a no-op.
+                // Check if all outputs are dead and the instruction can be turned into a no-op. The
+                // host's instruction may have effects beyond its outputs.
                 if can_skip_when_dead(opcode)
+                    && !data.flags.contains(InstFlags::HOST)
                     && !data.is_branching()
                     && !data.is_diverging()
                     && all_outputs_dead(&live, opcode, h_before, inp as usize, out as usize, imm)

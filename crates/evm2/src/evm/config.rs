@@ -9,6 +9,7 @@ use crate::{
     },
     version::Version,
 };
+use alloy_primitives::Address;
 use core::fmt::Debug;
 use derive_where::derive_where;
 
@@ -62,6 +63,22 @@ pub trait EvmTypesHost: Sized + 'static {
     #[cfg(dispatch_match)]
     #[doc(hidden)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
+
+    /// Tells whether an EIP-7702 delegation to `target` resolves to empty code.
+    ///
+    /// The EVM calls this wherever it replaces a delegated account's code with the code of its
+    /// delegation target: the transaction's top-level call and the `CALL`, `CALLCODE`,
+    /// `DELEGATECALL` and `STATICCALL` opcodes, only while [`EvmFeatures::EIP7702`] is active.
+    /// `true` makes the frame run empty code instead of the code of `target`. The access of
+    /// `target`, with its warm or cold gas, is charged either way, and opcodes that read the raw
+    /// code of the delegated account, such as `EXTCODESIZE`, are unaffected.
+    ///
+    /// The default returns `false`: the frame runs the code of `target`. A chain overrides this
+    /// when delegating to some addresses, such as its precompiles, must not run their code.
+    #[inline]
+    fn delegation_resolves_to_empty_code(_evm: &Evm<'_, Self>, _target: &Address) -> bool {
+        false
+    }
 }
 
 /// Runtime EVM type family whose host is [`Evm`] for every stored-object lifetime.

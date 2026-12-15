@@ -490,13 +490,6 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Reads a storage slot from the committed state (accepted overlay and backing database),
-    /// ignoring the in-flight transaction overlay.
-    #[inline]
-    pub fn read_committed_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        self.inner.database.get_storage(address, key)
-    }
-
     /// Rereads a loaded storage slot as a first load would, making the value read both its
     /// transaction-boundary original and its current value. Does nothing for an unloaded slot.
     ///
@@ -1064,7 +1057,7 @@ impl<'a> State<'a> {
 
     /// Returns a borrowed view of the transaction layer's changes, without detaching it.
     #[inline]
-    pub(crate) const fn transaction_changes(&self) -> TxStateChanges<'_> {
+    pub const fn transaction_changes(&self) -> TxStateChanges<'_> {
         TxStateChanges::new(&self.accounts)
     }
 
@@ -1233,6 +1226,11 @@ mod tests {
         slot.write(Word::from(9));
 
         // Committing keeps the slots the transaction did not write.
+        assert_eq!(state.transaction_changes().storage_after_commit(&address, &unwritten), None);
+        assert_eq!(
+            state.transaction_changes().storage_after_commit(&address, &written),
+            Some(Word::from(9))
+        );
         state.commit_transaction();
         assert_eq!(state.storage_slot(&address, written).unwrap().current(), Word::from(9));
         assert_eq!(state.storage_slot(&address, unwritten).unwrap().current(), Word::from(6));
@@ -1492,10 +1490,15 @@ mod tests {
         state.create_account(&caller, &address, &Word::ZERO, version.features).unwrap().unwrap();
         state.storage_slot(&address, written).unwrap().write(Word::from(9));
         state.finalize_transaction_(version);
+        let expected = [(cached, Word::ZERO), (unloaded, Word::ZERO), (written, Word::from(9))];
+        for (key, value) in expected {
+            assert_eq!(
+                state.transaction_changes().storage_after_commit(&address, &key),
+                Some(value)
+            );
+        }
         state.commit_transaction();
-
-        for (key, value) in [(cached, Word::ZERO), (unloaded, Word::ZERO), (written, Word::from(9))]
-        {
+        for (key, value) in expected {
             assert_eq!(state.storage_slot(&address, key).unwrap().current(), value);
         }
     }
