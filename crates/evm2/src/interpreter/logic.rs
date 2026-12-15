@@ -274,7 +274,9 @@ pub trait Hooks<T: EvmTypesHost, I: Hookable<T>> {
     /// as its `gas_limit`, `reservoir` or `ext`.
     ///
     /// It does not run when a creation fails its EIP-8037 balance, nonce or depth checks before
-    /// forwarding gas.
+    /// forwarding gas. It runs in the caller, so an error fails the caller; to fail only the child
+    /// message, use [`EvmTypesHost::message_start`] and [`EvmTypesHost::message_end`], which run in
+    /// the message itself, top-level ones included.
     #[inline(always)]
     fn before_message(
         gas: &mut Gas,
