@@ -102,6 +102,23 @@ pub trait EvmTypesHost: Sized + 'static {
         }
         Ok(())
     }
+
+    /// Tells whether `SELFDESTRUCT` reverts in a frame acting for `contract`.
+    ///
+    /// The EVM calls this from `SELFDESTRUCT` after the opcode is charged, including its cold
+    /// access and new account gas. `true` reverts the frame without return data, keeping its gas
+    /// left, so the self-destruction and the balance transfer are undone. An error fails the
+    /// execution.
+    ///
+    /// The default returns `false`: the opcode self-destructs. A chain overrides this when some
+    /// accounts, such as the programs of another VM, must not self-destruct.
+    #[inline]
+    fn selfdestruct_reverts(
+        _evm: &mut Evm<'_, Self>,
+        _contract: &Address,
+    ) -> Result<bool, crate::DatabaseError> {
+        Ok(false)
+    }
 }
 
 /// Runtime EVM type family whose host is [`Evm`] for every stored-object lifetime.

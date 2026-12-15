@@ -290,6 +290,15 @@ pub trait Host<T: EvmTypesHost> {
     fn delegation_resolves_to_empty_code(&self, _target: &Address) -> bool {
         false
     }
+
+    /// Tells whether `SELFDESTRUCT` reverts in a frame acting for `contract`.
+    ///
+    /// `SELFDESTRUCT` asks this after charging its gas and reverts the frame without return data
+    /// when it returns `true`. The default returns `false`. [`Evm`](crate::Evm) forwards to
+    /// [`EvmTypesHost::selfdestruct_reverts`](crate::EvmTypesHost::selfdestruct_reverts).
+    fn selfdestruct_reverts(&mut self, _contract: &Address) -> Result<bool, HostError> {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
