@@ -439,6 +439,74 @@ fn spend<T: EvmTypesHost>(state: &mut InterpreterState<'_, '_, T>, gas: u16) -> 
     tracker.spend(gas as u64)
 }
 
+/// What superinstruction `I` computes from its pattern alone. These are associated constants, so
+/// the compiler evaluates each once for all configs and types instead of once per instantiation of
+/// [`run`].
+struct Pattern<const I: usize>;
+
+impl<const I: usize> Pattern<I> {
+    const PLAN: Plan = plan(PATTERNS[I]);
+    const GROWTH: usize = PATTERNS[I].stack_bounds().1;
+    const LEN: usize = PATTERNS[I].len();
+    const OFFSETS: [usize; 9] = PATTERNS[I].offsets();
+    const STATIC_JUMP: Option<usize> = PATTERNS[I].static_jump();
+}
+
+/// The static gas that superinstruction `I` charges under `C`.
+struct Charged<T, C, const I: usize>(PhantomData<fn() -> (T, C)>);
+
+impl<T: EvmTypesHost, C: EvmConfig<T>, const I: usize> Charged<T, C, I> {
+    const CHARGES: Charges = StaticGas::<T, C>::charges(PATTERNS[I]);
+}
+
+/// Reads the input words of superinstruction `I` from `window`, the stack slots it reads, into the
+/// values of its plan.
+///
+/// This and [`scatter`] depend on the pattern only, so that the compiler generates them once for
+/// all configs and types.
+///
+/// # Safety
+///
+/// `window` must hold the `input` words of the pattern.
+#[inline]
+unsafe fn gather<const I: usize>(window: *const Word) -> [Word; VALS] {
+    let input = Pattern::<I>::PLAN.input;
+    let mut v = [Word::ZERO; VALS];
+    macro_rules! inputs {
+        ($($k:literal)*) => {$(
+            if $k < input {
+                // SAFETY: The value is within the stack's length.
+                v[$k] = unsafe { window.add(input - 1 - $k).read() };
+            }
+        )*};
+    }
+    inputs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    v
+}
+
+/// Writes the output words of superinstruction `I` from the values `v` of its plan to `window`.
+///
+/// # Safety
+///
+/// `window` must have room for the `out_len` words of the pattern.
+#[inline]
+unsafe fn scatter<const I: usize>(window: *mut Word, v: &[Word; VALS]) {
+    let (input, out_len) = (Pattern::<I>::PLAN.input, Pattern::<I>::PLAN.out_len);
+    macro_rules! outputs {
+        ($($k:literal)*) => {$(
+            if $k < out_len {
+                let id = Pattern::<I>::PLAN.out[$k] as usize % VALS;
+                // A slot keeps its word when it holds the input that was there.
+                if !(id < input && input - 1 - id == $k) {
+                    // SAFETY: The slot is below the checked limit.
+                    unsafe { window.add($k).write(v[id]) };
+                }
+            }
+        )*};
+    }
+    outputs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+}
+
 /// Runs superinstruction `I` with `C`'s instructions.
 #[inline(always)]
 fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
@@ -446,11 +514,11 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     stack: StackMut<'_>,
     state: &mut InterpreterState<'_, '_, T>,
 ) -> Result {
-    let input = const { plan(PATTERNS[I]).input };
-    let growth = const { PATTERNS[I].stack_bounds().1 };
-    let out_len = const { plan(PATTERNS[I]).out_len };
-    let len = const { PATTERNS[I].len() };
-    let span = const { PATTERNS[I].offsets()[PATTERNS[I].len()] };
+    let input = Pattern::<I>::PLAN.input;
+    let growth = Pattern::<I>::GROWTH;
+    let out_len = Pattern::<I>::PLAN.out_len;
+    let len = Pattern::<I>::LEN;
+    let span = Pattern::<I>::OFFSETS[Pattern::<I>::LEN];
 
     // SAFETY: Words below the length are initialized, and the dispatch checked the stack bounds
     // (see `admits`), which keep every access in bounds.
@@ -461,32 +529,24 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     // SAFETY: The stack holds `input` words.
     let window = unsafe { base.add(height - input) };
     let code = pc.as_ptr();
-    let mut v = [Word::ZERO; VALS];
-
-    macro_rules! inputs {
-        ($($k:literal)*) => {$(
-            if $k < input {
-                // SAFETY: The value is within the stack's length.
-                v[$k] = unsafe { window.add(input - 1 - $k).read() };
-            }
-        )*};
-    }
-    inputs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    // SAFETY: The window holds the `input` words.
+    let mut v = unsafe { gather::<I>(window) };
 
     macro_rules! steps {
         ($($i:literal)*) => {$(
-            if $i < len {
+            if const { $i < Pattern::<I>::LEN } {
                 let op = const { PATTERNS[I].op($i) };
-                let step = const { plan(PATTERNS[I]).steps[$i] };
-                let [a, b, out] = [step.inputs[0], step.inputs[1], step.output].map(|k| k as usize % VALS);
-                if let op::PUSH0..=op::PUSH32 = op {
+                let step = Pattern::<I>::PLAN.steps[$i];
+                let (a, b, out) =
+                    (step.inputs[0] as usize % VALS, step.inputs[1] as usize % VALS, step.output as usize % VALS);
+                if const { matches!(PATTERNS[I].op($i), op::PUSH0..=op::PUSH32) } {
                     // SAFETY: The immediate is in the padded code.
                     v[out] = unsafe { immediate(code.add(step.imm as usize), (op - op::PUSH0) as usize) };
-                } else if !is_structural(op) {
+                } else if const { !is_structural(PATTERNS[I].op($i)) } {
                     let Some(logic) = (const { C::OPCODE_CONFIG.slot_logic(PATTERNS[I].op($i)) }) else {
                         unreachable!()
                     };
-                    let before = const { StaticGas::<T, C>::charges(PATTERNS[I]).before[$i] };
+                    let before = Charged::<T, C, I>::CHARGES.before[$i];
                     if before != 0 {
                         spend(state, before)?;
                     }
@@ -499,7 +559,7 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
                     let used = logic.inputs.max(logic.outputs) as usize;
                     // The opcode sees its own place in the code.
                     // SAFETY: The opcode is in the code.
-                    let mut here = Pc::new(unsafe { code.add(const { PATTERNS[I].offsets()[$i] }) });
+                    let mut here = Pc::new(unsafe { code.add(Pattern::<I>::OFFSETS[$i]) });
                     // SAFETY: `slots` holds the `used` words of the opcode.
                     unsafe { (logic.run)(&mut here, state, &mut slots[..used])? };
                     if logic.outputs == 1 {
@@ -510,27 +570,16 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
         )*};
     }
     steps!(0 1 2 3 4 5 6 7);
-    let after = const { StaticGas::<T, C>::charges(PATTERNS[I]).after };
+    let after = Charged::<T, C, I>::CHARGES.after;
     if after != 0 {
         spend(state, after)?;
     }
 
-    macro_rules! outputs {
-        ($($k:literal)*) => {$(
-            if $k < out_len {
-                let id = const { plan(PATTERNS[I]).out[$k] as usize % VALS };
-                // A slot keeps its word when it holds the input that was there.
-                if !(id < input && input - 1 - id == $k) {
-                    // SAFETY: The slot is below the checked limit.
-                    unsafe { window.add($k).write(v[id]) };
-                }
-            }
-        )*};
-    }
-    outputs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    // SAFETY: The window has room for the `out_len` words.
+    unsafe { scatter::<I>(window, &v) };
     *stack_len = height - input + out_len;
 
-    let [target, cond] = const { plan(PATTERNS[I]).jump };
+    let [target, cond] = Pattern::<I>::PLAN.jump;
     let taken = target != NONE && (cond == NONE || !v[cond as usize % VALS].is_zero_limbs());
     if !taken {
         if target != NONE {
@@ -540,10 +589,10 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
         unsafe { pc.advance_unchecked(span) };
         return Ok(());
     }
-    match const { PATTERNS[I].static_jump() } {
+    match Pattern::<I>::STATIC_JUMP {
         // Translation fused this jump only because its constant target is a jump destination.
         Some(n) if n <= 8 => {
-            let at = const { PATTERNS[I].offsets()[PATTERNS[I].len() - 2] + 1 };
+            let at = Pattern::<I>::OFFSETS[Pattern::<I>::LEN - 2] + 1;
             // SAFETY: The immediate is in the padded code.
             let target = (unsafe {
                 u64::from_be_bytes(code.add(at).cast::<[u8; 8]>().read_unaligned()) >> (8 * (8 - n))

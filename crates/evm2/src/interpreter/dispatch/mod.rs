@@ -451,6 +451,11 @@ where
         if Self::TABLE.matcher.is_active() { Some(Self::TABLE) } else { None };
 }
 
+/// The superinstruction table of each spec of selector `F`.
+///
+/// A spec whose opcode revisions equal its predecessor's, and that fuses the same sequences, reuses
+/// the predecessor's table, as the plain tables do: its own would be another copy of the
+/// superinstructions.
 const fn selector_sx_tables<T, F, const CUSTOM_SPEC_ID: u32>()
 -> [Option<&'static SxTable<T>>; crate::SpecId::COUNT]
 where
@@ -462,7 +467,20 @@ where
             [$(SelectorSxTable::<$t, $f, CUSTOM_SPEC_ID, { crate::SpecId::$spec as u32 }>::SX,)*]
         };
     }
-    crate::for_each_spec!([T, F] tables)
+    let mut tables = crate::for_each_spec!([T, F] tables);
+    let configs = SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG;
+    let mut i = 1;
+    while i < crate::SpecId::COUNT {
+        if configs[i].same_revisions(configs[i - 1])
+            && let (Some(table), Some(previous)) = (tables[i], tables[i - 1])
+            && table.matcher.signature().0 == previous.matcher.signature().0
+            && table.matcher.signature().1 == previous.matcher.signature().1
+        {
+            tables[i] = tables[i - 1];
+        }
+        i += 1;
+    }
+    tables
 }
 
 pub(crate) struct SelectorInstrTables<T, F, const CUSTOM_SPEC_ID: u32>(
