@@ -5,9 +5,8 @@ use crate::tracing::{
     config::TraceStyle,
     js::{
         bindings::{
-            CallFrame, Contract, FrameKind, FrameResult, JsEvmContext, OpcodeNames, PreStep,
-            ReusableCallFrame, ReusableEvmDb, ReusableFrameResult, ReusableStepLog, StepInfo,
-            StepSnapshot,
+            CallFrame, Contract, FrameKind, FrameResult, JsEvmContext, PreStep, ReusableCallFrame,
+            ReusableEvmDb, ReusableFrameResult, ReusableStepLog, StepInfo, StepSnapshot,
         },
         builtins::{PrecompileList, register_builtins, to_serde_value},
     },
@@ -61,7 +60,7 @@ pub const RECURSION_LIMIT: usize = 128;
 /// Reused pre-execution data for one call depth. Parents remain pending during child execution.
 #[derive(Debug, Default)]
 struct PendingStep {
-    snapshot: StepSnapshot,
+    snapshot: alloc::boxed::Box<StepSnapshot>,
     /// The remaining gas plus spilled state gas when the step started.
     gas_before: u64,
     frame_refund: i64,
@@ -105,14 +104,12 @@ pub struct JsInspector {
     exit_fn: Option<JsObject>,
     /// Executed before each instruction is executed.
     step_fn: Option<JsObject>,
-    /// Lazily initialized opcode names shared across transaction resets.
-    op_names: OpcodeNames,
     /// Reused step wrapper to avoid rebuilding the JS object graph per opcode.
     reusable_step_log: ReusableStepLog,
     /// Reused frame wrapper to avoid rebuilding the JS object graph per enter callback.
-    reusable_call_frame: ReusableCallFrame,
+    reusable_call_frame: Option<ReusableCallFrame>,
     /// Reused frame wrapper to avoid rebuilding the JS object graph per exit callback.
-    reusable_frame_result: ReusableFrameResult,
+    reusable_frame_result: Option<ReusableFrameResult>,
     /// Reused database wrapper shared by all callbacks.
     reusable_db: ReusableEvmDb,
     /// Keeps track of the current call stack.
@@ -197,9 +194,8 @@ impl JsInspector {
         let JsTracerObject { obj, result_fn, fault_fn, enter_fn, exit_fn, step_fn } =
             JsTracerObject::evaluate(&script, &config, &mut ctx)?;
 
-        let op_names = OpcodeNames::new();
         let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
-            reusables(&mut ctx, op_names.clone())?;
+            reusables(&mut ctx, enter_fn.is_some())?;
 
         Ok(Self {
             ctx,
@@ -214,7 +210,6 @@ impl JsInspector {
             enter_fn,
             exit_fn,
             step_fn,
-            op_names,
             reusable_step_log,
             reusable_call_frame,
             reusable_frame_result,
@@ -259,7 +254,7 @@ impl JsInspector {
         // user-defined properties or restore overwritten methods. Rebuild them once per
         // transaction, while retaining the parsed script and reusing wrappers within a transaction.
         let (reusable_step_log, reusable_call_frame, reusable_frame_result, reusable_db) =
-            reusables(&mut self.ctx, self.op_names.clone())?;
+            reusables(&mut self.ctx, enter_fn.is_some())?;
 
         self.reusable_step_log = reusable_step_log;
         self.reusable_call_frame = reusable_call_frame;
@@ -412,16 +407,20 @@ impl JsInspector {
 
     fn try_enter(&mut self, frame: CallFrame) -> JsResult<()> {
         if let Some(enter_fn) = &self.enter_fn {
-            self.reusable_call_frame.update(frame);
-            enter_fn.call(&self.this, &[self.reusable_call_frame.value()], &mut self.ctx)?;
+            let frame_object =
+                self.reusable_call_frame.as_ref().expect("wrapper for registered hook");
+            frame_object.update(frame);
+            enter_fn.call(&self.this, &[frame_object.value()], &mut self.ctx)?;
         }
         Ok(())
     }
 
     fn try_exit(&mut self, frame: FrameResult) -> JsResult<()> {
         if let Some(exit_fn) = &self.exit_fn {
-            self.reusable_frame_result.update(frame);
-            exit_fn.call(&self.this, &[self.reusable_frame_result.value()], &mut self.ctx)?;
+            let frame_object =
+                self.reusable_frame_result.as_ref().expect("wrapper for registered hook");
+            frame_object.update(frame);
+            exit_fn.call(&self.this, &[frame_object.value()], &mut self.ctx)?;
         }
         Ok(())
     }
@@ -1065,19 +1064,20 @@ impl JsTracerObject {
 
 /// Creates the callback objects of a tracer.
 ///
-/// Setting their properties walks the prototype chain, so tracer code can make it throw.
+/// Setting their properties walks the prototype chain, so tracer code can make it throw. The frame
+/// wrappers exist only when the tracer has its `enter` and `exit` hooks, which come together.
 fn reusables(
     ctx: &mut Context,
-    op_names: OpcodeNames,
+    has_frame_hooks: bool,
 ) -> Result<
-    (ReusableStepLog, ReusableCallFrame, ReusableFrameResult, ReusableEvmDb),
+    (ReusableStepLog, Option<ReusableCallFrame>, Option<ReusableFrameResult>, ReusableEvmDb),
     JsInspectorError,
 > {
-    let create = || {
+    let mut create = || {
         Ok::<_, JsError>((
-            ReusableStepLog::new(ctx, op_names)?,
-            ReusableCallFrame::new(ctx)?,
-            ReusableFrameResult::new(ctx)?,
+            ReusableStepLog::new(ctx)?,
+            has_frame_hooks.then(|| ReusableCallFrame::new(ctx)).transpose()?,
+            has_frame_hooks.then(|| ReusableFrameResult::new(ctx)).transpose()?,
             ReusableEvmDb::new(ctx)?,
         ))
     };
