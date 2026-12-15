@@ -517,7 +517,6 @@ fn run<T: EvmTypesHost, C: EvmConfig<T>, const I: usize>(
     let input = Pattern::<I>::PLAN.input;
     let growth = Pattern::<I>::GROWTH;
     let out_len = Pattern::<I>::PLAN.out_len;
-    let len = Pattern::<I>::LEN;
     let span = Pattern::<I>::OFFSETS[Pattern::<I>::LEN];
 
     // SAFETY: Words below the length are initialized, and the dispatch checked the stack bounds
