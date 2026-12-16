@@ -1,8 +1,12 @@
+use super::backend::Backend;
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Debug, Parser)]
 pub(crate) struct Options {
+    /// Compare evm2 with revm and/or evm2-jit. Select evm2 alone for timing.
+    #[arg(long, global = true, value_delimiter = ',', default_value = "evm2,revm")]
+    pub(super) backends: Vec<Backend>,
     /// Seed used for deterministic structured generation. Random if omitted.
     #[arg(long, global = true)]
     pub(crate) seed: Option<u64>,

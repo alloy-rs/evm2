@@ -1206,6 +1206,7 @@ mod custom_host_tests {
             config.set_instruction::<added>(ADDED_OPCODE, 2);
             config.set_instruction::<added>(op::DUPN, 2);
             config.set_instruction::<added>(op::MCOPY, 3);
+            config.remove_instruction(op::BLOBBASEFEE);
             config
         };
     }
@@ -1428,6 +1429,25 @@ mod custom_host_tests {
         assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
         assert_eq!(interpreted.output()[24..], 0x1234_u64.to_be_bytes());
         assert_eq!(compiled.output(), interpreted.output());
+    }
+
+    #[test]
+    fn host_table_with_removed_opcode_stops_at_end_of_code() {
+        // The code ends without a terminator, so both runners stop on the implicit `STOP`.
+        let (compiled_stop, compiled, stop, interpreted) =
+            run_both(table_host(), &[op::PUSH0, op::PUSH0, op::POP]);
+        assert_eq!(stop, InstrStop::Stop);
+        assert_eq!(compiled_stop, Some(stop));
+        assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
+    }
+
+    #[test]
+    fn host_table_removed_opcode_halts_as_in_interpreter() {
+        let (compiled_stop, compiled, stop, interpreted) =
+            run_both(table_host(), &[op::PUSH0, op::BLOBBASEFEE, op::STOP]);
+        assert_eq!(stop, InstrStop::NotActivated);
+        assert_eq!(compiled_stop, Some(stop));
+        assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
     }
 
     #[test]
