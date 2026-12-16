@@ -1162,7 +1162,9 @@ impl Bytecode<'_> {
             finish_block(cfg, start, current_end);
         }
 
-        // Build edges based on known control flow.
+        // Build edges based on known control flow. Blocks are visited in order, so
+        // `edge_from[b] == Some(bid)` iff `b` is already a successor of `bid`.
+        let mut edge_from = IndexVec::<Block, _>::from_vec(vec![None; cfg.blocks.len()]);
         for bid in cfg.blocks.indices() {
             let term = &self.insts[cfg.blocks[bid].terminator()];
 
@@ -1178,6 +1180,7 @@ impl Bytecode<'_> {
             {
                 cfg.blocks[target_block].preds.push(bid);
                 cfg.blocks[bid].succs.push(target_block);
+                edge_from[target_block] = Some(bid);
             }
 
             // Jump edges: static single-target, or multi-jump.
@@ -1187,7 +1190,7 @@ impl Bytecode<'_> {
             {
                 for &t in targets {
                     if let Some(target_block) = resolve(t)
-                        && !cfg.blocks[bid].succs.contains(&target_block)
+                        && edge_from[target_block].replace(bid) != Some(bid)
                     {
                         cfg.blocks[target_block].preds.push(bid);
                         cfg.blocks[bid].succs.push(target_block);
