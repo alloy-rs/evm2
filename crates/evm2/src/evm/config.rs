@@ -68,7 +68,9 @@ pub trait EvmTypesHost: Sized + 'static {
     /// Enables [`Self::before_message`], [`Self::message_start`] and [`Self::message_end`].
     const MESSAGE_HOOKS: bool = false;
 
-    /// Checks the message after inspector edits, before depth, balance and creation checks.
+    /// Checks a dispatched message after inspector edits, before frame setup.
+    /// Opcode-level checks, such as EIP-8037 create prechecks, run first.
+    ///
     /// Halted messages and inspector replacements skip this hook. Returning `Some(data)`
     /// reverts with that data and all forwarded gas, skipping setup and both start/end hooks.
     /// The inspector still sees the revert. An execution error aborts the transaction.
