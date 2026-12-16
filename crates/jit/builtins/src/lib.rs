@@ -923,7 +923,12 @@ fn load_acc_and_calc_gas<T: EvmTypesHost>(
         if delegated_account.is_cold {
             cost += additional_cold_cost;
         }
-        code = delegated_account.code;
+        // The access above is charged either way: only the code that runs changes.
+        code = if ecx.host().delegation_resolves_to_empty_code(&delegated_address) {
+            Bytecode::default()
+        } else {
+            delegated_account.code
+        };
         code_address = delegated_address;
     }
     let features = ecx.version().features;
@@ -1023,6 +1028,15 @@ pub unsafe fn __revmc_builtin_selfdestruct<T: EvmTypesHost>(
     // State gas for new account creation (EIP-8037).
     if ecx.enables(EvmFeatures::EIP8037) && should_charge_topup {
         ecx.gas.spend_state(ecx.gas_params().new_account_state_gas())?;
+    }
+
+    // The revert undoes the self-destruction above.
+    if ecx
+        .host()
+        .selfdestruct_reverts(address)
+        .map_err(|error| ecx.interpreter_mut().fail(error))?
+    {
+        return Err(InstrStop::Revert.into());
     }
 
     if !res.previously_destroyed {

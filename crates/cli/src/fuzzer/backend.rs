@@ -145,9 +145,18 @@ pub(super) enum Failure {
     #[cfg(feature = "jit")]
     NoFrame,
     Mismatch {
-        backend: Backend,
+        kinds: Mismatch,
         details: String,
     },
+}
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Mismatch: u8 {
+        const REVM = 1;
+        const JIT = 2;
+        const JIT_RESULTS = 4;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -191,24 +200,28 @@ impl Backends {
         let baseline = self.interpreter.run(case);
         #[cfg(feature = "jit")]
         let compiled = self.jit.as_mut().map(|jit| jit.run(case));
+        let mut kinds = Mismatch::empty();
+        let mut details = String::new();
+        if let Some(got) = reference
+            && got != baseline
+        {
+            kinds.insert(Mismatch::REVM);
+            details = format!("\nrevm: {got:#?}");
+        }
         #[cfg(feature = "jit")]
         if let (Some(jit), Some(Ok(got))) = (&self.jit, &compiled)
             && (*got != baseline || jit.executor.results != self.interpreter.results)
         {
-            return Err(Failure::Mismatch {
-                backend: Backend::Evm2Jit,
-                details: format!(
-                    "evm2: {baseline:#?} {:#?}\nevm2-jit: {got:#?} {:#?}",
-                    self.interpreter.results, jit.executor.results
-                ),
-            });
+            kinds.insert(if *got != baseline { Mismatch::JIT } else { Mismatch::JIT_RESULTS });
+            details = format!(
+                " {:#?}\nevm2-jit: {got:#?} {:#?}{details}",
+                self.interpreter.results, jit.executor.results
+            );
         }
-        if let Some(got) = reference
-            && got != baseline
-        {
+        if !kinds.is_empty() {
             return Err(Failure::Mismatch {
-                backend: Backend::Revm,
-                details: format!("evm2: {baseline:#?}\nrevm: {got:#?}"),
+                kinds,
+                details: format!("evm2: {baseline:#?}{details}"),
             });
         }
         #[cfg(feature = "jit")]
@@ -325,11 +338,25 @@ fn revm_db(case: &EvmCase) -> RevmInMemoryDB {
 mod tests {
     use super::*;
     use crate::fuzzer::{case::CaseGenerator, rng::Gen};
+    use alloy_primitives::U256;
+    use evm2::interpreter::op;
 
     #[cfg(feature = "jit")]
     use crate::fuzzer::minimize::minimize_case;
-    #[cfg(feature = "jit")]
-    use evm2::interpreter::op;
+
+    #[test]
+    fn cleared_storage_keeps_the_slot_key() {
+        let mut case: EvmCase =
+            serde_json::from_str(include_str!("../../fuzzer/corpus/failures/jit-913.json"))
+                .unwrap();
+        let target = &mut case.accounts[1];
+        let address = target.address;
+        target.storage.insert(U256::ZERO, U256::ONE);
+        target.code = [op::PUSH0, op::PUSH0, op::SSTORE, op::STOP].into();
+        let outcome =
+            Backends::new(&[Backend::Evm2, Backend::Revm]).unwrap().compare(&case).unwrap();
+        assert_eq!(outcome.receipts[0].state.storage[&(address, U256::ZERO)], U256::ZERO);
+    }
 
     #[test]
     fn reused_backends_match_fresh_executors() {
@@ -381,14 +408,18 @@ mod tests {
         );
         assert!(matches!(
             backends.compare(&case),
-            Err(Failure::Mismatch { backend: Backend::Evm2Jit, .. })
+            Err(Failure::Mismatch { kinds: Mismatch::JIT_RESULTS, .. })
         ));
-        let minimized = minimize_case(&mut backends, case);
+        // A stop-only difference cannot replace a state difference or a three-way failure.
+        for required in [Mismatch::JIT, Mismatch::JIT_RESULTS | Mismatch::REVM] {
+            assert_eq!(minimize_case(&mut backends, case.clone(), required), case);
+        }
+        let minimized = minimize_case(&mut backends, case, Mismatch::JIT_RESULTS);
         assert!(minimized.tx.input.is_empty());
         assert_eq!(minimized.accounts[1].code.as_ref(), &[op::POP, op::STOP]);
         assert!(matches!(
             backends.compare(&minimized),
-            Err(Failure::Mismatch { backend: Backend::Evm2Jit, .. })
+            Err(Failure::Mismatch { kinds: Mismatch::JIT_RESULTS, .. })
         ));
         assert_eq!(backends.interpreter.results[0].stop, InstrStop::StackUnderflow);
         let jit = backends.jit.unwrap();

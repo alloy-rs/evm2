@@ -1,9 +1,7 @@
 use crate::{
     EvmTypesHost,
     interpreter::{
-        InstrStop, Result, Word, op,
-        opcode::OpCode,
-        private::{GasInstructionCx, InstructionCx},
+        GasInstructionCx, InstrStop, Result, Word, op, opcode::OpCode, private::InstructionCx,
     },
     utils::WordExt,
 };
@@ -16,12 +14,12 @@ pub fn stop() -> Result {
     Err(InstrStop::Stop)
 }
 
-#[instruction]
+#[instruction(moves_pc)]
 pub fn jump(cx: _, [target]: [Word]) -> Result {
     jump_inner(target, &mut cx)
 }
 
-#[instruction]
+#[instruction(moves_pc)]
 pub fn jumpi(cx: _, [target, cond]: [Word]) -> Result {
     if !cond.is_zero() {
         jump_inner(target, &mut cx)?;

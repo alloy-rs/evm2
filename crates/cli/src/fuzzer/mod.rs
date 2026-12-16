@@ -72,13 +72,13 @@ pub(crate) fn run(opts: Options) -> Result<(), String> {
         FuzzCommand::Corpus { path } => case_paths(&path)?,
         FuzzCommand::Minimize { path } => {
             let case = read_case(&path)?;
-            let backend = match backends.compare(&case) {
-                Err(Failure::Mismatch { backend, .. }) => backend,
+            let kinds = match backends.compare(&case) {
+                Err(Failure::Mismatch { kinds, .. }) => kinds,
                 #[cfg(feature = "jit")]
                 Err(_) => return Err(format!("{}: not compiled", path.display())),
                 Ok(_) => return Err(format!("{} does not reproduce a mismatch", path.display())),
             };
-            let minimized = minimize_case(&mut Backends::new(&[Backend::Evm2, backend])?, case);
+            let minimized = minimize_case(&mut backends, case, kinds);
             let path = write_minimized_case(&minimized)?;
             println!("ok: wrote minimized case to {}", path.display());
             return Ok(());
@@ -217,14 +217,12 @@ fn compare_case(
             }
             coverage.no_frame += 1;
         }
-        Err(Failure::Mismatch { backend, details }) => {
+        Err(Failure::Mismatch { kinds, details }) => {
             eprintln!("differential mismatch at {context}\ncase: {case:#?}\n{details}");
             if let FuzzCaseContext::Generated { seed, case_index, .. } = context {
                 let path = write_failure_case(seed, case_index, case)?;
                 eprintln!("wrote failing case to {}", path.display());
-                // Shrink only against the backend that failed, even in a three-way run.
-                let mut pair = Backends::new(&[Backend::Evm2, backend])?;
-                let minimized = minimize_case(&mut pair, case.clone());
+                let minimized = minimize_case(backends, case.clone(), kinds);
                 if minimized != *case {
                     let path = write_minimized_case(&minimized)?;
                     eprintln!("wrote minimized failing case to {}", path.display());
