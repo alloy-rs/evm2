@@ -10,6 +10,8 @@ use std::hash::Hash;
 #[derive(Debug, Default)]
 pub(crate) struct Coverage {
     cases: u64,
+    pub(super) fallbacks: u64,
+    pub(super) no_frame: u64,
     forks: HashMap<SpecId, u64>,
     tx_kinds: HashMap<FuzzTxKind, u64>,
     txs_per_case: HashMap<usize, u64>,
@@ -20,6 +22,10 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
+    pub(super) const fn skipped(&self) -> u64 {
+        self.fallbacks + self.no_frame
+    }
+
     pub(crate) fn record_case(&mut self, case: &EvmCase) {
         self.cases += 1;
         inc(&mut self.forks, case.spec);
@@ -59,6 +65,8 @@ impl Coverage {
 
     pub(crate) fn merge(&mut self, other: Self) {
         self.cases += other.cases;
+        self.fallbacks += other.fallbacks;
+        self.no_frame += other.no_frame;
         merge_counts(&mut self.forks, other.forks);
         merge_counts(&mut self.tx_kinds, other.tx_kinds);
         merge_counts(&mut self.txs_per_case, other.txs_per_case);
@@ -74,6 +82,7 @@ impl Coverage {
         }
         println!("coverage:");
         println!("  cases: {}", self.cases);
+        println!("  not compiled: {} fallbacks, {} without a frame", self.fallbacks, self.no_frame);
         print_counts("forks", &self.forks, |spec| format!("{spec:?}").to_lowercase());
         print_counts("tx kinds", &self.tx_kinds, ToString::to_string);
         print_counts("txs/case", &self.txs_per_case, ToString::to_string);
