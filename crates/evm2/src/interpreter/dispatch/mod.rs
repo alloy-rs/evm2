@@ -130,8 +130,13 @@ where
     macro_rules! assign_instruction_table_entries {
         ($($op:literal,)*) => {
             $(
-                if instruction_changed(vt, previous_opcode_config, $op) && !vt.is_unknown_opcode($op) {
-                    table[$op] = handler::<T, C, M, $op>();
+                if instruction_changed(vt, previous_opcode_config, $op) {
+                    // An opcode the config leaves out, which the previous table may define.
+                    table[$op] = if vt.is_unknown_opcode($op) {
+                        handler::<T, C, M, { op::INVALID }>()
+                    } else {
+                        handler::<T, C, M, $op>()
+                    };
                 }
             )*
         };
