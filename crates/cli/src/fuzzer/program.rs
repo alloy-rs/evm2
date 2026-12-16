@@ -961,13 +961,9 @@ mod tests {
             case.accounts[1].code = program.code.into();
             let replaced = backends.compare(&case).unwrap().output.unwrap();
             assert_eq!(output.len(), replaced.len());
-            assert!(
-                output
-                    .chunks_exact(32)
-                    .zip(replaced.chunks_exact(32))
-                    .any(|(a, b)| a[..8] != b[..8]),
-                "seed {seed}"
-            );
+            let (words, _) = output.as_chunks::<32>();
+            let (replaced_words, _) = replaced.as_chunks::<32>();
+            assert!(words.iter().zip(replaced_words).any(|(a, b)| a[..8] != b[..8]), "seed {seed}");
         }
     }
 
