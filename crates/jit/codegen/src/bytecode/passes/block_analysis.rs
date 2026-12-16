@@ -323,7 +323,7 @@ impl MemWords {
         Self { words: SmallVec::new(), pristine: !stack_observed }
     }
 
-    /// Returns whether [`Self::transfer`] may clear words for `opcode`, which scans every word.
+    /// Returns whether [`Self::transfer`] may clear words for `opcode`.
     const fn is_write(opcode: u8) -> bool {
         matches!(
             opcode,
@@ -434,7 +434,10 @@ impl MemWords {
             (Some(offset), len) => {
                 // Inline immediates are below 2^31, so these sums cannot overflow.
                 let end = len.map_or(u32::MAX, |len| offset.last + len);
-                self.words.retain(|&mut (o, _)| o + 32 <= offset.start || end <= o);
+                // Words are sorted and disjoint, so the overlapped ones are a contiguous run.
+                let start = self.words.partition_point(|&(o, _)| o + 32 <= offset.start);
+                let n = self.words[start..].partition_point(|&(o, _)| o < end);
+                self.words.drain(start..start + n);
             }
             (None, _) => self.words.clear(),
         }
@@ -2888,6 +2891,24 @@ pub(crate) mod tests {
             SpecId::AMSTERDAM,
         );
         assert_no_dead_gap_in_blocks(&bytecode);
+    }
+
+    /// A memory write searches for the words it overlaps instead of scanning every word. A scan
+    /// would overflow on `o + 32` for the word near `u32::MAX`, which a search near offset 0 never
+    /// reaches.
+    #[test]
+    fn mem_words_clobber_searches() {
+        let mut mem = MemWords::default();
+        for k in 0..16 {
+            mem.set(k * 32, AbsValue::Top);
+        }
+        mem.set(u32::MAX - 8, AbsValue::Top);
+        mem.clobber(Some((0..=0).into()), Some(1));
+        // Writing 32 bytes at an offset in 100..=200 overlaps the words at 96 through 224.
+        mem.clobber(Some((100..=200).into()), Some(32));
+        let offsets = mem.words.iter().map(|&(o, _)| o).collect::<Vec<_>>();
+        assert_eq!(offsets[..4], [32, 64, 256, 288]);
+        assert_eq!(offsets.len(), 16 + 1 - 1 - 5);
     }
 
     #[test]
