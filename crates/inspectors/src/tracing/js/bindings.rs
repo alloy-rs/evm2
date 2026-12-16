@@ -132,8 +132,8 @@ pub(crate) struct ReusableStepLog {
 }
 
 impl ReusableStepLog {
-    pub(crate) fn new(ctx: &mut Context, op_names: OpcodeNames) -> JsResult<Self> {
-        let state = Shared::new(StepLogState::new(op_names));
+    pub(crate) fn new(ctx: &mut Context) -> JsResult<Self> {
+        let state = Shared::new(StepLogState::new());
         let object = JsObject::with_object_proto(ctx.intrinsics());
 
         object.set(js_string!("op"), build_step_op_object(state.clone(), ctx)?, false, ctx)?;
@@ -192,7 +192,7 @@ impl ReusableStepLog {
     /// so callers cannot leak it, and the input borrows remain live throughout the callback.
     pub(crate) fn with_scope<'a, R>(
         &'a self,
-        snapshot: &'a mut StepSnapshot,
+        snapshot: &'a mut Box<StepSnapshot>,
         stack: &'a [U256],
         memory: &'a [u8],
         info: StepInfo<'_>,
@@ -694,14 +694,13 @@ impl StepSnapshot {
 
 #[derive(Debug)]
 struct StepLogState {
-    snapshot: StepSnapshot,
+    snapshot: Box<StepSnapshot>,
     cost: u64,
     refund: u64,
     depth: u64,
     error: Option<String>,
     contract: Contract,
     call_id: u64,
-    op_names: OpcodeNames,
 }
 
 impl core::ops::Deref for StepLogState {
@@ -718,44 +717,35 @@ impl core::ops::DerefMut for StepLogState {
 }
 
 impl StepLogState {
-    fn new(op_names: OpcodeNames) -> Self {
+    fn new() -> Self {
         Self {
-            snapshot: StepSnapshot::default(),
+            snapshot: Box::default(),
             cost: 0,
             refund: 0,
             depth: 0,
             error: None,
             contract: Contract::default(),
             call_id: 0,
-            op_names,
         }
     }
 }
 
-/// Lazily initialized JS strings of all opcode names.
-///
-/// The first `log.op.toString()` call initializes the table; subsequent calls do not allocate.
-/// The table is shared by all step log objects an inspector creates, so rebuilding the objects on
-/// `fuse` does not rebuild the strings.
-#[derive(Clone, Debug)]
-pub(crate) struct OpcodeNames(Rc<OnceCell<Box<[JsString]>>>);
+std::thread_local! {
+    /// These immutable strings contain no references to tracer objects or JavaScript realms.
+    static OP_NAMES: [OnceCell<JsString>; 256] = const { [const { OnceCell::new() }; 256] };
+}
 
-impl OpcodeNames {
-    pub(crate) fn new() -> Self {
-        Self(Rc::new(OnceCell::new()))
-    }
-
-    fn get(&self, op: u8) -> JsString {
-        let names = self.0.get_or_init(|| {
-            (0..=u8::MAX)
-                .map(|op| match OpCode::new(op) {
-                    Some(op) => JsString::from(op.as_str()),
-                    None => JsString::from(format!("opcode {op:x} not defined").as_str()),
-                })
-                .collect()
-        });
-        names[op as usize].clone()
-    }
+/// Returns the JS string of an opcode name, allocated on first use of each name on the current
+/// thread.
+fn opcode_name(op: u8) -> JsString {
+    let name = || match OpCode::new(op) {
+        Some(known) => JsString::from(known.as_str()),
+        None => JsString::from(format!("opcode {op:#x} not defined").as_str()),
+    };
+    // An embedder can still request a name after this thread's cache was destroyed.
+    OP_NAMES
+        .try_with(|names| names[usize::from(op)].get_or_init(name).clone())
+        .unwrap_or_else(|_| name())
 }
 
 /// Pre-execution view of the stack, reconstructed from the post-execution stack and the items the
@@ -825,7 +815,7 @@ impl StackView {
 ///
 /// Opcodes only ever expand memory or overwrite a single range, so restoring that range and
 /// truncating to the pre-execution length yields the pre-execution memory. Call output ranges are
-/// also saved because evm2 reports `step_end` after the child has returned.
+/// not saved: the step of a call runs before the child, and the output is written after it.
 #[derive(Debug, Default)]
 struct MemoryView {
     /// Pre-execution length.
@@ -910,8 +900,6 @@ fn memory_write_range(op: u8, stack: &[U256]) -> Option<(usize, usize)> {
             (peek(0)?, peek(2)?)
         }
         opcode::EXTCODECOPY => (peek(1)?, peek(3)?),
-        opcode::CALL | opcode::CALLCODE => (peek(5)?, peek(6)?),
-        opcode::DELEGATECALL | opcode::STATICCALL => (peek(4)?, peek(5)?),
         _ => return None,
     };
     Some((usize::try_from(offset).ok()?, usize::try_from(size).ok()?))
@@ -942,7 +930,7 @@ fn build_step_op_object(state: Shared<StepLogState>, ctx: &mut Context) -> JsRes
     });
     let to_string = state_fn(ctx, state, 0, |state, _, _| {
         let state = state.borrow();
-        Ok(state.op_names.get(state.op).into())
+        Ok(opcode_name(state.op).into())
     });
 
     obj.set(js_string!("toNumber"), to_number, false, ctx)?;
@@ -1189,7 +1177,7 @@ mod tests {
         contract: &'a Contract,
         f: impl FnOnce() -> R,
     ) -> R {
-        let mut snapshot = StepSnapshot::default();
+        let mut snapshot = Box::<StepSnapshot>::default();
         snapshot.record(PreStep {
             pc: 0,
             op,
@@ -1229,7 +1217,7 @@ mod tests {
         register_builtins(&mut ctx).unwrap();
 
         let memory = RefCell::new(Vec::new());
-        let reusable_step = ReusableStepLog::new(&mut ctx, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut ctx).unwrap();
         with_step(&reusable_step, 0, &[], &memory, &contract, || {
             let s = "({
                 caller: function(log) { return log.contract.getCaller(); },
@@ -1588,7 +1576,7 @@ mod tests {
         let stack = [U256::from(35000); 3];
         let memory = RefCell::new(Vec::new());
         let contract = Contract::default();
-        let reusable_step = ReusableStepLog::new(&mut context, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut context).unwrap();
         with_step(&reusable_step, 0, &stack, &memory, &contract, || {
             step_fn.call(&eval, &[reusable_step.value()], &mut context).unwrap();
         });
@@ -1658,7 +1646,7 @@ mod tests {
         let stack = [U256::from(35000); 3];
         let memory = RefCell::new(Vec::new());
         let contract = Contract::default();
-        let reusable_step = ReusableStepLog::new(&mut context, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut context).unwrap();
         with_step(&reusable_step, 85, &stack, &memory, &contract, || {
             step_fn.call(&eval, &[reusable_step.value()], &mut context).unwrap();
         });
@@ -1669,10 +1657,31 @@ mod tests {
     }
 
     #[test]
+    fn test_opcode_names() {
+        let mut ctx = Context::default();
+        register_builtins(&mut ctx).unwrap();
+        let log = ReusableStepLog::new(&mut ctx).unwrap();
+        let name =
+            ctx.eval(Source::from_bytes("(function(log) { return log.op.toString(); })")).unwrap();
+        let name = name.as_callable().unwrap();
+
+        let memory = RefCell::new(Vec::new());
+        let contract = Contract::default();
+        for (op, expected) in
+            [(0x01, "ADD"), (0x0c, "opcode 0xc not defined"), (0xef, "opcode 0xef not defined")]
+        {
+            with_step(&log, op, &[], &memory, &contract, || {
+                let res = name.call(&JsValue::undefined(), &[log.value()], &mut ctx).unwrap();
+                assert_eq!(res.to_string(&mut ctx).unwrap().to_std_string().unwrap(), expected);
+            });
+        }
+    }
+
+    #[test]
     fn test_scopes_revoke_access_on_return_error_and_unwind() {
         let mut ctx = Context::default();
         register_builtins(&mut ctx).unwrap();
-        let log = ReusableStepLog::new(&mut ctx, OpcodeNames::new()).unwrap();
+        let log = ReusableStepLog::new(&mut ctx).unwrap();
         let db = ReusableEvmDb::new(&mut ctx).unwrap();
         ctx.global_object().set(js_string!("savedLog"), log.value(), false, &mut ctx).unwrap();
         ctx.global_object().set(js_string!("savedDb"), db.value(), false, &mut ctx).unwrap();
@@ -1797,6 +1806,13 @@ mod tests {
         );
         assert_eq!(view.patch_offset, 4);
         assert_eq!(view.patch, pre[4..6]);
+
+        // STATICCALL: gas, address, args = 0, 0, ret = 8, 16. The step runs before the child writes
+        // the output, so nothing is saved.
+        let mut view = MemoryView::default();
+        let stack = [U256::from(16), U256::from(8), U256::ZERO, U256::ZERO, U256::ONE, U256::ONE];
+        view.record(opcode::STATICCALL, &stack, &pre);
+        assert!(view.patch.is_empty());
 
         // out of range operands fail without writing
         let mut view = MemoryView::default();

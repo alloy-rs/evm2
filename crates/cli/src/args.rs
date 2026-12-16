@@ -14,7 +14,7 @@ pub(crate) struct Args {
 pub(crate) enum Command {
     /// Capture a mainnet block range from JSON-RPC into an EEST fixture.
     Capture(Capture),
-    /// Run the differential fuzzer against revm.
+    /// Run the differential EVM fuzzer.
     Fuzzer(crate::fuzzer::Options),
     /// List the test/case names in an EEST fixture (usable with `--filter-test`).
     List(List),

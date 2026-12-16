@@ -197,7 +197,7 @@ pub trait Host<T: EvmTypesHost> {
     /// for the opcode's static gas, a value transfer, the account access of the target and of its
     /// EIP-7702 delegate and a new account, forwards at most all but one 64th of the remaining gas,
     /// sets the message's code, code address, gas limit and reservoir, executes it and merges the
-    /// child's gas into `gas`, as [`call_with`](super::instructions::call_with) does.
+    /// child's gas into `gas`, as the [`call`](super::instructions::call) instruction does.
     ///
     /// A child that reverts or halts returns a result that is not a success. A charge that runs
     /// out of gas, a value transfer inside a static frame and a fatal child stop return
@@ -214,6 +214,48 @@ pub trait Host<T: EvmTypesHost> {
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, HostError> {
         super::instructions::execute_call(self, gas, message)
+    }
+
+    /// Executes a create message from outside an interpreter frame, such as from a precompile or a
+    /// host instruction that runs native code, with the charges of the create opcode of its kind.
+    ///
+    /// Fill in [`MessageExt::kind`](super::MessageExt::kind) (`Create` or `Create2`), the depth,
+    /// caller, value, initcode as an owned [`input`](super::MessageExt::input),
+    /// [`salt`](super::MessageExt::salt) of a `Create2`,
+    /// [`caller_is_static`](super::MessageExt::caller_is_static) and extension as the opcode does.
+    /// This charges `gas` for the opcode's static gas and creation cost (`CREATE2` hashing
+    /// included), derives the created address from the caller's nonce or the salt, charges the
+    /// EIP-8037 account-creation state gas, forwards all but one 64th of the remaining gas, sets
+    /// the message's destination, code, gas limit and reservoir, executes it and merges the child's
+    /// gas into `gas`, as [`create_with`](super::instructions::create_with) does.
+    ///
+    /// The opcode checks the EIP-3860 initcode size limit and charges the initcode word cost
+    /// before it reads the initcode from memory. Like the memory expansion, those are left to the
+    /// caller: to charge as the opcode does, reject initcode longer than
+    /// [`Version::max_initcode_size`](crate::Version::max_initcode_size) and charge
+    /// [`GasParams::initcode_cost`](crate::version::GasParams::initcode_cost) first while
+    /// [`EvmFeatures::EIP3860`](crate::EvmFeatures::EIP3860) is active.
+    ///
+    /// A successful creation returns the created address in
+    /// [`created_address`](MessageResultExt::created_address), and a reverted one its revert data
+    /// in the output; any other failure returns no created address. A creation that EIP-8037
+    /// refuses before accessing its destination (call depth, balance or nonce) returns that stop
+    /// without executing, after charging only the static gas and creation cost. A charge that runs
+    /// out of gas, a creation inside a static frame and a fatal child stop return
+    /// [`HostError::Halt`].
+    ///
+    /// Implementations should not override this, so that it keeps charging as the opcodes do.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the message kind is not a create kind or its input is a range of the caller's
+    /// memory.
+    fn execute_create(
+        &mut self,
+        gas: &mut GasTracker,
+        message: &mut Message<T>,
+    ) -> Result<MessageResult<T>, HostError> {
+        super::instructions::execute_create(self, gas, message)
     }
 
     /// Registers the current contract for self-destruction.
@@ -247,6 +289,15 @@ pub trait Host<T: EvmTypesHost> {
     /// [`EvmTypesHost::delegation_resolves_to_empty_code`](crate::EvmTypesHost::delegation_resolves_to_empty_code).
     fn delegation_resolves_to_empty_code(&self, _target: &Address) -> bool {
         false
+    }
+
+    /// Tells whether `SELFDESTRUCT` reverts in a frame acting for `contract`.
+    ///
+    /// `SELFDESTRUCT` asks this after charging its gas and reverts the frame without return data
+    /// when it returns `true`. The default returns `false`. [`Evm`](crate::Evm) forwards to
+    /// [`EvmTypesHost::selfdestruct_reverts`](crate::EvmTypesHost::selfdestruct_reverts).
+    fn selfdestruct_reverts(&mut self, _contract: &Address) -> Result<bool, HostError> {
+        Ok(false)
     }
 }
 
