@@ -27,7 +27,13 @@ const fn flip_sign(value: &Word) -> Word {
 /// Divides two EVM words as signed 256-bit integers.
 #[inline]
 pub fn i256_div(first: Word, second: Word) -> Word {
-    // `checked_div` fails on a zero divisor and on `i128::MIN / -1`, whose EVM result is `2^127`.
+    // `checked_div` fails on a zero divisor and on `MIN / -1`, whose EVM result does not fit.
+    if let Some(a) = to_i64(&first)
+        && let Some(b) = to_i64(&second)
+        && let Some(quotient) = a.checked_div(b)
+    {
+        return from_i128(quotient as i128);
+    }
     if let Some(a) = to_i128(&first)
         && let Some(b) = to_i128(&second)
         && let Some(quotient) = a.checked_div(b)
@@ -74,6 +80,14 @@ const fn negate_if(value: Word, mask: u64) -> Word {
         .wrapping_sub(Word::from_limbs([mask; 4]))
 }
 
+/// Returns `value` as an `i64` if it is the sign extension of its low 64 bits.
+#[inline]
+const fn to_i64(value: &Word) -> Option<i64> {
+    let [l0, l1, l2, l3] = *value.as_limbs();
+    let sign = ((l0 as i64) >> 63) as u64;
+    if l1 == sign && l2 == sign && l3 == sign { Some(l0 as i64) } else { None }
+}
+
 /// Returns `value` as an `i128` if it is the sign extension of its low 128 bits.
 #[inline]
 const fn to_i128(value: &Word) -> Option<i128> {
@@ -103,6 +117,10 @@ mod tests {
             Word::MAX,
             Word::from(3),
             Word::from(3).wrapping_neg(),
+            Word::from(i64::MAX),
+            Word::from(i64::MAX as u64 + 1),
+            Word::from(i64::MAX as u64 + 1).wrapping_neg(),
+            Word::from(i64::MAX as u64 + 2).wrapping_neg(),
             bit127 - Word::ONE,
             bit127,
             bit127 + Word::ONE,
