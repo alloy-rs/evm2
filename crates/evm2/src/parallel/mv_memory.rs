@@ -12,7 +12,7 @@ use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY, U256,
     map::{B256Map, HashMap},
 };
-use core::{fmt, hash::BuildHasher};
+use core::fmt;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -29,9 +29,61 @@ pub type TxIdx = usize;
 /// Execution attempt counter for a transaction (starts at 0, increments on each re-execution).
 pub type Incarnation = u32;
 
-const NUM_SHARDS: usize = 1024;
-const WRITE_BITMAP_WORDS: usize = 1024;
-const WRITE_BITMAP_BITS_MASK: usize = (WRITE_BITMAP_WORDS * 64) - 1;
+const NUM_SHARDS: usize = 256;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> core::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn addr_u64(addr: &Address) -> u64 {
+    let b = addr.as_slice();
+    let lo = u64::from_le_bytes([b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19]]);
+    let mid = u64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]);
+    let hi = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+    lo ^ mid.rotate_left(17) ^ hi.rotate_left(37)
+}
+
+#[inline]
+pub(crate) fn fast_shard_index(location: &MemoryLocation) -> usize {
+    let h = match location {
+        MemoryLocation::Account(addr) => mix64(addr_u64(addr) ^ 0x1111_1111_1111_1111),
+        MemoryLocation::Storage(addr, key) => {
+            let limbs = key.as_limbs();
+            let k = limbs[0]
+                ^ limbs[1].rotate_left(13)
+                ^ limbs[2].rotate_left(29)
+                ^ limbs[3].rotate_left(47);
+            mix64(addr_u64(addr) ^ mix64(k) ^ 0x2222_2222_2222_2222)
+        }
+        MemoryLocation::StorageWipe(addr) => mix64(addr_u64(addr) ^ 0x3333_3333_3333_3333),
+        MemoryLocation::Code(hash) => {
+            let b = hash.as_slice();
+            let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+            mix64(w0 ^ w3.rotate_left(23) ^ 0x4444_4444_4444_4444)
+        }
+        MemoryLocation::BlockHash(num) => {
+            let limbs = num.as_limbs();
+            mix64(limbs[0] ^ limbs[1].rotate_left(19) ^ 0x5555_5555_5555_5555)
+        }
+    };
+    (h as usize) & (NUM_SHARDS - 1)
+}
 
 /// A versioned state key tracked by [`MvMemory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -101,23 +153,72 @@ pub struct StorageDelta {
     pub sub: U256,
 }
 
+/// Per-read lock-free validation metadata kept in lockstep with [`ReadSet::reads`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadSeqMeta {
+    /// Cached shard index (`0..NUM_SHARDS`), or `u16::MAX` when unknown.
+    pub(crate) shard_idx: u16,
+    /// Observed shard `write_seq`, or `u64::MAX` when validation cannot skip via shard seq.
+    pub(crate) write_seq: u64,
+    /// Observed global `wipe_seq` for `Storage`/`StorageWipe` reads, or `u64::MAX` when unknown.
+    pub(crate) wipe_seq: u64,
+}
+
+impl ReadSeqMeta {
+    pub(crate) const UNKNOWN: Self =
+        Self { shard_idx: u16::MAX, write_seq: u64::MAX, wipe_seq: u64::MAX };
+}
+
 /// Read set captured during a single speculative execution incarnation of a transaction.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ReadSet {
     /// Deduplicated `(location, version)` pairs observed by the transaction.
     pub reads: Vec<(MemoryLocation, ReadVersion)>,
     /// Storage slots converted to commutative deltas that require no earlier absolute writer or
     /// storage wipe to exist in `MvMemory`.
     pub delta_base_checks: Vec<StorageKey>,
+    pub(crate) read_metas: Vec<ReadSeqMeta>,
+    pub(crate) delta_base_metas: Vec<ReadSeqMeta>,
     pub(crate) beneficiary_snapshot: Option<BeneficiaryReadSnapshot>,
 }
 
-impl ReadSet {
-    /// Records a read if `location` has not already been recorded in this read set.
+impl PartialEq for ReadSet {
     #[inline]
-    pub(crate) fn record(&mut self, location: MemoryLocation, version: ReadVersion) {
+    fn eq(&self, other: &Self) -> bool {
+        self.reads == other.reads
+            && self.delta_base_checks == other.delta_base_checks
+            && self.beneficiary_snapshot == other.beneficiary_snapshot
+    }
+}
+
+impl Eq for ReadSet {}
+
+impl ReadSet {
+    /// Clears all recorded entries while retaining allocated buffer capacity for reuse.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.reads.clear();
+        self.delta_base_checks.clear();
+        self.read_metas.clear();
+        self.delta_base_metas.clear();
+        self.beneficiary_snapshot = None;
+    }
+
+    /// Records a read along with its observed shard/wipe sequence metadata if `location` has not
+    /// already been recorded in this read set.
+    #[inline]
+    pub(crate) fn record_with_meta(
+        &mut self,
+        location: MemoryLocation,
+        version: ReadVersion,
+        meta: ReadSeqMeta,
+    ) {
         if !self.reads.iter().any(|(loc, _)| *loc == location) {
+            if self.read_metas.len() < self.reads.len() {
+                self.read_metas.resize(self.reads.len(), ReadSeqMeta::UNKNOWN);
+            }
             self.reads.push((location, version));
+            self.read_metas.push(meta);
         }
     }
 
@@ -147,8 +248,17 @@ impl ReadSet {
             return false;
         }
         self.reads.swap_remove(pos);
+        let meta = if pos < self.read_metas.len() {
+            self.read_metas.swap_remove(pos)
+        } else {
+            ReadSeqMeta::UNKNOWN
+        };
         if !self.delta_base_checks.contains(&sk) {
+            if self.delta_base_metas.len() < self.delta_base_checks.len() {
+                self.delta_base_metas.resize(self.delta_base_checks.len(), ReadSeqMeta::UNKNOWN);
+            }
             self.delta_base_checks.push(sk);
+            self.delta_base_metas.push(meta);
         }
         true
     }
@@ -173,7 +283,7 @@ impl WriteSet {
     /// - Ordinary changed slots emit [`MemoryLocation::Storage`].
     /// - Changed account metadata emits [`MemoryLocation::Account`] with code stripped.
     pub fn from_pending_state(pending: &PendingState) -> Self {
-        let mut writes = Vec::new();
+        let mut writes = Vec::with_capacity(pending.accounts.len().saturating_mul(2));
         for (&address, entry) in &pending.accounts {
             if let Some((code_hash, code)) = entry.changed_code() {
                 writes.push((MemoryLocation::Code(code_hash), MemoryValue::Code(code.clone())));
@@ -292,14 +402,28 @@ impl MvVersions {
 
 type ShardMap = HashMap<MemoryLocation, MvVersions>;
 
+#[repr(align(64))]
+struct MvShard {
+    write_seq: AtomicU64,
+    map: RwLock<ShardMap>,
+}
+
+const _: () = assert!(core::mem::align_of::<MvShard>() >= 64);
+
+impl MvShard {
+    #[inline]
+    fn new() -> Self {
+        Self { write_seq: AtomicU64::new(0), map: RwLock::new(ShardMap::default()) }
+    }
+}
+
 /// Reusable cross-block shard allocations for [`MvMemory`] to avoid allocating and freeing
 /// hundreds of shard hash maps on every block.
 pub struct MvMemoryScratch {
-    shard_hasher: alloy_primitives::map::DefaultHashBuilder,
-    shards: Box<[RwLock<ShardMap>]>,
-    shard_has_writes: Box<[AtomicBool]>,
-    write_bitmap: Box<[AtomicU64]>,
+    shards: Box<[MvShard]>,
     embedded_base_code: RwLock<B256Map<Bytecode>>,
+    tx_writes: Vec<Mutex<Vec<MemoryLocation>>>,
+    used_tx_count: usize,
 }
 
 impl fmt::Debug for MvMemoryScratch {
@@ -317,29 +441,33 @@ impl Default for MvMemoryScratch {
 impl MvMemoryScratch {
     /// Allocates fresh reusable shard buffers for [`MvMemory`].
     pub fn new() -> Self {
-        let shards = (0..NUM_SHARDS).map(|_| RwLock::new(ShardMap::default())).collect();
-        let shard_has_writes = (0..NUM_SHARDS).map(|_| AtomicBool::new(false)).collect();
-        let write_bitmap = (0..WRITE_BITMAP_WORDS).map(|_| AtomicU64::new(0)).collect();
+        let shards = (0..NUM_SHARDS).map(|_| MvShard::new()).collect();
         Self {
-            shard_hasher: alloy_primitives::map::DefaultHashBuilder::default(),
             shards,
-            shard_has_writes,
-            write_bitmap,
             embedded_base_code: RwLock::new(B256Map::default()),
+            tx_writes: Vec::new(),
+            used_tx_count: 0,
         }
     }
 
     fn clear_dirty(&mut self) {
-        for (i, flag) in self.shard_has_writes.iter_mut().enumerate() {
-            if *flag.get_mut() {
-                self.shards[i].get_mut().unwrap().clear();
-                *flag.get_mut() = false;
+        for shard in self.shards.iter_mut() {
+            if *shard.write_seq.get_mut() != 0 {
+                shard.map.get_mut().unwrap().clear();
+                *shard.write_seq.get_mut() = 0;
             }
         }
-        for word in self.write_bitmap.iter_mut() {
-            *word.get_mut() = 0;
+        let code_map = self.embedded_base_code.get_mut().unwrap();
+        if !code_map.is_empty() {
+            code_map.clear();
         }
-        self.embedded_base_code.get_mut().unwrap().clear();
+        for slot in self.tx_writes.iter_mut().take(self.used_tx_count) {
+            let keys = slot.get_mut().unwrap();
+            if !keys.is_empty() {
+                keys.clear();
+            }
+        }
+        self.used_tx_count = 0;
     }
 }
 
@@ -388,13 +516,12 @@ pub(crate) fn apply_beneficiary_reward(
 /// Multi-version in-memory state shared across speculative parallel workers for a single block.
 pub struct MvMemory<'db, DB: DatabaseRef + Sync> {
     base_db: &'db DB,
-    shard_hasher: alloy_primitives::map::DefaultHashBuilder,
-    shards: Box<[RwLock<ShardMap>]>,
-    shard_has_writes: Box<[AtomicBool]>,
-    write_bitmap: Box<[AtomicU64]>,
-    any_account_write: AtomicBool,
-    any_storage_wipe: AtomicBool,
-    any_code_write: AtomicBool,
+    tx_count: usize,
+    shards: Box<[MvShard]>,
+    /// Global sequence counter incremented under the shard write lock on every `StorageWipe`
+    /// mutation (write, stale-key removal, or `mark_estimate`), keeping `Storage` and
+    /// `StorageWipe` lock-free fast paths 100% linearizable across different shards.
+    wipe_seq: CachePadded<AtomicU64>,
     embedded_base_code: RwLock<B256Map<Bytecode>>,
     has_embedded_base_code: AtomicBool,
     tx_writes: Vec<Mutex<Vec<MemoryLocation>>>,
@@ -404,7 +531,7 @@ pub struct MvMemory<'db, DB: DatabaseRef + Sync> {
 impl<DB: DatabaseRef + Sync> fmt::Debug for MvMemory<'_, DB> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MvMemory")
-            .field("tx_count", &self.tx_writes.len())
+            .field("tx_count", &self.tx_count)
             .field("shards", &self.shards.len())
             .field("beneficiary", &self.beneficiary)
             .finish_non_exhaustive()
@@ -426,11 +553,10 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
     /// Extracts cleared shard buffers into an [`MvMemoryScratch`] for reuse on the next block.
     pub fn into_scratch(self) -> MvMemoryScratch {
         let mut scratch = MvMemoryScratch {
-            shard_hasher: self.shard_hasher,
             shards: self.shards,
-            shard_has_writes: self.shard_has_writes,
-            write_bitmap: self.write_bitmap,
             embedded_base_code: self.embedded_base_code,
+            tx_writes: self.tx_writes,
+            used_tx_count: self.tx_count,
         };
         scratch.clear_dirty();
         scratch
@@ -455,53 +581,21 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
     fn from_scratch(
         base_db: &'db DB,
         tx_count: usize,
-        scratch: MvMemoryScratch,
+        mut scratch: MvMemoryScratch,
         beneficiary: Option<BeneficiaryState>,
     ) -> Self {
-        let tx_writes = (0..tx_count).map(|_| Mutex::new(Vec::new())).collect();
+        if scratch.tx_writes.len() < tx_count {
+            scratch.tx_writes.resize_with(tx_count, || Mutex::new(Vec::new()));
+        }
         Self {
             base_db,
-            shard_hasher: scratch.shard_hasher,
+            tx_count,
             shards: scratch.shards,
-            shard_has_writes: scratch.shard_has_writes,
-            write_bitmap: scratch.write_bitmap,
-            any_account_write: AtomicBool::new(false),
-            any_storage_wipe: AtomicBool::new(false),
-            any_code_write: AtomicBool::new(false),
+            wipe_seq: CachePadded(AtomicU64::new(0)),
             embedded_base_code: scratch.embedded_base_code,
             has_embedded_base_code: AtomicBool::new(false),
-            tx_writes,
+            tx_writes: scratch.tx_writes,
             beneficiary,
-        }
-    }
-
-    #[inline]
-    fn location_hash(&self, location: &MemoryLocation) -> u64 {
-        self.shard_hasher.hash_one(location)
-    }
-
-    #[inline]
-    fn may_have_writes_hashed(&self, loc: &MemoryLocation, h: u64) -> bool {
-        match loc {
-            MemoryLocation::Account(_) => self.any_account_write.load(Ordering::Acquire),
-            MemoryLocation::StorageWipe(_) => self.any_storage_wipe.load(Ordering::Acquire),
-            MemoryLocation::Code(_) => self.any_code_write.load(Ordering::Acquire),
-            MemoryLocation::BlockHash(_) => false,
-            MemoryLocation::Storage(_, _) => {
-                let bit = ((h >> 16) as usize) & WRITE_BITMAP_BITS_MASK;
-                let word = self.write_bitmap[bit >> 6].load(Ordering::Acquire);
-                (word & (1u64 << (bit & 63))) != 0
-            }
-        }
-    }
-
-    #[inline]
-    fn set_write_bit(&self, h: u64) {
-        let bit = ((h >> 16) as usize) & WRITE_BITMAP_BITS_MASK;
-        let mask = 1u64 << (bit & 63);
-        let word = &self.write_bitmap[bit >> 6];
-        if (word.load(Ordering::Relaxed) & mask) == 0 {
-            word.fetch_or(mask, Ordering::Release);
         }
     }
 
@@ -511,14 +605,14 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
         self.base_db
     }
 
-    #[inline]
-    fn shard_index(&self, location: &MemoryLocation) -> usize {
-        (self.location_hash(location) as usize) & (NUM_SHARDS - 1)
+    #[cfg(test)]
+    pub(crate) fn shard_write_seq(&self, location: &MemoryLocation) -> u64 {
+        self.shards[fast_shard_index(location)].write_seq.load(Ordering::Acquire)
     }
 
-    #[inline]
-    fn shard(&self, location: &MemoryLocation) -> &RwLock<ShardMap> {
-        &self.shards[self.shard_index(location)]
+    #[cfg(test)]
+    pub(crate) fn wipe_seq(&self) -> u64 {
+        self.wipe_seq.load(Ordering::Acquire)
     }
 
     /// Installs `write_set` (and optional deferred beneficiary reward) for `(tx_idx, incarnation)`.
@@ -538,9 +632,10 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
         // Remove any keys written by a previous incarnation that are no longer written.
         for old_loc in prev_keys.iter() {
             if !write_set.writes.iter().any(|(loc, _)| loc == old_loc) {
-                let mut shard = self.shard(old_loc).write().unwrap();
+                let shard = &self.shards[fast_shard_index(old_loc)];
+                let mut map = shard.map.write().unwrap();
                 let mut remove_entry = false;
-                if let Some(versions) = shard.get_mut(old_loc) {
+                if let Some(versions) = map.get_mut(old_loc) {
                     let (removed, empty) = versions.remove(tx_idx);
                     if removed {
                         changed = true;
@@ -548,8 +643,12 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
                     remove_entry = empty;
                 }
                 if remove_entry {
-                    shard.remove(old_loc);
+                    map.remove(old_loc);
                 }
+                if matches!(old_loc, MemoryLocation::StorageWipe(_)) {
+                    self.wipe_seq.fetch_add(1, Ordering::Release);
+                }
+                shard.write_seq.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -558,15 +657,14 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
 
         for (loc, val) in &write_set.writes {
             prev_keys.push(*loc);
-            let h = self.location_hash(loc);
-            let idx = (h as usize) & (NUM_SHARDS - 1);
-            let mut shard = self.shards[idx].write().unwrap();
-            let prev = match shard.get_mut(loc) {
+            let shard = &self.shards[fast_shard_index(loc)];
+            let mut map = shard.map.write().unwrap();
+            let prev = match map.get_mut(loc) {
                 Some(versions) => {
                     versions.insert(tx_idx, MvEntry::Data { incarnation, value: val.clone() })
                 }
                 None => {
-                    shard.insert(
+                    map.insert(
                         *loc,
                         MvVersions::Single(
                             tx_idx,
@@ -576,28 +674,10 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
                     None
                 }
             };
-            if !self.shard_has_writes[idx].load(Ordering::Relaxed) {
-                self.shard_has_writes[idx].store(true, Ordering::Release);
+            if matches!(loc, MemoryLocation::StorageWipe(_)) {
+                self.wipe_seq.fetch_add(1, Ordering::Release);
             }
-            match loc {
-                MemoryLocation::Account(_) => {
-                    if !self.any_account_write.load(Ordering::Relaxed) {
-                        self.any_account_write.store(true, Ordering::Release);
-                    }
-                }
-                MemoryLocation::StorageWipe(_) => {
-                    if !self.any_storage_wipe.load(Ordering::Relaxed) {
-                        self.any_storage_wipe.store(true, Ordering::Release);
-                    }
-                }
-                MemoryLocation::Code(_) => {
-                    if !self.any_code_write.load(Ordering::Relaxed) {
-                        self.any_code_write.store(true, Ordering::Release);
-                    }
-                }
-                MemoryLocation::Storage(_, _) => self.set_write_bit(h),
-                MemoryLocation::BlockHash(_) => {}
-            }
+            shard.write_seq.fetch_add(1, Ordering::Release);
             match prev {
                 Some(MvEntry::Data { incarnation: old_inc, value: old_val })
                     if old_inc == incarnation && old_val == *val => {}
@@ -622,10 +702,15 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
     pub fn mark_estimate(&self, tx_idx: TxIdx) {
         let prev_keys = self.tx_writes[tx_idx].lock().unwrap();
         for loc in prev_keys.iter() {
-            let mut shard = self.shard(loc).write().unwrap();
-            if let Some(versions) = shard.get_mut(loc) {
+            let shard = &self.shards[fast_shard_index(loc)];
+            let mut map = shard.map.write().unwrap();
+            if let Some(versions) = map.get_mut(loc) {
                 versions.mark_estimate(tx_idx);
             }
+            if matches!(loc, MemoryLocation::StorageWipe(_)) {
+                self.wipe_seq.fetch_add(1, Ordering::Release);
+            }
+            shard.write_seq.fetch_add(1, Ordering::Release);
         }
         if let Some(ben) = &self.beneficiary {
             *ben.deferred[tx_idx].write().unwrap() = None;
@@ -641,16 +726,74 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
         tx_idx: TxIdx,
         read_set: &ReadSet,
     ) -> Result<(), Option<MemoryLocation>> {
-        for &(loc, expected) in &read_set.reads {
-            let h = self.location_hash(&loc);
-            if !self.may_have_writes_hashed(&loc, h) {
+        let cur_wipe_seq = self.wipe_seq.load(Ordering::Acquire);
+
+        for (i, &(loc, expected)) in read_set.reads.iter().enumerate() {
+            let meta = read_set.read_metas.get(i).copied().unwrap_or(ReadSeqMeta::UNKNOWN);
+
+            match loc {
+                MemoryLocation::StorageWipe(_) => {
+                    if meta.wipe_seq != u64::MAX && cur_wipe_seq == meta.wipe_seq {
+                        continue;
+                    }
+                    if meta.write_seq != u64::MAX
+                        && (meta.shard_idx as usize) < NUM_SHARDS
+                        && self.shards[meta.shard_idx as usize]
+                            .write_seq
+                            .load(Ordering::Acquire)
+                            == meta.write_seq
+                    {
+                        continue;
+                    }
+                    if cur_wipe_seq == 0 {
+                        if expected != ReadVersion::Base {
+                            return Err(Some(loc));
+                        }
+                        continue;
+                    }
+                }
+                MemoryLocation::Storage(_, _) => {
+                    if meta.write_seq != u64::MAX
+                        && meta.wipe_seq != u64::MAX
+                        && (meta.shard_idx as usize) < NUM_SHARDS
+                        && cur_wipe_seq == meta.wipe_seq
+                        && self.shards[meta.shard_idx as usize]
+                            .write_seq
+                            .load(Ordering::Acquire)
+                            == meta.write_seq
+                    {
+                        continue;
+                    }
+                }
+                MemoryLocation::Account(_)
+                | MemoryLocation::Code(_)
+                | MemoryLocation::BlockHash(_) => {
+                    if meta.write_seq != u64::MAX
+                        && (meta.shard_idx as usize) < NUM_SHARDS
+                        && self.shards[meta.shard_idx as usize]
+                            .write_seq
+                            .load(Ordering::Acquire)
+                            == meta.write_seq
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            let shard_idx = if (meta.shard_idx as usize) < NUM_SHARDS {
+                meta.shard_idx as usize
+            } else {
+                fast_shard_index(&loc)
+            };
+            let shard = &self.shards[shard_idx];
+            if shard.write_seq.load(Ordering::Acquire) == 0 {
                 if expected != ReadVersion::Base {
                     return Err(Some(loc));
                 }
                 continue;
             }
-            let shard = self.shards[(h as usize) & (NUM_SHARDS - 1)].read().unwrap();
-            let actual = match shard.get(&loc).and_then(|v| v.latest_before(tx_idx)) {
+            let map = shard.map.read().unwrap();
+            let actual = match map.get(&loc).and_then(|v| v.latest_before(tx_idx)) {
                 None => ReadVersion::Base,
                 Some((_, MvEntry::Estimate)) => return Err(Some(loc)),
                 Some((w_tx, MvEntry::Data { incarnation, .. })) => {
@@ -662,20 +805,32 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
             }
         }
 
-        let check_wipes = self.any_storage_wipe.load(Ordering::Acquire);
-        for &sk in &read_set.delta_base_checks {
-            if check_wipes {
+        for (i, &sk) in read_set.delta_base_checks.iter().enumerate() {
+            if let Some(meta) = read_set.delta_base_metas.get(i)
+                && meta.write_seq != u64::MAX
+                && meta.wipe_seq != u64::MAX
+                && (meta.shard_idx as usize) < NUM_SHARDS
+                && cur_wipe_seq == meta.wipe_seq
+                && self.shards[meta.shard_idx as usize].write_seq.load(Ordering::Acquire)
+                    == meta.write_seq
+            {
+                continue;
+            }
+            if cur_wipe_seq != 0 {
                 let wipe_loc = MemoryLocation::StorageWipe(sk.address());
-                let shard = self.shard(&wipe_loc).read().unwrap();
-                if shard.get(&wipe_loc).and_then(|v| v.latest_before(tx_idx)).is_some() {
-                    return Err(Some(wipe_loc));
+                let wipe_shard = &self.shards[fast_shard_index(&wipe_loc)];
+                if wipe_shard.write_seq.load(Ordering::Acquire) != 0 {
+                    let map = wipe_shard.map.read().unwrap();
+                    if map.get(&wipe_loc).and_then(|v| v.latest_before(tx_idx)).is_some() {
+                        return Err(Some(wipe_loc));
+                    }
                 }
             }
             let slot_loc = MemoryLocation::Storage(sk.address(), sk.key());
-            let h = self.location_hash(&slot_loc);
-            if self.may_have_writes_hashed(&slot_loc, h) {
-                let shard = self.shards[(h as usize) & (NUM_SHARDS - 1)].read().unwrap();
-                if shard.get(&slot_loc).and_then(|v| v.latest_before(tx_idx)).is_some() {
+            let slot_shard = &self.shards[fast_shard_index(&slot_loc)];
+            if slot_shard.write_seq.load(Ordering::Acquire) != 0 {
+                let map = slot_shard.map.read().unwrap();
+                if map.get(&slot_loc).and_then(|v| v.latest_before(tx_idx)).is_some() {
                     return Err(Some(slot_loc));
                 }
             }
@@ -757,23 +912,76 @@ impl<'db, DB: DatabaseRef + Sync> MvMemory<'db, DB> {
     }
 
     #[inline]
-    fn lookup_latest(&self, location: MemoryLocation, tx_idx: TxIdx) -> LookupOutcome {
+    fn lookup_latest(&self, location: MemoryLocation, tx_idx: TxIdx) -> (LookupOutcome, ReadSeqMeta) {
         if tx_idx == 0 {
-            return LookupOutcome::Base;
+            return (LookupOutcome::Base, ReadSeqMeta::UNKNOWN);
         }
-        let h = self.location_hash(&location);
-        if !self.may_have_writes_hashed(&location, h) {
-            return LookupOutcome::Base;
+        let shard_idx = fast_shard_index(&location);
+        let shard = &self.shards[shard_idx];
+        let seq = shard.write_seq.load(Ordering::Acquire);
+        if seq == 0 {
+            return (
+                LookupOutcome::Base,
+                ReadSeqMeta { shard_idx: shard_idx as u16, write_seq: 0, wipe_seq: u64::MAX },
+            );
         }
-        let shard = self.shards[(h as usize) & (NUM_SHARDS - 1)].read().unwrap();
-        match shard.get(&location).and_then(|v| v.latest_before(tx_idx)) {
+        let map = shard.map.read().unwrap();
+        let seq_under_lock = shard.write_seq.load(Ordering::Relaxed);
+        let meta = ReadSeqMeta {
+            shard_idx: shard_idx as u16,
+            write_seq: seq_under_lock,
+            wipe_seq: u64::MAX,
+        };
+        let outcome = match map.get(&location).and_then(|v| v.latest_before(tx_idx)) {
             None => LookupOutcome::Base,
             Some((dep_tx, MvEntry::Estimate)) => LookupOutcome::Estimate(dep_tx),
             Some((w_tx, MvEntry::Data { incarnation, value })) => LookupOutcome::Value {
                 version: ReadVersion::Tx { tx_idx: w_tx, incarnation: *incarnation },
                 value: value.clone(),
             },
+        };
+        (outcome, meta)
+    }
+
+    #[inline]
+    fn lookup_wipe(&self, address: Address, tx_idx: TxIdx) -> (LookupOutcome, ReadSeqMeta) {
+        if tx_idx == 0 {
+            return (LookupOutcome::Base, ReadSeqMeta::UNKNOWN);
         }
+        let wseq = self.wipe_seq.load(Ordering::Acquire);
+        if wseq == 0 {
+            return (
+                LookupOutcome::Base,
+                ReadSeqMeta { shard_idx: u16::MAX, write_seq: u64::MAX, wipe_seq: 0 },
+            );
+        }
+        let wipe_loc = MemoryLocation::StorageWipe(address);
+        let shard_idx = fast_shard_index(&wipe_loc);
+        let shard = &self.shards[shard_idx];
+        let seq = shard.write_seq.load(Ordering::Acquire);
+        if seq == 0 {
+            return (
+                LookupOutcome::Base,
+                ReadSeqMeta { shard_idx: shard_idx as u16, write_seq: 0, wipe_seq: u64::MAX },
+            );
+        }
+        let map = shard.map.read().unwrap();
+        let seq_under_lock = shard.write_seq.load(Ordering::Relaxed);
+        let wipe_seq_under_lock = self.wipe_seq.load(Ordering::Acquire);
+        let meta = ReadSeqMeta {
+            shard_idx: shard_idx as u16,
+            write_seq: seq_under_lock,
+            wipe_seq: wipe_seq_under_lock,
+        };
+        let outcome = match map.get(&wipe_loc).and_then(|v| v.latest_before(tx_idx)) {
+            None => LookupOutcome::Base,
+            Some((dep_tx, MvEntry::Estimate)) => LookupOutcome::Estimate(dep_tx),
+            Some((w_tx, MvEntry::Data { incarnation, value })) => LookupOutcome::Value {
+                version: ReadVersion::Tx { tx_idx: w_tx, incarnation: *incarnation },
+                value: value.clone(),
+            },
+        };
+        (outcome, meta)
     }
 }
 
@@ -802,6 +1010,16 @@ pub(crate) struct MvReadTracker {
     pub(crate) read_set: ReadSet,
     pub(crate) dependency_abort: Option<TxIdx>,
     pub(crate) base_db_error: bool,
+}
+
+impl MvReadTracker {
+    /// Resets the tracker for the next transaction while retaining allocated read-set capacity.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.read_set.clear();
+        self.dependency_abort = None;
+        self.base_db_error = false;
+    }
 }
 
 /// Per-transaction [`DynDatabase`] view backed by [`MvMemory`].
@@ -844,7 +1062,8 @@ impl<'a, DB: DatabaseRef + Sync> MvView<'a, DB> {
 impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
     fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
         let loc = MemoryLocation::Account(*address);
-        let (version, mut account, start_tx) = match self.memory.lookup_latest(loc, self.tx_idx) {
+        let (outcome, meta) = self.memory.lookup_latest(loc, self.tx_idx);
+        let (version, mut account, start_tx) = match outcome {
             LookupOutcome::Estimate(dep_tx) => return self.abort_on_estimate(dep_tx),
             LookupOutcome::Value {
                 version: version @ ReadVersion::Tx { tx_idx: w_tx, .. },
@@ -863,7 +1082,7 @@ impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
             LookupOutcome::Value { .. } => unreachable!("Account location always stores Account"),
         };
 
-        self.tracker.read_set.record(loc, version);
+        self.tracker.read_set.record_with_meta(loc, version, meta);
 
         if let Some(ben) = &self.memory.beneficiary
             && *address == ben.address
@@ -888,10 +1107,11 @@ impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
             return Ok(Bytecode::default());
         }
         let loc = MemoryLocation::Code(code_hash);
-        match self.memory.lookup_latest(loc, self.tx_idx) {
+        let (outcome, meta) = self.memory.lookup_latest(loc, self.tx_idx);
+        match outcome {
             LookupOutcome::Estimate(dep_tx) => self.abort_on_estimate(dep_tx),
             LookupOutcome::Value { version, value: MemoryValue::Code(code) } => {
-                self.tracker.read_set.record(loc, version);
+                self.tracker.read_set.record_with_meta(loc, version, meta);
                 Ok(code)
             }
             LookupOutcome::Base => {
@@ -902,7 +1122,7 @@ impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
                         return Err(err);
                     }
                 };
-                self.tracker.read_set.record(loc, ReadVersion::Base);
+                self.tracker.read_set.record_with_meta(loc, ReadVersion::Base, meta);
                 Ok(code)
             }
             LookupOutcome::Value { .. } => unreachable!("Code location always stores Code"),
@@ -911,14 +1131,17 @@ impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
 
     fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
         let wipe_loc = MemoryLocation::StorageWipe(*address);
-        let wipe_version = match self.memory.lookup_latest(wipe_loc, self.tx_idx) {
+        let (wipe_outcome, wipe_meta) = self.memory.lookup_wipe(*address, self.tx_idx);
+        let wipe_version = match wipe_outcome {
             LookupOutcome::Estimate(dep_tx) => return self.abort_on_estimate(dep_tx),
             LookupOutcome::Value { version, .. } => version,
             LookupOutcome::Base => ReadVersion::Base,
         };
 
         let slot_loc = MemoryLocation::Storage(*address, *key);
-        let (slot_version, slot_value) = match self.memory.lookup_latest(slot_loc, self.tx_idx) {
+        let (slot_outcome, mut slot_meta) = self.memory.lookup_latest(slot_loc, self.tx_idx);
+        slot_meta.wipe_seq = wipe_meta.wipe_seq;
+        let (slot_version, slot_value) = match slot_outcome {
             LookupOutcome::Estimate(dep_tx) => return self.abort_on_estimate(dep_tx),
             LookupOutcome::Value { version, value: MemoryValue::Storage(val) } => {
                 (version, Some(val))
@@ -927,8 +1150,8 @@ impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
             LookupOutcome::Value { .. } => unreachable!("Storage location always stores Storage"),
         };
 
-        self.tracker.read_set.record(wipe_loc, wipe_version);
-        self.tracker.read_set.record(slot_loc, slot_version);
+        self.tracker.read_set.record_with_meta(wipe_loc, wipe_version, wipe_meta);
+        self.tracker.read_set.record_with_meta(slot_loc, slot_version, slot_meta);
 
         if let ReadVersion::Tx { tx_idx: w_tx, .. } = wipe_version {
             if let ReadVersion::Tx { tx_idx: s_tx, .. } = slot_version
@@ -954,6 +1177,18 @@ impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
 
     fn get_block_hash(&mut self, number: &Word) -> DbResult<B256> {
         let loc = MemoryLocation::BlockHash(*number);
+        let (outcome, meta) = self.memory.lookup_latest(loc, self.tx_idx);
+        match outcome {
+            LookupOutcome::Estimate(dep_tx) => return self.abort_on_estimate(dep_tx),
+            LookupOutcome::Value { version, value: MemoryValue::BlockHash(hash) } => {
+                self.tracker.read_set.record_with_meta(loc, version, meta);
+                return Ok(hash);
+            }
+            LookupOutcome::Base => {}
+            LookupOutcome::Value { .. } => {
+                unreachable!("BlockHash location always stores BlockHash")
+            }
+        }
         let hash = match self.memory.load_base_block_hash(number) {
             Ok(hash) => hash,
             Err(err) => {
@@ -961,7 +1196,7 @@ impl<DB: DatabaseRef + Sync> DynDatabase for MvView<'_, DB> {
                 return Err(err);
             }
         };
-        self.tracker.read_set.record(loc, ReadVersion::Base);
+        self.tracker.read_set.record_with_meta(loc, ReadVersion::Base, meta);
         Ok(hash)
     }
 

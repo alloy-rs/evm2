@@ -405,9 +405,8 @@ impl ParallelExecutor {
             });
         }
 
-        let empty_preds: Vec<Vec<TxIdx>> = vec![Vec::new(); tx_count];
-        let lane_preds =
-            if self.config.use_predicted_lanes { &plan.lane_predecessors } else { &empty_preds };
+        let lane_preds: &[Vec<TxIdx>] =
+            if self.config.use_predicted_lanes { &plan.lane_predecessors } else { &[] };
 
         let mv_memory = match lazy_beneficiary {
             Some((beneficiary, eip161)) => {
@@ -602,8 +601,8 @@ impl ParallelExecutor {
                     }
 
                     feedback_txs.push(build_tx_feedback(
-                        plan.call_signatures[tx_idx],
-                        plan.calldata_samples[tx_idx],
+                        plan.call_signatures.get(tx_idx).copied().flatten(),
+                        plan.calldata_samples.get(tx_idx).copied().unwrap_or_default(),
                         &slot.read_set,
                         &slot.write_set,
                         slot.conflict_accounts,
@@ -683,9 +682,8 @@ impl ParallelExecutor {
             });
         }
 
-        let empty_preds: Vec<Vec<TxIdx>> = vec![Vec::new(); tx_count];
-        let lane_preds =
-            if self.config.use_predicted_lanes { &plan.lane_predecessors } else { &empty_preds };
+        let lane_preds: &[Vec<TxIdx>] =
+            if self.config.use_predicted_lanes { &plan.lane_predecessors } else { &[] };
 
         let num_threads = self.config.resolved_threads(tx_count);
         let mv_memory = MvMemory::new(base_db, tx_count);
@@ -708,7 +706,7 @@ impl ParallelExecutor {
                         {
                             let mut guard = worker_state.borrow_mut();
                             guard.0 = tx_idx;
-                            guard.1 = MvReadTracker::default();
+                            guard.1.reset();
                         }
                         clear_evm_overlay_cache(&mut evm);
                         pre_exec(&mut evm);
@@ -721,18 +719,18 @@ impl ParallelExecutor {
                             Err(err) => Err(err),
                         };
 
-                        let mut tracker = {
-                            let mut guard = worker_state.borrow_mut();
-                            core::mem::take(&mut guard.1)
+                        let (dep_abort, base_db_error) = {
+                            let guard = worker_state.borrow();
+                            (guard.1.dependency_abort, guard.1.base_db_error)
                         };
 
-                        if let Some(dep_tx) = tracker.dependency_abort {
+                        if let Some(dep_tx) = dep_abort {
                             mv_memory.mark_estimate(tx_idx);
                             scheduler.suspend_on_estimate(tx_idx, incarnation, dep_tx);
                             continue;
                         }
 
-                        if tracker.base_db_error
+                        if base_db_error
                             && let Err(HandlerError::Database(err)) = raw_outcome
                         {
                             let mut guard = fatal_db_err.lock().unwrap();
@@ -743,6 +741,11 @@ impl ParallelExecutor {
                             break;
                         }
 
+                        let mut read_set = {
+                            let mut guard = worker_state.borrow_mut();
+                            core::mem::take(&mut guard.1.read_set)
+                        };
+
                         let (write_set, storage_deltas, outcome) = match raw_outcome {
                             Ok((result, mut pending)) => {
                                 let hook = post_exec(
@@ -751,16 +754,17 @@ impl ParallelExecutor {
                                     &result,
                                     &mut pending,
                                     &mut evm,
-                                    &mut tracker.read_set,
+                                    &mut read_set,
                                 );
-                                let mut accepted_deltas =
-                                    Vec::with_capacity(hook.storage_deltas.len());
-                                for (sk, delta) in hook.storage_deltas {
-                                    if tracker.read_set.convert_to_delta_check(sk) {
+                                let mut accepted_deltas = hook.storage_deltas;
+                                accepted_deltas.retain(|(sk, _)| {
+                                    if read_set.convert_to_delta_check(*sk) {
                                         pending.remove_storage(&sk.address(), &sk.key());
-                                        accepted_deltas.push((sk, delta));
+                                        true
+                                    } else {
+                                        false
                                     }
-                                }
+                                });
                                 let ws = WriteSet::from_pending_state(&pending);
                                 (ws, accepted_deltas, Ok((result, pending, hook.meta)))
                             }
@@ -773,7 +777,7 @@ impl ParallelExecutor {
                         {
                             let mut slot = slots[tx_idx].lock().unwrap();
                             slot.incarnation = incarnation;
-                            slot.read_set = tracker.read_set;
+                            slot.read_set = read_set;
                             slot.write_set = write_set;
                             slot.storage_deltas = storage_deltas;
                             slot.outcome = Some(outcome);
@@ -835,21 +839,37 @@ impl ParallelExecutor {
             });
         }
 
-        finalize_hook_outputs(tx_count, slots, fatal_db_err, plan, &scheduler)
+        finalize_hook_outputs(tx_count, slots, fatal_db_err, plan, &scheduler, true)
     }
 }
+
+const MAX_CACHED_CONTRACTS: usize = 4096;
 
 #[inline]
 fn clear_evm_overlay_cache<T: EvmTypes>(evm: &mut Evm<'_, T>) {
     let cache = &mut evm.overlay_db_mut().cache;
-    cache.accounts.clear();
-    cache.storage.clear();
-    cache.deleted.clear();
-    cache.block_hashes.clear();
-    cache.contracts.clear();
-    cache
-        .contracts
-        .insert(alloy_primitives::KECCAK256_EMPTY, crate::bytecode::Bytecode::default());
+    if !cache.accounts.is_empty() {
+        cache.accounts.clear();
+    }
+    if !cache.storage.is_empty() {
+        cache.storage.clear();
+    }
+    if !cache.deleted.is_empty() {
+        cache.deleted.clear();
+    }
+    // Contract bytecode keyed by keccak256 code_hash is immutable across transactions and blocks.
+    // Keep it warm across executions and only clear if it grows past MAX_CACHED_CONTRACTS so
+    // persistent worker RSS stays bounded.
+    if cache.contracts.len() > MAX_CACHED_CONTRACTS {
+        cache.contracts.clear();
+    }
+    if cache.contracts.is_empty() {
+        cache
+            .contracts
+            .insert(alloy_primitives::KECCAK256_EMPTY, crate::bytecode::Bytecode::default());
+    }
+    // Block hashes (< block.number) are immutable within a block and are cleared once per block
+    // before reusing a persistent worker's Evm.
 }
 
 #[inline]
@@ -917,39 +937,61 @@ fn finalize_hook_outputs<T: EvmTypes, Meta>(
     fatal_db_err: Mutex<Option<crate::DatabaseError>>,
     plan: BlockExecutionPlan,
     scheduler: &Scheduler,
+    collect_feedback: bool,
 ) -> Result<ParallelRawBlockOutput<T, Meta>, ParallelError> {
     if let Some(err) = fatal_db_err.into_inner().unwrap() {
         return Err(ParallelError::Database(err));
     }
 
     let mut outcomes = Vec::with_capacity(tx_count);
-    let mut feedback_txs = Vec::with_capacity(tx_count);
-
-    for (tx_idx, slot_mutex) in slots.into_iter().enumerate() {
-        let slot = slot_mutex.into_inner().unwrap();
-        let outcome = slot.outcome.expect("validated tx must have an execution outcome");
-        match outcome {
-            Err(error) => return Err(ParallelError::Transaction { tx_idx, error }),
-            Ok((result, pending_state, meta)) => {
-                feedback_txs.push(build_tx_feedback(
-                    plan.call_signatures[tx_idx],
-                    plan.calldata_samples[tx_idx],
-                    &slot.read_set,
-                    &slot.write_set,
-                    slot.conflict_accounts,
-                    slot.conflict_slots,
-                ));
-                outcomes.push(TxParallelOutcome {
-                    result,
-                    pending_state,
-                    read_set: slot.read_set,
-                    write_set: slot.write_set,
-                    storage_deltas: slot.storage_deltas,
-                    meta,
-                });
+    let feedback = if collect_feedback {
+        let mut feedback_txs = Vec::with_capacity(tx_count);
+        for (tx_idx, slot_mutex) in slots.into_iter().enumerate() {
+            let slot = slot_mutex.into_inner().unwrap();
+            let outcome = slot.outcome.expect("validated tx must have an execution outcome");
+            match outcome {
+                Err(error) => return Err(ParallelError::Transaction { tx_idx, error }),
+                Ok((result, pending_state, meta)) => {
+                    feedback_txs.push(build_tx_feedback(
+                        plan.call_signatures.get(tx_idx).copied().flatten(),
+                        plan.calldata_samples.get(tx_idx).copied().unwrap_or_default(),
+                        &slot.read_set,
+                        &slot.write_set,
+                        slot.conflict_accounts,
+                        slot.conflict_slots,
+                    ));
+                    outcomes.push(TxParallelOutcome {
+                        result,
+                        pending_state,
+                        read_set: slot.read_set,
+                        write_set: slot.write_set,
+                        storage_deltas: slot.storage_deltas,
+                        meta,
+                    });
+                }
             }
         }
-    }
+        BlockAccessFeedback { txs: feedback_txs }
+    } else {
+        for (tx_idx, slot_mutex) in slots.into_iter().enumerate() {
+            let slot = slot_mutex.into_inner().unwrap();
+            let outcome = slot.outcome.expect("validated tx must have an execution outcome");
+            match outcome {
+                Err(error) => return Err(ParallelError::Transaction { tx_idx, error }),
+                Ok((result, pending_state, meta)) => {
+                    outcomes.push(TxParallelOutcome {
+                        result,
+                        pending_state,
+                        read_set: slot.read_set,
+                        write_set: slot.write_set,
+                        storage_deltas: slot.storage_deltas,
+                        meta,
+                    });
+                }
+            }
+        }
+        BlockAccessFeedback::default()
+    };
 
     let (total_executions, total_validations, estimate_aborts, validation_aborts) =
         scheduler.counters();
@@ -970,7 +1012,7 @@ fn finalize_hook_outputs<T: EvmTypes, Meta>(
         outcomes,
         stats,
         prefetch_plan: plan.prefetch,
-        feedback: BlockAccessFeedback { txs: feedback_txs },
+        feedback,
     })
 }
 
@@ -985,16 +1027,21 @@ struct WorkerEvmSlot<T: EvmTypes> {
 
 type WorkerRunFn<T> = unsafe fn(*const (), &mut Option<WorkerEvmSlot<T>>);
 
+#[repr(C)]
+struct JobHeader<T: EvmTypes> {
+    run_fn: WorkerRunFn<T>,
+}
+
 struct PoolShared<T: EvmTypes> {
     num_threads: usize,
     job_gen: AtomicU64,
     shutdown: AtomicBool,
     job_ctx: AtomicPtr<()>,
-    job_fn: Mutex<Option<WorkerRunFn<T>>>,
     workers_remaining: AtomicUsize,
     park_lock: Mutex<()>,
     worker_cv: Condvar,
     done_cv: Condvar,
+    _marker: core::marker::PhantomData<fn() -> T>,
 }
 
 /// Persistent worker thread pool that keeps OS worker threads, per-worker [`Evm<'static, T>`]
@@ -1027,11 +1074,11 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
             job_gen: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             job_ctx: AtomicPtr::new(core::ptr::null_mut()),
-            job_fn: Mutex::new(None),
             workers_remaining: AtomicUsize::new(0),
             park_lock: Mutex::new(()),
             worker_cv: Condvar::new(),
             done_cv: Condvar::new(),
+            _marker: core::marker::PhantomData,
         });
 
         let mut handles = Vec::with_capacity(num_threads);
@@ -1060,6 +1107,10 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
 
     /// Executes a block in parallel across the persistent worker pool, reusing each worker's
     /// [`Evm<'static, T>`] instance and [`MvMemoryScratch`] shards across blocks.
+    ///
+    /// Always collects per-transaction [`BlockAccessFeedback`]; see
+    /// [`Self::execute_block_with_hooks_with_feedback`] to opt out once [`AccessPredictor`] has
+    /// converged.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_block_with_hooks<DB, Meta, MakeEvm, ReconfigEvm, PreExec, PostExec>(
         &self,
@@ -1067,6 +1118,65 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
         txs: &[Recovered<T::Tx>],
         plan: BlockExecutionPlan,
         use_predicted_lanes: bool,
+        make_evm: MakeEvm,
+        reconfig_evm: ReconfigEvm,
+        pre_exec: PreExec,
+        post_exec: PostExec,
+    ) -> Result<ParallelRawBlockOutput<T, Meta>, ParallelError>
+    where
+        T::Tx: Typed2718 + Sync,
+        T::SpecId: Send + Sync,
+        T::TxResultExt: Send,
+        DB: DatabaseRef + Sync,
+        Meta: Send,
+        MakeEvm: Fn(RebindableMvDb) -> Evm<'static, T> + Sync,
+        ReconfigEvm: Fn(&mut Evm<'static, T>) + Sync,
+        PreExec: Fn(&mut Evm<'_, T>) + Sync,
+        PostExec: Fn(
+                TxIdx,
+                &Recovered<T::Tx>,
+                &TxResult<T>,
+                &mut PendingState,
+                &mut Evm<'_, T>,
+                &mut ReadSet,
+            ) -> PostExecResult<Meta>
+            + Sync,
+    {
+        self.execute_block_with_hooks_with_feedback(
+            base_db,
+            txs,
+            plan,
+            use_predicted_lanes,
+            true,
+            make_evm,
+            reconfig_evm,
+            pre_exec,
+            post_exec,
+        )
+    }
+
+    /// Executes a block in parallel across the persistent worker pool, reusing each worker's
+    /// [`Evm<'static, T>`] instance and [`MvMemoryScratch`] shards across blocks, with opt-in
+    /// per-transaction [`BlockAccessFeedback`] collection.
+    ///
+    /// When `collect_feedback` is `false`, skips allocating and building per-transaction
+    /// [`TxAccessFeedback`] entries during finalization and returns an empty
+    /// [`BlockAccessFeedback`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_block_with_hooks_with_feedback<
+        DB,
+        Meta,
+        MakeEvm,
+        ReconfigEvm,
+        PreExec,
+        PostExec,
+    >(
+        &self,
+        base_db: &DB,
+        txs: &[Recovered<T::Tx>],
+        plan: BlockExecutionPlan,
+        use_predicted_lanes: bool,
+        collect_feedback: bool,
         make_evm: MakeEvm,
         reconfig_evm: ReconfigEvm,
         pre_exec: PreExec,
@@ -1103,8 +1213,8 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
 
         let _dispatch_guard = self.dispatch_lock.lock().unwrap();
 
-        let empty_preds: Vec<Vec<TxIdx>> = vec![Vec::new(); tx_count];
-        let lane_preds = if use_predicted_lanes { &plan.lane_predecessors } else { &empty_preds };
+        let lane_preds: &[Vec<TxIdx>] =
+            if use_predicted_lanes { &plan.lane_predecessors } else { &[] };
 
         let scratch = self.mv_scratch.lock().unwrap().take().unwrap_or_else(MvMemoryScratch::new);
         let mv_memory = MvMemory::with_scratch(base_db, tx_count, scratch);
@@ -1113,11 +1223,13 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
             (0..tx_count).map(|_| Mutex::new(HookTxSlot::default())).collect();
         let fatal_db_err: Mutex<Option<crate::DatabaseError>> = Mutex::new(None);
 
+        #[repr(C)]
         struct JobCtx<'a, T, DB, Meta, MakeEvm, ReconfigEvm, PreExec, PostExec>
         where
             T: EvmTypes,
             DB: DatabaseRef + Sync,
         {
+            header: JobHeader<T>,
             mv_memory: &'a MvMemory<'a, DB>,
             scheduler: &'a Scheduler,
             txs: &'a [Recovered<T::Tx>],
@@ -1158,6 +1270,10 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
 
             let slot_ref = match evm_slot {
                 Some(existing) => {
+                    let block_hashes = &mut existing.evm.overlay_db_mut().cache.block_hashes;
+                    if !block_hashes.is_empty() {
+                        block_hashes.clear();
+                    }
                     (ctx.reconfig_evm)(&mut existing.evm);
                     existing
                 }
@@ -1182,7 +1298,7 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
                         {
                             let mut guard = slot_ref.state.borrow_mut();
                             guard.tx_idx = tx_idx;
-                            guard.tracker = MvReadTracker::default();
+                            guard.tracker.reset();
                         }
                         clear_evm_overlay_cache(&mut slot_ref.evm);
                         (ctx.pre_exec)(&mut slot_ref.evm);
@@ -1195,18 +1311,18 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
                             Err(err) => Err(err),
                         };
 
-                        let mut tracker = {
-                            let mut guard = slot_ref.state.borrow_mut();
-                            core::mem::take(&mut guard.tracker)
+                        let (dep_abort, base_db_error) = {
+                            let guard = slot_ref.state.borrow();
+                            (guard.tracker.dependency_abort, guard.tracker.base_db_error)
                         };
 
-                        if let Some(dep_tx) = tracker.dependency_abort {
+                        if let Some(dep_tx) = dep_abort {
                             ctx.mv_memory.mark_estimate(tx_idx);
                             ctx.scheduler.suspend_on_estimate(tx_idx, incarnation, dep_tx);
                             continue;
                         }
 
-                        if tracker.base_db_error
+                        if base_db_error
                             && let Err(HandlerError::Database(err)) = raw_outcome
                         {
                             let mut guard = ctx.fatal_db_err.lock().unwrap();
@@ -1217,6 +1333,11 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
                             break;
                         }
 
+                        let mut read_set = {
+                            let mut guard = slot_ref.state.borrow_mut();
+                            core::mem::take(&mut guard.tracker.read_set)
+                        };
+
                         let (write_set, storage_deltas, outcome) = match raw_outcome {
                             Ok((result, mut pending)) => {
                                 let hook = (ctx.post_exec)(
@@ -1225,16 +1346,17 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
                                     &result,
                                     &mut pending,
                                     &mut slot_ref.evm,
-                                    &mut tracker.read_set,
+                                    &mut read_set,
                                 );
-                                let mut accepted_deltas =
-                                    Vec::with_capacity(hook.storage_deltas.len());
-                                for (sk, delta) in hook.storage_deltas {
-                                    if tracker.read_set.convert_to_delta_check(sk) {
+                                let mut accepted_deltas = hook.storage_deltas;
+                                accepted_deltas.retain(|(sk, _)| {
+                                    if read_set.convert_to_delta_check(*sk) {
                                         pending.remove_storage(&sk.address(), &sk.key());
-                                        accepted_deltas.push((sk, delta));
+                                        true
+                                    } else {
+                                        false
                                     }
-                                }
+                                });
                                 let ws = WriteSet::from_pending_state(&pending);
                                 (ws, accepted_deltas, Ok((result, pending, hook.meta)))
                             }
@@ -1247,7 +1369,7 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
                         {
                             let mut slot = ctx.slots[tx_idx].lock().unwrap();
                             slot.incarnation = incarnation;
-                            slot.read_set = tracker.read_set;
+                            slot.read_set = read_set;
                             slot.write_set = write_set;
                             slot.storage_deltas = storage_deltas;
                             slot.outcome = Some(outcome);
@@ -1299,6 +1421,9 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
         }
 
         let job_ctx = JobCtx {
+            header: JobHeader {
+                run_fn: run_job::<T, DB, Meta, MakeEvm, ReconfigEvm, PreExec, PostExec>,
+            },
             mv_memory: &mv_memory,
             scheduler: &scheduler,
             txs,
@@ -1313,8 +1438,6 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
         // Publish job to all persistent workers.
         {
             let _g = self.shared.park_lock.lock().unwrap();
-            *self.shared.job_fn.lock().unwrap() =
-                Some(run_job::<T, DB, Meta, MakeEvm, ReconfigEvm, PreExec, PostExec>);
             self.shared.job_ctx.store(core::ptr::from_ref(&job_ctx).cast_mut().cast(), Ordering::Release);
             self.shared.workers_remaining.store(self.shared.num_threads, Ordering::Release);
             self.shared.job_gen.fetch_add(1, Ordering::SeqCst);
@@ -1336,12 +1459,11 @@ impl<T: EvmTypes + 'static> ParallelWorkerPool<T> {
         }
 
         self.shared.job_ctx.store(core::ptr::null_mut(), Ordering::Release);
-        *self.shared.job_fn.lock().unwrap() = None;
 
         // Return cleared MvMemory shard buffers for zero-allocation reuse on the next block.
         *self.mv_scratch.lock().unwrap() = Some(mv_memory.into_scratch());
 
-        finalize_hook_outputs(tx_count, slots, fatal_db_err, plan, &scheduler)
+        finalize_hook_outputs(tx_count, slots, fatal_db_err, plan, &scheduler, collect_feedback)
     }
 }
 
@@ -1394,12 +1516,13 @@ fn worker_thread_main<T: EvmTypes>(shared: Arc<PoolShared<T>>) {
         seen_gen = cur_gen;
 
         let ctx_ptr = shared.job_ctx.load(Ordering::Acquire);
-        let run_fn = *shared.job_fn.lock().unwrap();
-        if let Some(f) = run_fn
-            && !ctx_ptr.is_null()
-        {
-            // SAFETY: caller blocks until workers_remaining drops to 0.
-            unsafe { f(ctx_ptr, &mut evm_slot) };
+        if !ctx_ptr.is_null() {
+            // SAFETY: caller blocks until workers_remaining drops to 0, and JobCtx is #[repr(C)]
+            // with JobHeader<T> as its first field.
+            unsafe {
+                let f = (*(ctx_ptr as *const JobHeader<T>)).run_fn;
+                f(ctx_ptr, &mut evm_slot);
+            }
         }
 
         if shared.workers_remaining.fetch_sub(1, Ordering::SeqCst) == 1 {

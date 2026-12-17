@@ -1805,3 +1805,323 @@ fn blockhash_create2_generic_execute_block_and_deterministic_tx_error() {
         .unwrap_err();
     assert!(matches!(err, ParallelError::Transaction { tx_idx: 0, .. }));
 }
+
+#[test]
+fn scheduler_critical_path_longest_lane_first_and_handoff() {
+    use super::scheduler::{Scheduler, Task, WorkerLocalQueue};
+
+    // DAG of 18 txs:
+    // - 0, 1: independent (chain_depth = 1)
+    // - 2 -> 3 (chain_depth = 2)
+    // - 4 -> 5 (branch depth 1) and 4 -> 6 -> 7 -> 8 (branch depth 3 => root 4 depth 4)
+    // - 9 -> 10 -> 11 -> 12 (root 9 depth 4; tie-break Reverse(i) places root 4 before root 9)
+    // - 13 -> 14 -> 15 -> 16 -> 17 (root 13 depth 5 => highest priority)
+    let mut lane_preds = vec![Vec::new(); 18];
+    lane_preds[3] = vec![2];
+    lane_preds[5] = vec![4];
+    lane_preds[6] = vec![4];
+    lane_preds[7] = vec![6];
+    lane_preds[8] = vec![7];
+    lane_preds[10] = vec![9];
+    lane_preds[11] = vec![10];
+    lane_preds[12] = vec![11];
+    lane_preds[14] = vec![13];
+    lane_preds[15] = vec![14];
+    lane_preds[16] = vec![15];
+    lane_preds[17] = vec![16];
+
+    let sched = Scheduler::new(18, 1, &lane_preds);
+
+    // Priority roots must be sorted descending by (chain_depth, Reverse(tx_idx)) and omit depth-1 txs.
+    assert_eq!(sched.priority_roots(), &[13, 4, 9, 2]);
+    // Deepest successor of tx 4 (tx 6, depth 3) must precede shallow successor (tx 5, depth 1).
+    assert_eq!(sched.lane_successors(4), &[6, 5]);
+
+    let mut q0 = WorkerLocalQueue::default();
+    let mut q1 = WorkerLocalQueue::default();
+    let mut q2 = WorkerLocalQueue::default();
+    let mut q3 = WorkerLocalQueue::default();
+
+    // Workers claim priority_roots 1-by-1 BEFORE touching independent txs via execution_idx.
+    assert_eq!(sched.next_task(&mut q0), Task::Execute { tx_idx: 13, incarnation: 0 });
+    assert_eq!(sched.next_task(&mut q1), Task::Execute { tx_idx: 4, incarnation: 0 });
+    assert_eq!(sched.next_task(&mut q2), Task::Execute { tx_idx: 9, incarnation: 0 });
+    assert_eq!(sched.next_task(&mut q3), Task::Execute { tx_idx: 2, incarnation: 0 });
+
+    // Once priority_roots are claimed, execution_idx claims independent txs in batches of 2.
+    assert_eq!(sched.next_task(&mut q3), Task::Execute { tx_idx: 0, incarnation: 0 });
+    assert_eq!(sched.next_task(&mut q3), Task::Execute { tx_idx: 1, incarnation: 0 });
+
+    // Finishing tx 4 must directly hand off its deepest critical-path successor (6, NOT 5) to q1.
+    sched.finish_execution(4, 0, true, &mut q1);
+    assert_eq!(sched.next_task(&mut q1), Task::Execute { tx_idx: 6, incarnation: 0 });
+
+    // Finishing tx 13 directly hands off 14 to q0.
+    sched.finish_execution(13, 0, true, &mut q0);
+    assert_eq!(sched.next_task(&mut q0), Task::Execute { tx_idx: 14, incarnation: 0 });
+
+    let mut exec_counts = [0usize; 18];
+    for idx in [13, 4, 9, 2, 0, 1, 6, 14] {
+        exec_counts[idx] += 1;
+    }
+
+    // Complete remaining in-flight txs and drain scheduler to Task::Done, verifying execution_idx
+    // skips all already-claimed priority roots and every tx runs exactly once.
+    for idx in [0, 1, 2, 6, 9, 14] {
+        sched.finish_execution(idx, 0, true, &mut q0);
+    }
+
+    loop {
+        match sched.next_task(&mut q0) {
+            Task::Done => break,
+            Task::Execute { tx_idx, incarnation } => {
+                exec_counts[tx_idx] += 1;
+                sched.finish_execution(tx_idx, incarnation, true, &mut q0);
+            }
+            Task::Validate { tx_idx, incarnation, epoch } => {
+                assert!(!sched.finish_validation(tx_idx, incarnation, epoch, true));
+            }
+        }
+    }
+
+    assert_eq!(exec_counts, [1usize; 18], "every tx must execute exactly once");
+}
+
+#[test]
+fn mv_memory_write_seq_fast_path_and_storage_wipe_linearizability() {
+    use super::mv_memory::{MvReadTracker, fast_shard_index};
+    use crate::evm::DynDatabase;
+
+    let a = addr(0xaa);
+    let b = addr(0xbb);
+    let code = rich_counter_bytecode();
+    let code_hash = code.hash_slow();
+
+    // Pick a storage slot whose shard differs from StorageWipe(a)'s shard so we directly test
+    // cross-shard StorageWipe linearizability via wipe_seq.
+    let wipe_loc = MemoryLocation::StorageWipe(a);
+    let wipe_shard = fast_shard_index(&wipe_loc);
+    let mut slot = Word::from(1u64);
+    while fast_shard_index(&MemoryLocation::Storage(a, slot)) == wipe_shard {
+        slot += Word::from(1u64);
+    }
+    let slot_loc = MemoryLocation::Storage(a, slot);
+    assert_ne!(fast_shard_index(&wipe_loc), fast_shard_index(&slot_loc));
+
+    let mut base_db = InMemoryDB::default();
+    base_db.insert_account_info(
+        &a,
+        AccountInfo::default().with_balance(U256::from(1_000u64)).with_code(code.clone()),
+    );
+    base_db.insert_account_storage(&a, &slot, &Word::from(42u64));
+    base_db.insert_block_hash(&Word::from(99u64), &B256::repeat_byte(0x77));
+
+    let mv = MvMemory::new(&base_db, 8);
+    assert_eq!(mv.wipe_seq(), 0);
+    assert_eq!(mv.shard_write_seq(&MemoryLocation::Account(a)), 0);
+    assert_eq!(mv.shard_write_seq(&slot_loc), 0);
+    assert_eq!(mv.shard_write_seq(&wipe_loc), 0);
+
+    // 1. Lock-free write_seq == 0 reads and lock-free validation fast path.
+    let mut tracker = MvReadTracker::default();
+    {
+        let mut view = MvView::new(2, &mv, &mut tracker);
+        assert_eq!(view.get_account(&a).unwrap().unwrap().balance, U256::from(1_000u64));
+        assert_eq!(view.get_storage(&a, &slot).unwrap(), Word::from(42u64));
+        assert_eq!(view.get_code_by_hash(&code_hash).unwrap(), code);
+        assert_eq!(view.get_block_hash(&Word::from(99u64)).unwrap(), B256::repeat_byte(0x77));
+    }
+    assert_eq!(mv.validate_read_set(2, &tracker.read_set), Ok(()));
+
+    // 2. tx 1 writes ONLY StorageWipe(a) on a DIFFERENT shard than Storage(a, slot).
+    // Even though Storage(a, slot)'s own shard still has write_seq == 0, wipe_seq increments and
+    // validation MUST detect the StorageWipe conflict!
+    let wipe_ws = WriteSet { writes: vec![(wipe_loc, MemoryValue::StorageWipe)] };
+    assert!(mv.write_tx(1, 0, &wipe_ws, None));
+    assert_eq!(mv.wipe_seq(), 1);
+    assert_eq!(mv.shard_write_seq(&slot_loc), 0);
+    assert_eq!(mv.validate_read_set(2, &tracker.read_set), Err(Some(wipe_loc)));
+
+    // 3. Delta base checks also remain 100% linearizable under cross-shard StorageWipe.
+    let mv2 = MvMemory::new(&base_db, 8);
+    let mut tracker2 = MvReadTracker::default();
+    {
+        let mut view = MvView::new(2, &mv2, &mut tracker2);
+        assert_eq!(view.get_storage(&a, &slot).unwrap(), Word::from(42u64));
+    }
+    let sk = StorageKey::new(a, slot);
+    assert!(tracker2.read_set.convert_to_delta_check(sk));
+    // Strip StorageWipe from reads so we directly exercise the delta_base_checks fast-path guard.
+    tracker2.read_set.reads.clear();
+    assert_eq!(mv2.validate_read_set(2, &tracker2.read_set), Ok(()));
+    assert!(mv2.write_tx(1, 0, &wipe_ws, None));
+    assert_eq!(mv2.shard_write_seq(&slot_loc), 0);
+    assert_eq!(mv2.validate_read_set(2, &tracker2.read_set), Err(Some(wipe_loc)));
+
+    // 4. mark_estimate increments both shard write_seq and wipe_seq, invalidating downstream reads.
+    let ws_both = WriteSet {
+        writes: vec![
+            (wipe_loc, MemoryValue::StorageWipe),
+            (slot_loc, MemoryValue::Storage(Word::from(777u64))),
+        ],
+    };
+    assert!(mv.write_tx(1, 1, &ws_both, None));
+    let mut tracker3 = MvReadTracker::default();
+    {
+        let mut view = MvView::new(3, &mv, &mut tracker3);
+        assert_eq!(view.get_storage(&a, &slot).unwrap(), Word::from(777u64));
+    }
+    assert_eq!(mv.validate_read_set(3, &tracker3.read_set), Ok(()));
+
+    let slot_seq_before = mv.shard_write_seq(&slot_loc);
+    let wipe_seq_before = mv.wipe_seq();
+    mv.mark_estimate(1);
+    assert!(mv.shard_write_seq(&slot_loc) > slot_seq_before);
+    assert!(mv.wipe_seq() > wipe_seq_before);
+    assert!(mv.validate_read_set(3, &tracker3.read_set).is_err());
+
+    // 5. Stale-key removal in write_tx increments write_seq/wipe_seq and invalidates reads.
+    let ws_other = WriteSet {
+        writes: vec![(MemoryLocation::Account(b), MemoryValue::Account(Some(AccountInfo::empty())))],
+    };
+    let wipe_seq_pre_clear = mv.wipe_seq();
+    assert!(mv.write_tx(1, 2, &ws_other, None));
+    assert!(mv.wipe_seq() > wipe_seq_pre_clear);
+    let mut tracker4 = MvReadTracker::default();
+    {
+        let mut view = MvView::new(3, &mv, &mut tracker4);
+        assert_eq!(view.get_storage(&a, &slot).unwrap(), Word::from(42u64));
+    }
+    assert_eq!(mv.validate_read_set(3, &tracker4.read_set), Ok(()));
+
+    // 6. MvMemoryScratch reuse resets write_seq & wipe_seq cleanly across varying block sizes.
+    let scratch = mv.into_scratch();
+    let mv_small = MvMemory::with_scratch(&base_db, 2, scratch);
+    assert_eq!(mv_small.wipe_seq(), 0);
+    assert_eq!(mv_small.shard_write_seq(&slot_loc), 0);
+    assert_eq!(mv_small.shard_write_seq(&wipe_loc), 0);
+    let scratch2 = mv_small.into_scratch();
+    let mv_large = MvMemory::with_scratch(&base_db, 16, scratch2);
+    assert_eq!(mv_large.wipe_seq(), 0);
+    assert_eq!(mv_large.shard_write_seq(&slot_loc), 0);
+}
+
+#[test]
+fn parallel_worker_pool_bit_exact_determinism_across_blocks() {
+    use crate::evm::StateChangeSource;
+
+    let spec_id = SpecId::OSAKA;
+    let beneficiary = addr(0xbeef);
+    let counter = addr(0xc200);
+    let sd_contract = addr(0xc201);
+    let block = default_block(beneficiary);
+
+    let mut base_db = InMemoryDB::default();
+    base_db
+        .insert_account_info(&counter, AccountInfo::default().with_code(rich_counter_bytecode()));
+    base_db.insert_account_info(
+        &sd_contract,
+        AccountInfo::default()
+            .with_balance(U256::from(5_000u64))
+            .with_code(selfdestruct_bytecode()),
+    );
+    base_db.insert_account_storage(&sd_contract, &Word::ZERO, &Word::from(88u64));
+    for i in 0..32u64 {
+        base_db.insert_account_info(
+            &addr(2000 + i),
+            AccountInfo::default().with_balance(U256::from(500_000_000_000u64)),
+        );
+    }
+
+    let pool = ParallelWorkerPool::<BaseEvmTypes>::new(4);
+    let predictor = AccessPredictor::default();
+    let cfg = exec_config(spec_id, true);
+
+    for &(block_idx, tx_count) in &[(0u64, 32usize), (1u64, 8usize), (2u64, 24usize)] {
+        let mut txs = Vec::with_capacity(tx_count);
+        let mut nonces = [0u64; 32];
+        for i in 0..tx_count {
+            let s_idx = (i + block_idx as usize * 3) % 12;
+            let sender = addr(2000 + s_idx as u64);
+            let nonce = nonces[s_idx];
+            nonces[s_idx] += 1;
+            let tx = if i == tx_count / 2 {
+                make_eip1559_tx(
+                    sender,
+                    nonce,
+                    TxKind::Call(sd_contract),
+                    U256::ZERO,
+                    encode_sel_addr([0xde, 0xad, 0xbe, 0xef], beneficiary),
+                    200_000,
+                    20,
+                    3,
+                    AccessList::default(),
+                )
+            } else if i % 3 == 0 {
+                let slot = U256::from((i % 4) as u64);
+                make_eip1559_tx(
+                    sender,
+                    nonce,
+                    TxKind::Call(counter),
+                    U256::ZERO,
+                    encode_sel_u256([0x11, 0x11, 0x11, 0x11], slot),
+                    200_000,
+                    20,
+                    3,
+                    AccessList::default(),
+                )
+            } else {
+                make_eip1559_tx(
+                    sender,
+                    nonce,
+                    TxKind::Call(addr(3000 + (i as u64 % 8))),
+                    U256::from(100u64),
+                    Bytes::new(),
+                    21_000,
+                    20,
+                    3,
+                    AccessList::default(),
+                )
+            };
+            txs.push(tx);
+        }
+
+        let (seq_res, seq_acc) =
+            run_sequential(spec_id, exec_config(spec_id, false), block, &base_db, &txs);
+
+        let plan = predictor.plan_block(&txs, &EthereumStaticInferrer);
+        let raw = pool
+            .execute_block_with_hooks(
+                &base_db,
+                &txs,
+                plan,
+                true,
+                |db| {
+                    Evm::new_with_execution_config(
+                        cfg.clone(),
+                        spec_id,
+                        block,
+                        ethereum_tx_registry::<BaseEvmTypes>(spec_id),
+                        db,
+                        Precompiles::base(spec_id),
+                    )
+                },
+                |_evm| {},
+                |_evm| {},
+                |_tx_idx, _tx, _res, _pending, _evm, _read_set| PostExecResult {
+                    storage_deltas: Vec::new(),
+                    meta: (),
+                },
+            )
+            .unwrap();
+
+        let mut par_acc = BlockStateAccumulator::new();
+        let mut par_results = Vec::with_capacity(tx_count);
+        for outcome in raw.outcomes {
+            let Ok(()) = outcome.pending_state.visit(&mut par_acc);
+            par_results.push(outcome.result);
+        }
+        assert_eq!(par_results, seq_res, "pool block {block_idx} tx results mismatch");
+        assert_eq!(par_acc, seq_acc, "pool block {block_idx} state diff mismatch");
+    }
+}

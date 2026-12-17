@@ -12,9 +12,10 @@ use std::{
 };
 
 /// Number of contiguous indices claimed per atomic `fetch_add` on the monotonic execution cursor.
-const EXEC_BATCH: usize = 8;
+const EXEC_BATCH: usize = 2;
 
-/// Worker-local batch of claimed execution indices to cut global cursor contention by 8x.
+/// Worker-local batch of claimed execution indices keeping cursor contention low without tail
+/// straggler stalls.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WorkerLocalQueue {
     next_idx: usize,
@@ -84,11 +85,16 @@ pub(crate) struct Scheduler {
     val_state: Box<[AtomicU64]>,
     remaining_lane_preds: Box<[AtomicUsize]>,
     lane_successors: Vec<Vec<TxIdx>>,
+    /// Root transactions (`remaining_lane_preds == 0`) with `chain_depth >= 2`, sorted descending
+    /// by `(chain_depth, Reverse(tx_idx))` so critical-path lanes start before independent txs.
+    priority_roots: Box<[TxIdx]>,
     ever_executed: Box<[AtomicBool]>,
     dep_txs: Box<[AtomicUsize]>,
     has_estimate_waiters: Box<[AtomicBool]>,
     estimate_waiters: Vec<Mutex<Vec<TxIdx>>>,
 
+    /// Monotonic lock-free cursor claiming `priority_roots` 1-by-1 before `execution_idx`.
+    priority_cursor: CachePadded<AtomicUsize>,
     /// Monotonic lock-free cursor claiming initial `Ready(0)` batches via `fetch_add(EXEC_BATCH)`.
     execution_idx: CachePadded<AtomicUsize>,
     /// Lock-free cursor advancing across `Executed` transactions for parallel validation.
@@ -132,6 +138,7 @@ impl Scheduler {
         let mut tx_state = Vec::with_capacity(tx_count);
         let mut remaining_lane_preds = Vec::with_capacity(tx_count);
         let mut lane_successors = vec![Vec::new(); tx_count];
+        let mut any_lane_edge = false;
 
         for i in 0..tx_count {
             let preds = lane_predecessors.get(i).map(Vec::as_slice).unwrap_or(&[]);
@@ -141,6 +148,7 @@ impl Scheduler {
                 if p < i {
                     lane_successors[p].push(i);
                     valid_preds += 1;
+                    any_lane_edge = true;
                 }
             }
             remaining_lane_preds.push(AtomicUsize::new(valid_preds));
@@ -150,6 +158,37 @@ impl Scheduler {
                 tx_state.push(AtomicU64::new(pack_state(TAG_WAITING_LANE, 0)));
             }
         }
+
+        let priority_roots = if any_lane_edge {
+            let mut chain_depth = vec![1usize; tx_count];
+            for i in (0..tx_count).rev() {
+                let succs = &mut lane_successors[i];
+                if !succs.is_empty() {
+                    let mut max_succ_depth = 0usize;
+                    for &s in succs.iter() {
+                        max_succ_depth = max_succ_depth.max(chain_depth[s]);
+                    }
+                    chain_depth[i] = 1 + max_succ_depth;
+                    if succs.len() > 1 {
+                        // Deepest critical-path successor first so direct local handoff always
+                        // stays on the longest remaining chain.
+                        succs.sort_unstable_by(|&a, &b| {
+                            chain_depth[b].cmp(&chain_depth[a]).then_with(|| a.cmp(&b))
+                        });
+                    }
+                }
+            }
+
+            let mut roots: Vec<TxIdx> = (0..tx_count)
+                .filter(|&i| *remaining_lane_preds[i].get_mut() == 0 && chain_depth[i] >= 2)
+                .collect();
+            roots.sort_unstable_by(|&a, &b| {
+                chain_depth[b].cmp(&chain_depth[a]).then_with(|| a.cmp(&b))
+            });
+            roots.into_boxed_slice()
+        } else {
+            Box::default()
+        };
 
         let val_state = (0..tx_count).map(|_| AtomicU64::new(0)).collect();
         let ever_executed = (0..tx_count).map(|_| AtomicBool::new(false)).collect();
@@ -164,10 +203,12 @@ impl Scheduler {
             val_state,
             remaining_lane_preds: remaining_lane_preds.into_boxed_slice(),
             lane_successors,
+            priority_roots,
             ever_executed,
             dep_txs,
             has_estimate_waiters,
             estimate_waiters,
+            priority_cursor: CachePadded(AtomicUsize::new(0)),
             execution_idx: CachePadded(AtomicUsize::new(0)),
             validation_idx: CachePadded(AtomicUsize::new(0)),
             max_val_touched: CachePadded(AtomicUsize::new(0)),
@@ -326,8 +367,33 @@ impl Scheduler {
     }
 
     #[inline]
+    fn try_claim_priority_root(&self) -> Option<Task> {
+        let len = self.priority_roots.len();
+        if len == 0 {
+            return None;
+        }
+        loop {
+            let cur = self.priority_cursor.load(Ordering::Relaxed);
+            if cur >= len {
+                return None;
+            }
+            let pos = self.priority_cursor.fetch_add(1, Ordering::Relaxed);
+            if pos >= len {
+                return None;
+            }
+            let idx = self.priority_roots[pos];
+            if let Some(task) = self.try_claim_execute(idx) {
+                return Some(task);
+            }
+        }
+    }
+
+    #[inline]
     fn try_claim_any(&self, local: &mut WorkerLocalQueue) -> Option<Task> {
         if let Some(task) = local.handoff.take() {
+            return Some(task);
+        }
+        if let Some(task) = self.try_claim_priority_root() {
             return Some(task);
         }
         if let Some(task) = self.try_claim_ready_queue() {
@@ -724,5 +790,15 @@ impl Scheduler {
             self.estimate_aborts.load(Ordering::Relaxed),
             self.validation_aborts.load(Ordering::Relaxed),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn priority_roots(&self) -> &[TxIdx] {
+        &self.priority_roots
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lane_successors(&self, tx_idx: TxIdx) -> &[TxIdx] {
+        &self.lane_successors[tx_idx]
     }
 }
