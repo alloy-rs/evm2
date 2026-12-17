@@ -6,20 +6,21 @@ use crate::precompiles::{
     bls12_381::{G1PointScalar, G2PointScalar},
     bls12_381_const::{FP_LENGTH, G1_LENGTH, G2_LENGTH, SCALAR_LENGTH, SCALAR_LENGTH_BITS},
 };
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use alloy_primitives::aliases::U384;
 use blst::{
-    MultiPoint, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg,
-    blst_fp_from_bendian, blst_fp_from_uint64, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr,
-    blst_fp_sub, blst_fp2, blst_fp2_add, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
-    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
-    blst_p1, blst_p1_add, blst_p1_add_affine, blst_p1_add_or_double, blst_p1_add_or_double_affine,
-    blst_p1_affine, blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg, blst_p1_double,
-    blst_p1_from_affine, blst_p1_is_equal, blst_p1_is_inf, blst_p1_mult, blst_p2,
-    blst_p2_add_affine, blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_is_inf,
-    blst_p2_affine_on_curve, blst_p2_cneg, blst_p2_double, blst_p2_from_affine, blst_p2_is_equal,
-    blst_p2_is_inf, blst_p2_mult, blst_scalar, blst_scalar_from_be_bytes, blst_scalar_from_bendian,
-    blst_uint64_from_fp,
+    blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_cneg, blst_fp_from_bendian,
+    blst_fp_from_uint64, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub, blst_fp2,
+    blst_fp2_add, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr, blst_fp2_sub, blst_fp12,
+    blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n, blst_p1, blst_p1_add,
+    blst_p1_add_affine, blst_p1_add_or_double, blst_p1_add_or_double_affine, blst_p1_affine,
+    blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg, blst_p1_double,
+    blst_p1_from_affine, blst_p1_is_equal, blst_p1_is_inf, blst_p1_mult, blst_p1s_mult_pippenger,
+    blst_p1s_mult_pippenger_scratch_sizeof, blst_p2, blst_p2_add_affine,
+    blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_is_inf, blst_p2_affine_on_curve,
+    blst_p2_cneg, blst_p2_double, blst_p2_from_affine, blst_p2_is_equal, blst_p2_is_inf,
+    blst_p2_mult, blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof, blst_scalar,
+    blst_scalar_from_be_bytes, blst_scalar_from_bendian, blst_uint64_from_fp,
 };
 
 // Big-endian non-Montgomery form.
@@ -419,11 +420,26 @@ fn p1_msm(g1_points: Vec<blst_p1_affine>, scalars: Vec<blst_scalar>) -> blst_p1_
         return p1_scalar_mul(&g1_points[0], &scalars[0]);
     }
 
-    // SAFETY: blst_scalar is repr(C) with a single `b: [u8; 32]` field.
-    let scalars_bytes =
-        unsafe { core::slice::from_raw_parts(scalars.as_ptr() as *const u8, scalars.len() * 32) };
-    // Perform multi-scalar multiplication
-    let multiexp = g1_points.mult(scalars_bytes, SCALAR_LENGTH_BITS);
+    // Call the FFI directly so the MSM runs on the calling thread, as `pairing_check` does.
+    // blst's `MultiPoint::mult` runs it on a process-wide thread pool instead.
+    let n = g1_points.len();
+    let point_ptrs: [*const blst_p1_affine; 2] = [g1_points.as_ptr(), core::ptr::null()];
+    // blst_scalar is repr(C) with a single `b: [u8; 32]` field.
+    let scalar_ptrs: [*const u8; 2] = [scalars.as_ptr().cast(), core::ptr::null()];
+    let mut scratch = vec![0u64; unsafe { blst_p1s_mult_pippenger_scratch_sizeof(n) }.div_ceil(8)];
+    let mut multiexp = blst_p1::default();
+    // SAFETY: `point_ptrs`/`scalar_ptrs` are null-terminated arrays over `n` valid points and
+    // 32-byte scalars, and `scratch` holds the number of bytes blst asks for.
+    unsafe {
+        blst_p1s_mult_pippenger(
+            &mut multiexp,
+            point_ptrs.as_ptr(),
+            n,
+            scalar_ptrs.as_ptr(),
+            SCALAR_LENGTH_BITS,
+            scratch.as_mut_ptr().cast(),
+        )
+    };
 
     // Convert result back to affine coordinates
     p1_to_affine(&multiexp)
@@ -459,12 +475,25 @@ fn p2_msm(g2_points: Vec<blst_p2_affine>, scalars: Vec<blst_scalar>) -> blst_p2_
         return p2_scalar_mul(&g2_points[0], &scalars[0]);
     }
 
-    // SAFETY: blst_scalar is repr(C) with a single `b: [u8; 32]` field.
-    let scalars_bytes =
-        unsafe { core::slice::from_raw_parts(scalars.as_ptr() as *const u8, scalars.len() * 32) };
-
-    // Perform multi-scalar multiplication
-    let multiexp = g2_points.mult(scalars_bytes, SCALAR_LENGTH_BITS);
+    // Run Pippenger on the calling thread; see `p1_msm`.
+    let n = g2_points.len();
+    let point_ptrs: [*const blst_p2_affine; 2] = [g2_points.as_ptr(), core::ptr::null()];
+    // blst_scalar is repr(C) with a single `b: [u8; 32]` field.
+    let scalar_ptrs: [*const u8; 2] = [scalars.as_ptr().cast(), core::ptr::null()];
+    let mut scratch = vec![0u64; unsafe { blst_p2s_mult_pippenger_scratch_sizeof(n) }.div_ceil(8)];
+    let mut multiexp = blst_p2::default();
+    // SAFETY: `point_ptrs`/`scalar_ptrs` are null-terminated arrays over `n` valid points and
+    // 32-byte scalars, and `scratch` holds the number of bytes blst asks for.
+    unsafe {
+        blst_p2s_mult_pippenger(
+            &mut multiexp,
+            point_ptrs.as_ptr(),
+            n,
+            scalar_ptrs.as_ptr(),
+            SCALAR_LENGTH_BITS,
+            scratch.as_mut_ptr().cast(),
+        )
+    };
 
     // Convert result back to affine coordinates
     p2_to_affine(&multiexp)

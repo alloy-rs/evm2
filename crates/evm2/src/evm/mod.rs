@@ -1645,13 +1645,22 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         &mut self,
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
-        let mut result = match message.kind {
-            MessageKind::Create | MessageKind::Create2 => self.execute_create_message(message),
-            MessageKind::Call
-            | MessageKind::CallCode
-            | MessageKind::DelegateCall
-            | MessageKind::StaticCall => self.execute_call_message(message),
-        }?;
+        let mut result = if T::MESSAGE_HOOKS
+            && let Some(output) = self.call_message_hook(|evm| T::before_message(evm, message))?
+        {
+            let mut result =
+                Self::error_message_result(InstrStop::Revert, message.gas_limit, message.reservoir);
+            result.output = output;
+            result
+        } else {
+            match message.kind {
+                MessageKind::Create | MessageKind::Create2 => self.execute_create_message(message),
+                MessageKind::Call
+                | MessageKind::CallCode
+                | MessageKind::DelegateCall
+                | MessageKind::StaticCall => self.execute_call_message(message),
+            }?
+        };
         // Settle the returning frame's gas for its stop reason here, rather than in each result
         // builder, so every consumer (parent `merge_child_gas`, top-level accounting, inspectors)
         // reads the settled gas. `message_end` sees gas settled for the message's own stop; this
@@ -2722,6 +2731,7 @@ mod tests {
     const HOOK_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x66);
     const HOOK_END_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x67);
     const HOOK_SYSTEM_CALL: Address = Address::with_last_byte(0x68);
+    const HOOK_BEFORE: Address = Address::with_last_byte(0x69);
 
     /// Records message hook calls. `message_start` refuses every message to [`HOOK_REFUSED`] and
     /// aborts every message to [`HOOK_ABORTED`]. `message_end` reverts every successful message to
@@ -2749,6 +2759,13 @@ mod tests {
         type Host<'a> = Evm<'a, Self>;
 
         const MESSAGE_HOOKS: bool = true;
+
+        fn before_message(
+            _host: &mut Evm<'_, Self>,
+            message: &Message<Self>,
+        ) -> Result<Option<Bytes>, ExecutionError> {
+            Ok((message.destination == HOOK_BEFORE).then(|| Bytes::from_static(b"refused")))
+        }
 
         fn message_start(
             host: &mut Evm<'_, Self>,
@@ -2921,6 +2938,30 @@ mod tests {
         let account = evm.state.account_info_untracked(&HOOK_FAILED).unwrap();
         assert!(account.as_ref().is_none_or(AccountInfo::is_empty), "{account:?}");
         assert_one_failed_message(&mut evm, InstrStop::Return);
+    }
+
+    #[test]
+    fn before_message_reverts_before_balance_check_or_creator_nonce_bump() {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&HOOK_CALLER, AccountInfo::default().with_nonce(7));
+        let mut evm = message_hook_evm(db, PrecompileMap::new());
+        for kind in [MessageKind::Call, MessageKind::Create, MessageKind::Create2] {
+            let mut message = MessageExt {
+                kind,
+                depth: 1,
+                caller: HOOK_CALLER,
+                destination: HOOK_BEFORE,
+                value: Word::from(kind == MessageKind::Call),
+                gas_limit: 30_000,
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            assert_eq!(result.stop, InstrStop::Revert);
+            assert_eq!(result.output.as_ref(), b"refused");
+            assert_eq!(result.gas.remaining(), 30_000);
+            assert_eq!(evm.state.account(&HOOK_CALLER).unwrap().nonce(), 7);
+            assert!(evm.ext().is_empty());
+        }
     }
 
     #[test]

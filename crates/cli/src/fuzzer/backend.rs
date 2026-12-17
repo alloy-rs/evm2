@@ -21,22 +21,24 @@ use revm::{
     database::{EmptyDB as RevmEmptyDB, InMemoryDB as RevmInMemoryDB, State as RevmState},
 };
 
-pub(crate) trait EvmBackend {
-    fn name(&self) -> &'static str;
-
-    fn run(&mut self, case: &EvmCase) -> Outcome;
-}
+#[cfg(feature = "jit")]
+use evm2::evm::TxResult;
+#[cfg(feature = "jit")]
+use evm2_jit_runtime::{
+    evm2_evm::JitInterpreterRunner,
+    runtime::{JitBackend as Runtime, RuntimeConfig, RuntimeTuning},
+};
 
 #[derive(Default)]
-pub(crate) struct Evm2Backend {
+struct Evm2Backend {
     evm: Option<Evm<'static, BaseEvmTypes>>,
+    #[cfg(feature = "jit")]
+    runner: Option<JitInterpreterRunner>,
+    #[cfg(feature = "jit")]
+    results: Vec<TxResult>,
 }
 
-impl EvmBackend for Evm2Backend {
-    fn name(&self) -> &'static str {
-        "evm2"
-    }
-
+impl Evm2Backend {
     fn run(&mut self, case: &EvmCase) -> Outcome {
         let evm = if let Some(evm) = &mut self.evm {
             evm.set_block(case.block.evm2());
@@ -51,14 +53,21 @@ impl EvmBackend for Evm2Backend {
             evm.set_database(evm2_db(case));
             evm
         } else {
-            self.evm.insert(Evm::new(
+            let evm = self.evm.insert(Evm::new(
                 case.spec,
                 case.block.evm2(),
                 ethereum_tx_registry(case.spec),
                 evm2_db(case),
                 Precompiles::base(case.spec),
-            ))
+            ));
+            #[cfg(feature = "jit")]
+            if let Some(runner) = &self.runner {
+                evm.set_interpreter_runner(runner.clone());
+            }
+            evm
         };
+        #[cfg(feature = "jit")]
+        self.results.clear();
         let mut receipts = Vec::with_capacity(1 + case.extra_txs.len());
         for tx in case.txs() {
             let result = evm.transact(&tx.evm2());
@@ -83,6 +92,8 @@ impl EvmBackend for Evm2Backend {
                         state,
                         error: None,
                     });
+                    #[cfg(feature = "jit")]
+                    self.results.push(tx_result);
                 }
                 Err(err) => {
                     receipts.push(TxReceipt::error(err.into()));
@@ -94,19 +105,140 @@ impl EvmBackend for Evm2Backend {
     }
 }
 
+#[cfg(feature = "jit")]
+struct JitBackend {
+    runtime: Runtime,
+    executor: Evm2Backend,
+}
+
+#[cfg(feature = "jit")]
+impl JitBackend {
+    fn new(config: RuntimeConfig) -> Result<Self, String> {
+        let runtime = Runtime::new(RuntimeConfig { enabled: true, blocking: true, ..config })
+            .map_err(|err| format!("cannot start evm2-jit: {err}"))?;
+        let executor = Evm2Backend {
+            runner: Some(JitInterpreterRunner::new(runtime.clone())),
+            ..Default::default()
+        };
+        Ok(Self { runtime, executor })
+    }
+
+    fn run(&mut self, case: &EvmCase) -> Result<Outcome, Failure> {
+        let before = self.runtime.stats();
+        let outcome = self.executor.run(case);
+        let after = self.runtime.stats();
+        if after.interpreter_fallbacks != before.interpreter_fallbacks {
+            return Err(Failure::Fallback);
+        }
+        // Invalid transactions and direct precompiles may never enter the runner.
+        if after.lookup_hits == before.lookup_hits {
+            return Err(Failure::NoFrame);
+        }
+        Ok(outcome)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Failure {
+    #[cfg(feature = "jit")]
+    Fallback,
+    #[cfg(feature = "jit")]
+    NoFrame,
+    Mismatch {
+        kinds: Mismatch,
+        details: String,
+    },
+}
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Mismatch: u8 {
+        const REVM = 1;
+        const JIT = 2;
+        const JIT_RESULTS = 4;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum Backend {
+    Evm2,
+    Revm,
+    #[cfg(feature = "jit")]
+    #[value(name = "evm2-jit")]
+    Evm2Jit,
+}
+
+pub(super) struct Backends {
+    interpreter: Evm2Backend,
+    revm: Option<RevmBackend>,
+    #[cfg(feature = "jit")]
+    jit: Option<JitBackend>,
+}
+
+impl Backends {
+    pub(super) fn new(selected: &[Backend]) -> Result<Self, String> {
+        Ok(Self {
+            interpreter: Evm2Backend::default(),
+            revm: selected.contains(&Backend::Revm).then(RevmBackend::default),
+            #[cfg(feature = "jit")]
+            jit: selected
+                .contains(&Backend::Evm2Jit)
+                .then(|| {
+                    JitBackend::new(RuntimeConfig {
+                        // A collapsed OutOfGas would hide differences between exceptional stops.
+                        single_error: false,
+                        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
+                        ..Default::default()
+                    })
+                })
+                .transpose()?,
+        })
+    }
+
+    pub(super) fn compare(&mut self, case: &EvmCase) -> Result<Outcome, Failure> {
+        let reference = self.revm.as_mut().map(|revm| revm.run(case));
+        let baseline = self.interpreter.run(case);
+        #[cfg(feature = "jit")]
+        let compiled = self.jit.as_mut().map(|jit| jit.run(case));
+        let mut kinds = Mismatch::empty();
+        let mut details = String::new();
+        if let Some(got) = reference
+            && got != baseline
+        {
+            kinds.insert(Mismatch::REVM);
+            details = format!("\nrevm: {got:#?}");
+        }
+        #[cfg(feature = "jit")]
+        if let (Some(jit), Some(Ok(got))) = (&self.jit, &compiled)
+            && (*got != baseline || jit.executor.results != self.interpreter.results)
+        {
+            kinds.insert(if *got != baseline { Mismatch::JIT } else { Mismatch::JIT_RESULTS });
+            details = format!(
+                " {:#?}\nevm2-jit: {got:#?} {:#?}{details}",
+                self.interpreter.results, jit.executor.results
+            );
+        }
+        if !kinds.is_empty() {
+            return Err(Failure::Mismatch {
+                kinds,
+                details: format!("evm2: {baseline:#?}{details}"),
+            });
+        }
+        #[cfg(feature = "jit")]
+        compiled.transpose()?;
+        Ok(baseline)
+    }
+}
+
 type RevmExecutor = revm::MainnetEvm<revm::handler::MainnetContext<RevmState<RevmInMemoryDB>>>;
 
 #[derive(Default)]
-pub(crate) struct RevmBackend {
+struct RevmBackend {
     evm: Option<RevmExecutor>,
     accounts: AddressMap<CanonicalAccount>,
 }
 
-impl EvmBackend for RevmBackend {
-    fn name(&self) -> &'static str {
-        "revm"
-    }
-
+impl RevmBackend {
     fn run(&mut self, case: &EvmCase) -> Outcome {
         let mut cfg = CfgEnv::new();
         cfg.set_spec_and_mainnet_gas_params(reference::spec_id(case.spec));
@@ -206,6 +338,25 @@ fn revm_db(case: &EvmCase) -> RevmInMemoryDB {
 mod tests {
     use super::*;
     use crate::fuzzer::{case::CaseGenerator, rng::Gen};
+    use alloy_primitives::U256;
+    use evm2::interpreter::op;
+
+    #[cfg(feature = "jit")]
+    use crate::fuzzer::minimize::minimize_case;
+
+    #[test]
+    fn cleared_storage_keeps_the_slot_key() {
+        let mut case: EvmCase =
+            serde_json::from_str(include_str!("../../fuzzer/corpus/failures/jit-913.json"))
+                .unwrap();
+        let target = &mut case.accounts[1];
+        let address = target.address;
+        target.storage.insert(U256::ZERO, U256::ONE);
+        target.code = [op::PUSH0, op::PUSH0, op::SSTORE, op::STOP].into();
+        let outcome =
+            Backends::new(&[Backend::Evm2, Backend::Revm]).unwrap().compare(&case).unwrap();
+        assert_eq!(outcome.receipts[0].state.storage[&(address, U256::ZERO)], U256::ZERO);
+    }
 
     #[test]
     fn reused_backends_match_fresh_executors() {
@@ -213,11 +364,83 @@ mod tests {
         let mut evm2 = Evm2Backend::default();
         let mut revm = RevmBackend::default();
         for seed in 0..512 {
-            let case = generator.generate(&mut Gen::new(seed));
+            let case = generator.generate(&mut Gen::new(seed), 0);
             let expected = RevmBackend::default().run(case);
             assert_eq!(revm.run(case), expected, "revm seed {seed}");
             assert_eq!(Evm2Backend::default().run(case), expected, "fresh evm2 seed {seed}");
             assert_eq!(evm2.run(case), expected, "reused evm2 seed {seed}");
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn fallback_is_not_a_comparison() {
+        let case: EvmCase =
+            serde_json::from_str(include_str!("../../fuzzer/corpus/failures/jit-913.json"))
+                .unwrap();
+        let mut backends = Backends::new(&[Backend::Evm2]).unwrap();
+        backends.jit = Some(
+            JitBackend::new(RuntimeConfig {
+                tuning: RuntimeTuning { jit_worker_count: 0, ..Default::default() },
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert!(matches!(backends.compare(&case), Err(Failure::Fallback)));
+        let mut invalid = case.clone();
+        invalid.tx.nonce = 1;
+        assert!(matches!(backends.compare(&invalid), Err(Failure::NoFrame)));
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn minimization_preserves_a_compiled_stop_mismatch() {
+        let mut case: EvmCase =
+            serde_json::from_str(include_str!("../../fuzzer/corpus/failures/jit-913.json"))
+                .unwrap();
+        case.accounts[1].code = [op::POP; 8].into();
+        case.tx.input = vec![1; 32].into();
+        let mut backends = Backends::new(&[Backend::Evm2]).unwrap();
+        // Force a real disagreement without relying on a compiler bug. Both normalized
+        // receipts still describe a halt with the same gas charge.
+        backends.jit = Some(
+            JitBackend::new(RuntimeConfig { single_error: true, ..Default::default() }).unwrap(),
+        );
+        assert!(matches!(
+            backends.compare(&case),
+            Err(Failure::Mismatch { kinds: Mismatch::JIT_RESULTS, .. })
+        ));
+        // A stop-only difference cannot replace a state difference or a three-way failure.
+        for required in [Mismatch::JIT, Mismatch::JIT_RESULTS | Mismatch::REVM] {
+            assert_eq!(minimize_case(&mut backends, case.clone(), required), case);
+        }
+        let minimized = minimize_case(&mut backends, case, Mismatch::JIT_RESULTS);
+        assert!(minimized.tx.input.is_empty());
+        assert_eq!(minimized.accounts[1].code.as_ref(), &[op::POP, op::STOP]);
+        assert!(matches!(
+            backends.compare(&minimized),
+            Err(Failure::Mismatch { kinds: Mismatch::JIT_RESULTS, .. })
+        ));
+        assert_eq!(backends.interpreter.results[0].stop, InstrStop::StackUnderflow);
+        let jit = backends.jit.unwrap();
+        assert_eq!(jit.executor.results[0].stop, InstrStop::OutOfGas);
+        assert_eq!(jit.runtime.stats().interpreter_fallbacks, 0);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn compiled_regressions_match_interpreter() {
+        let mut backends = Backends::new(&[Backend::Evm2, Backend::Evm2Jit]).unwrap();
+        for (json, stop) in [
+            (include_str!("../../fuzzer/corpus/failures/jit-810.json"), InstrStop::Stop),
+            (
+                include_str!("../../fuzzer/corpus/failures/jit-913.json"),
+                InstrStop::InvalidImmediateEncoding,
+            ),
+        ] {
+            let case = serde_json::from_str(json).unwrap();
+            backends.compare(&case).unwrap();
+            assert_eq!(backends.interpreter.results[0].stop, stop);
         }
     }
 }

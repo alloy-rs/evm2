@@ -815,7 +815,7 @@ impl StackView {
 ///
 /// Opcodes only ever expand memory or overwrite a single range, so restoring that range and
 /// truncating to the pre-execution length yields the pre-execution memory. Call output ranges are
-/// also saved because evm2 reports `step_end` after the child has returned.
+/// not saved: the step of a call runs before the child, and the output is written after it.
 #[derive(Debug, Default)]
 struct MemoryView {
     /// Pre-execution length.
@@ -900,8 +900,6 @@ fn memory_write_range(op: u8, stack: &[U256]) -> Option<(usize, usize)> {
             (peek(0)?, peek(2)?)
         }
         opcode::EXTCODECOPY => (peek(1)?, peek(3)?),
-        opcode::CALL | opcode::CALLCODE => (peek(5)?, peek(6)?),
-        opcode::DELEGATECALL | opcode::STATICCALL => (peek(4)?, peek(5)?),
         _ => return None,
     };
     Some((usize::try_from(offset).ok()?, usize::try_from(size).ok()?))
@@ -1808,6 +1806,13 @@ mod tests {
         );
         assert_eq!(view.patch_offset, 4);
         assert_eq!(view.patch, pre[4..6]);
+
+        // STATICCALL: gas, address, args = 0, 0, ret = 8, 16. The step runs before the child writes
+        // the output, so nothing is saved.
+        let mut view = MemoryView::default();
+        let stack = [U256::from(16), U256::from(8), U256::ZERO, U256::ZERO, U256::ONE, U256::ONE];
+        view.record(opcode::STATICCALL, &stack, &pre);
+        assert!(view.patch.is_empty());
 
         // out of range operands fail without writing
         let mut view = MemoryView::default();
