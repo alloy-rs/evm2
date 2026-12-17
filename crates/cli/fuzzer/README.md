@@ -37,7 +37,7 @@ minimization. Add `,revm` for a three-way run. Use `--backends evm2` alone
 to time generation and interpretation.
 
 ```sh
-cargo run -p evm2-cli --features jit -- fuzzer --backends evm2,evm2-jit --seed 1 --cases 100
+cargo run -p evm2-cli --features jit -- fuzzer --backends evm2,evm2-jit --seed 1 --cases 100 --control-flow-weight 100
 cargo run -p evm2-cli --features jit -- fuzzer --backends evm2,evm2-jit corpus crates/cli/fuzzer/corpus/failures
 ```
 
@@ -51,6 +51,12 @@ A runtime fallback marks the case as uncompiled and fails the run after the
 summary. A case with no compiled lookup, such as a rejected transaction, is
 counted separately. Neither counts as a completed comparison or a reproducer.
 Replay requires every case to compile.
+
+`--control-flow-weight` selects a percentage of cases from 0 to 100. Zero keeps
+the original seed stream. Selected cases start with a call to the target and
+favor Amsterdam to exercise relative stack operations. The bytecode counts
+include dead code and exclude immediate bytes. Backward jumps count direct
+PUSH1 or PUSH2 destinations at earlier JUMPDEST instructions.
 
 ## Corpus and replay
 

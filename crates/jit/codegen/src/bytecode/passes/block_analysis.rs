@@ -620,8 +620,9 @@ struct Budget {
     /// of long stacks without them.
     pop_work: u64,
     /// Worklist pops, interpreted instructions, propagated edges, joined stack entries, merged
-    /// set constants, and the memory words that pops, joins, and memory writes go through. Set
-    /// constants merged while recording snapshots count too: past it, sets join to `Top` instead.
+    /// set constants, the memory words that pops, joins, and memory writes go through, and the
+    /// stack inputs that recording snapshots copies. Set constants merged while recording
+    /// snapshots count too: past it, sets join to `Top` instead.
     work: u64,
 }
 
@@ -1655,6 +1656,9 @@ impl Bytecode<'_> {
                 if MemWords::is_write(self.insts[i].opcode) {
                     work += mem_buf.words.len() as u64;
                 }
+                // Recording the snapshots copies every input, of which the block's length above
+                // charges one.
+                work += u64::from(self.insts[i].stack_io().0.saturating_sub(1));
                 if self.interpret_inst(i, &mut stack_buf, truncated, &mut mem_buf, Record::Skip) {
                     if dynamic_jump
                         && i != term_inst
@@ -4340,6 +4344,30 @@ mod tests_edge_cases {
         // of 32 parts per block, and the 16 return jumps put the recording at about twice its
         // budget.
         assert!(fan_in(400, 15).has_dynamic_jumps());
+    }
+
+    /// Many callers of a function of wide stack instructions. Recording the snapshots copies every
+    /// stack input once per caller context, so the inputs count against the budget, which must
+    /// run out, leaving the return jump dynamic.
+    #[test]
+    fn recording_inputs_are_bounded() {
+        // Calls a function from 150 sites over 235 stack entries, which runs 1000 `unit`s.
+        let fan_in = |unit: &str| {
+            let mut lines = vec!["PUSH0".to_string(); 235];
+            for i in 0..150 {
+                lines.extend([format!("PUSH %ret{i}"), "PUSH %func".into(), "JUMP".into()]);
+                lines.extend([format!("ret{i}:"), "JUMPDEST".into()]);
+            }
+            lines.extend(["STOP", "func:", "JUMPDEST"].map(String::from));
+            lines.extend(std::iter::repeat_n(format!("{unit}\nPOP"), 1000));
+            lines.push("JUMP".into());
+            analyze_asm_spec(&lines.join("\n"), SpecId::AMSTERDAM)
+        };
+
+        // Narrow instructions stay within the budget and resolve.
+        assert!(!fan_in("PUSH0").has_dynamic_jumps());
+        // DUPN 235 reads 235 inputs, which puts the recording at about 40 times its budget.
+        assert!(fan_in("DUPN 235").has_dynamic_jumps());
     }
 
     /// Memory words count against the fixpoint budget: a function analyzed once per caller
