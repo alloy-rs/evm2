@@ -19,10 +19,13 @@ pub mod constants;
 mod error;
 pub mod ethereum;
 pub mod interpreter;
+pub mod tier;
 pub mod utils;
 pub use error::{AnyError, DatabaseError, ExecutionError, HostError, LoadError};
 
 pub mod evm;
+#[cfg(feature = "std")]
+pub mod parallel;
 #[doc(hidden)]
 pub use evm::config::EvmTypesHost;
 pub use evm::{
