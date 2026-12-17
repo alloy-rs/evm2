@@ -61,7 +61,10 @@ extern_table! {
         let instr: InstructionImplFn<T> = instruction.instr;
         let dynamic_gas = instruction.flags.contains(InstructionFlags::DYNAMIC_GAS);
         let hooked = instruction.flags.contains(InstructionFlags::HOOKED);
-        if instruction.flags.contains(InstructionFlags::SUPERINSTRUCTION)
+        // Resolved per config, as in the table loops.
+        let has_sx = const { C::OPCODE_CONFIG.has_superinstructions() };
+        if has_sx
+            && instruction.flags.contains(InstructionFlags::SUPERINSTRUCTION)
             && !sx::admits::<T, C>(OP, stack.len(), remaining_gas.get())
         {
             cold_path();
@@ -115,7 +118,7 @@ extern_table! {
             }
             tail_return!(tail_call_restore(pc, stack, remaining_gas, state, instructions));
         }
-        if !instruction.flags.contains(InstructionFlags::SETS_PC) {
+        if !(has_sx && instruction.flags.contains(InstructionFlags::SETS_PC)) {
             super::inc_pc(&mut pc, OP);
         }
         if hooked {

@@ -188,6 +188,18 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         self.instruction_impls.get(opcode)
     }
 
+    /// Returns whether any instruction is a superinstruction.
+    pub(crate) const fn has_superinstructions(&self) -> bool {
+        let mut i = 0;
+        while i < 256 {
+            if self.instruction(i as u8).flags.contains(InstructionFlags::SUPERINSTRUCTION) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// Returns whether a config derived from a base config defines an opcode that the base leaves
     /// undefined.
     #[inline]

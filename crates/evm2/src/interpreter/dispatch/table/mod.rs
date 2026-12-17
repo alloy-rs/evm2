@@ -134,7 +134,11 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
     op: u8,
 ) -> (Pc, G) {
     let instruction = C::OPCODE_CONFIG.instruction(op);
-    if instruction.flags.contains(InstructionFlags::SUPERINSTRUCTION)
+    // Resolved per config, so that the loops of configs without superinstructions carry no checks
+    // for them.
+    let sx = const { C::OPCODE_CONFIG.has_superinstructions() };
+    if sx
+        && instruction.flags.contains(InstructionFlags::SUPERINSTRUCTION)
         && !sx::admits::<T, C>(op, *stack.len, gas.remaining(state))
     {
         cold_path();
@@ -152,7 +156,7 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
             }
             r = instr(&mut pc, stack.reborrow(), state);
             if r.is_ok() {
-                if !instruction.flags.contains(InstructionFlags::SETS_PC) {
+                if !(sx && instruction.flags.contains(InstructionFlags::SETS_PC)) {
                     inc_pc(&mut pc, op);
                 }
                 if hooked {
