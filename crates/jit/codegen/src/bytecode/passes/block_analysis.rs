@@ -323,7 +323,7 @@ impl MemWords {
         Self { words: SmallVec::new(), pristine: !stack_observed }
     }
 
-    /// Returns whether [`Self::transfer`] may clear words for `opcode`, which scans every word.
+    /// Returns whether [`Self::transfer`] may clear words for `opcode`.
     const fn is_write(opcode: u8) -> bool {
         matches!(
             opcode,
@@ -434,7 +434,10 @@ impl MemWords {
             (Some(offset), len) => {
                 // Inline immediates are below 2^31, so these sums cannot overflow.
                 let end = len.map_or(u32::MAX, |len| offset.last + len);
-                self.words.retain(|&mut (o, _)| o + 32 <= offset.start || end <= o);
+                // Words are sorted and disjoint, so the overlapped ones are a contiguous run.
+                let start = self.words.partition_point(|&(o, _)| o + 32 <= offset.start);
+                let n = self.words[start..].partition_point(|&(o, _)| o < end);
+                self.words.drain(start..start + n);
             }
             (None, _) => self.words.clear(),
         }
@@ -617,8 +620,9 @@ struct Budget {
     /// of long stacks without them.
     pop_work: u64,
     /// Worklist pops, interpreted instructions, propagated edges, joined stack entries, merged
-    /// set constants, and the memory words that pops, joins, and memory writes go through. Set
-    /// constants merged while recording snapshots count too: past it, sets join to `Top` instead.
+    /// set constants, the memory words that pops, joins, and memory writes go through, and the
+    /// stack inputs that recording snapshots copies. Set constants merged while recording
+    /// snapshots count too: past it, sets join to `Top` instead.
     work: u64,
 }
 
@@ -1162,7 +1166,9 @@ impl Bytecode<'_> {
             finish_block(cfg, start, current_end);
         }
 
-        // Build edges based on known control flow.
+        // Build edges based on known control flow. Blocks are visited in order, so
+        // `edge_from[b] == Some(bid)` iff `b` is already a successor of `bid`.
+        let mut edge_from = IndexVec::<Block, _>::from_vec(vec![None; cfg.blocks.len()]);
         for bid in cfg.blocks.indices() {
             let term = &self.insts[cfg.blocks[bid].terminator()];
 
@@ -1178,6 +1184,7 @@ impl Bytecode<'_> {
             {
                 cfg.blocks[target_block].preds.push(bid);
                 cfg.blocks[bid].succs.push(target_block);
+                edge_from[target_block] = Some(bid);
             }
 
             // Jump edges: static single-target, or multi-jump.
@@ -1187,7 +1194,7 @@ impl Bytecode<'_> {
             {
                 for &t in targets {
                     if let Some(target_block) = resolve(t)
-                        && !cfg.blocks[bid].succs.contains(&target_block)
+                        && edge_from[target_block].replace(bid) != Some(bid)
                     {
                         cfg.blocks[target_block].preds.push(bid);
                         cfg.blocks[bid].succs.push(target_block);
@@ -1649,6 +1656,9 @@ impl Bytecode<'_> {
                 if MemWords::is_write(self.insts[i].opcode) {
                     work += mem_buf.words.len() as u64;
                 }
+                // Recording the snapshots copies every input, of which the block's length above
+                // charges one.
+                work += u64::from(self.insts[i].stack_io().0.saturating_sub(1));
                 if self.interpret_inst(i, &mut stack_buf, truncated, &mut mem_buf, Record::Skip) {
                     if dynamic_jump
                         && i != term_inst
@@ -2885,6 +2895,24 @@ pub(crate) mod tests {
             SpecId::AMSTERDAM,
         );
         assert_no_dead_gap_in_blocks(&bytecode);
+    }
+
+    /// A memory write searches for the words it overlaps instead of scanning every word. A scan
+    /// would overflow on `o + 32` for the word near `u32::MAX`, which a search near offset 0 never
+    /// reaches.
+    #[test]
+    fn mem_words_clobber_searches() {
+        let mut mem = MemWords::default();
+        for k in 0..16 {
+            mem.set(k * 32, AbsValue::Top);
+        }
+        mem.set(u32::MAX - 8, AbsValue::Top);
+        mem.clobber(Some((0..=0).into()), Some(1));
+        // Writing 32 bytes at an offset in 100..=200 overlaps the words at 96 through 224.
+        mem.clobber(Some((100..=200).into()), Some(32));
+        let offsets = mem.words.iter().map(|&(o, _)| o).collect::<Vec<_>>();
+        assert_eq!(offsets[..4], [32, 64, 256, 288]);
+        assert_eq!(offsets.len(), 16 + 1 - 1 - 5);
     }
 
     #[test]
@@ -4316,6 +4344,30 @@ mod tests_edge_cases {
         // of 32 parts per block, and the 16 return jumps put the recording at about twice its
         // budget.
         assert!(fan_in(400, 15).has_dynamic_jumps());
+    }
+
+    /// Many callers of a function of wide stack instructions. Recording the snapshots copies every
+    /// stack input once per caller context, so the inputs count against the budget, which must
+    /// run out, leaving the return jump dynamic.
+    #[test]
+    fn recording_inputs_are_bounded() {
+        // Calls a function from 150 sites over 235 stack entries, which runs 1000 `unit`s.
+        let fan_in = |unit: &str| {
+            let mut lines = vec!["PUSH0".to_string(); 235];
+            for i in 0..150 {
+                lines.extend([format!("PUSH %ret{i}"), "PUSH %func".into(), "JUMP".into()]);
+                lines.extend([format!("ret{i}:"), "JUMPDEST".into()]);
+            }
+            lines.extend(["STOP", "func:", "JUMPDEST"].map(String::from));
+            lines.extend(std::iter::repeat_n(format!("{unit}\nPOP"), 1000));
+            lines.push("JUMP".into());
+            analyze_asm_spec(&lines.join("\n"), SpecId::AMSTERDAM)
+        };
+
+        // Narrow instructions stay within the budget and resolve.
+        assert!(!fan_in("PUSH0").has_dynamic_jumps());
+        // DUPN 235 reads 235 inputs, which puts the recording at about 40 times its budget.
+        assert!(fan_in("DUPN 235").has_dynamic_jumps());
     }
 
     /// Memory words count against the fixpoint budget: a function analyzed once per caller

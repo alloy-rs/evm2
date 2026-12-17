@@ -1400,6 +1400,18 @@ fn moved_borrowed_inspector() -> ! {
     panic!("{MESSAGE}");
 }
 
+/// Aborts the process: an EVM was moved out of the host of a running interpreter frame, and the
+/// moved EVM still points at that frame, which is about to return. A panic would not do, since the
+/// moved EVM can outlive a caught unwind.
+#[cold]
+#[inline(never)]
+fn moved_running_evm() -> ! {
+    const MESSAGE: &str = "an EVM was moved out of the host of a running interpreter frame";
+    // A panic while another one unwinds aborts, also without `std`.
+    let _abort = core::mem::DropGuard::new((), |()| panic!("{MESSAGE}"));
+    panic!("{MESSAGE}");
+}
+
 struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     evm: &'guard mut Evm<'evm, T>,
     was_running: bool,
@@ -1410,8 +1422,17 @@ struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     /// The value of the enclosing refund counter to restore when the guard ends, also by
     /// unwinding.
     refund_on_exit: Option<i64>,
-    /// The frame to make current again when the guard ends, also by unwinding.
-    frame_on_exit: Option<Option<NonNull<Interpreter<'static, 'static, T>>>>,
+    /// The frame this guard entered and the frame to make current again when the guard ends,
+    /// also by unwinding.
+    frame_on_exit: Option<FrameOnExit<T>>,
+}
+
+/// The frames an [`ExecutionGuard`] that runs an interpreter frame switches between.
+struct FrameOnExit<T: EvmTypesHost> {
+    /// The frame the guard made current.
+    entered: NonNull<Interpreter<'static, 'static, T>>,
+    /// The frame that was current before it.
+    previous: Option<NonNull<Interpreter<'static, 'static, T>>>,
 }
 
 impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
@@ -1425,8 +1446,13 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
         if let Some(refund) = self.refund_on_exit {
             self.evm.enclosing_refund = refund;
         }
-        if let Some(frame) = self.frame_on_exit {
-            self.evm.current_frame = frame;
+        if let Some(FrameOnExit { entered, previous }) = self.frame_on_exit.take() {
+            // Frames below this one restore it when they return, so the EVM holds it unless code
+            // that got the host moved the EVM out, which then keeps pointing at this frame.
+            if self.evm.current_frame != Some(entered) {
+                moved_running_evm();
+            }
+            self.evm.current_frame = previous;
         }
     }
 }
@@ -1683,13 +1709,22 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         &mut self,
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
-        let mut result = match message.kind {
-            MessageKind::Create | MessageKind::Create2 => self.execute_create_message(message),
-            MessageKind::Call
-            | MessageKind::CallCode
-            | MessageKind::DelegateCall
-            | MessageKind::StaticCall => self.execute_call_message(message),
-        }?;
+        let mut result = if T::MESSAGE_HOOKS
+            && let Some(output) = self.call_message_hook(|evm| T::before_message(evm, message))?
+        {
+            let mut result =
+                Self::error_message_result(InstrStop::Revert, message.gas_limit, message.reservoir);
+            result.output = output;
+            result
+        } else {
+            match message.kind {
+                MessageKind::Create | MessageKind::Create2 => self.execute_create_message(message),
+                MessageKind::Call
+                | MessageKind::CallCode
+                | MessageKind::DelegateCall
+                | MessageKind::StaticCall => self.execute_call_message(message),
+            }?
+        };
         // Settle the returning frame's gas for its stop reason here, rather than in each result
         // builder, so every consumer (parent `merge_child_gas`, top-level accounting, inspectors)
         // reads the settled gas. `message_end` sees gas settled for the message's own stop; this
@@ -2221,14 +2256,13 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         interp_ref.lend_memory();
         guard.evm.frames_entered += 1;
         interp_ref.set_frame(guard.evm.frames_entered);
+        interp_ref.set_parent(guard.evm.current_frame);
         // The initialize hook can send messages, whose hooks must get this frame and not the
         // caller, whose memory the input slice points into.
-        let prev_frame = guard
-            .evm
-            .current_frame
-            .replace(NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>());
+        let entered = NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>();
+        let prev_frame = guard.evm.current_frame.replace(entered);
         // A hook can catch a panic of a message it sent, which must not leave this frame current.
-        guard.frame_on_exit = Some(prev_frame);
+        guard.frame_on_exit = Some(FrameOnExit { entered, previous: prev_frame });
         // Messages sent from the initialize hook must see the refunds of every frame below them.
         if guard.evm.active_inspector().is_some() {
             let enclosing_refund = guard.evm.enclosing_refund;
@@ -2262,8 +2296,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         } else {
             interp_ref.run(guard.evm)
         };
-        guard.evm.current_frame = prev_frame;
-        guard.evm.interpreter_pool.push(interp);
+        // The guard makes the caller's frame current again.
+        drop(guard);
+        self.interpreter_pool.push(interp);
         stop
     }
 
@@ -2335,6 +2370,35 @@ impl<T: EvmTypesHost> Evm<'_, T> {
             "a call input must be resolved against the frame that made it",
         );
         caller.memory()
+    }
+
+    /// Returns the messages of the running interpreter frames, from the innermost to the
+    /// outermost.
+    ///
+    /// The innermost frame is the one whose instruction runs: for a custom instruction its own
+    /// frame, and for a precompile, which runs without a frame of its own, the frame that called
+    /// it, whose [`caller`](crate::interpreter::MessageExt::caller) is then the account that
+    /// called the precompile's caller. Messages whose frames have not started yet or have returned
+    /// are not listed, so inspector call and create hooks see the frames of the message's caller.
+    ///
+    /// Only frames that the EVM runs for a message are listed: a frame run directly with
+    /// [`Interpreter::run`] or [`Interpreter::run_inspect`] is not, and its instructions see the
+    /// frames of the message that runs it, if any. The iterator is empty while no frame runs, such
+    /// as in a transaction handler around its initial message or in a precompile that a
+    /// transaction calls directly. A transaction dispatched from inside a running one sees only its
+    /// own frames.
+    #[inline]
+    pub fn frames(&self) -> impl Iterator<Item = &Message<T>> + '_ {
+        let mut next = self.current_frame;
+        core::iter::from_fn(move || {
+            // SAFETY: Every frame below the running one is suspended on this call stack, and the
+            // borrow of the EVM keeps the running frame from sending a message or returning. An
+            // EVM moved out of a frame's host aborts the process before that frame returns, so a
+            // moved EVM never points at a returned frame.
+            let frame = unsafe { next?.as_ref() };
+            next = frame.parent();
+            Some(frame.message())
+        })
     }
 }
 
@@ -2712,7 +2776,8 @@ fn assert_hook_failure_stop(hook: &str, stop: InstrStop) {
 mod tests {
     use super::*;
     use crate::{
-        BaseEvmConfigSelector, BaseEvmTypes, NoopInspector, Precompiles, SpecId, Version,
+        BaseEvmConfig, BaseEvmConfigSelector, BaseEvmTypes, EvmConfig, NoopInspector, OpcodeConfig,
+        Precompiles, SpecId, Version,
         bytecode::Bytecode,
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnvExt,
@@ -2721,7 +2786,8 @@ mod tests {
         precompiles::{Precompile, PrecompileError, PrecompileId, PrecompileMap},
         registry::{HandlerError, TxRequest, handler},
         test_utils::{
-            handle_test_tx, legacy_bytecode, memory_input_call_code, push_address, test_tx,
+            handle_test_tx, legacy_bytecode, memory_input_call_code, push_address, push_all,
+            return_top_word, test_tx,
         },
         utils::address_to_word,
     };
@@ -2734,6 +2800,7 @@ mod tests {
         fmt,
         sync::atomic::{AtomicUsize, Ordering},
     };
+    use evm2_macros::instruction;
 
     const TEST_TX_TYPE: u8 = 0x00;
     const TEST_PRECOMPILE: Address = Address::with_last_byte(0x42);
@@ -2762,6 +2829,7 @@ mod tests {
     const HOOK_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x66);
     const HOOK_END_TAKES_PRECOMPILES: Address = Address::with_last_byte(0x67);
     const HOOK_SYSTEM_CALL: Address = Address::with_last_byte(0x68);
+    const HOOK_BEFORE: Address = Address::with_last_byte(0x69);
 
     /// Records message hook calls. `message_start` refuses every message to [`HOOK_REFUSED`] and
     /// aborts every message to [`HOOK_ABORTED`]. `message_end` reverts every successful message to
@@ -2789,6 +2857,13 @@ mod tests {
         type Host<'a> = Evm<'a, Self>;
 
         const MESSAGE_HOOKS: bool = true;
+
+        fn before_message(
+            _host: &mut Evm<'_, Self>,
+            message: &Message<Self>,
+        ) -> Result<Option<Bytes>, ExecutionError> {
+            Ok((message.destination == HOOK_BEFORE).then(|| Bytes::from_static(b"refused")))
+        }
 
         fn message_start(
             host: &mut Evm<'_, Self>,
@@ -2961,6 +3036,30 @@ mod tests {
         let account = evm.state.account_info_untracked(&HOOK_FAILED).unwrap();
         assert!(account.as_ref().is_none_or(AccountInfo::is_empty), "{account:?}");
         assert_one_failed_message(&mut evm, InstrStop::Return);
+    }
+
+    #[test]
+    fn before_message_reverts_before_balance_check_or_creator_nonce_bump() {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&HOOK_CALLER, AccountInfo::default().with_nonce(7));
+        let mut evm = message_hook_evm(db, PrecompileMap::new());
+        for kind in [MessageKind::Call, MessageKind::Create, MessageKind::Create2] {
+            let mut message = MessageExt {
+                kind,
+                depth: 1,
+                caller: HOOK_CALLER,
+                destination: HOOK_BEFORE,
+                value: Word::from(kind == MessageKind::Call),
+                gas_limit: 30_000,
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            assert_eq!(result.stop, InstrStop::Revert);
+            assert_eq!(result.output.as_ref(), b"refused");
+            assert_eq!(result.gas.remaining(), 30_000);
+            assert_eq!(evm.state.account(&HOOK_CALLER).unwrap().nonce(), 7);
+            assert!(evm.ext().is_empty());
+        }
     }
 
     #[test]
@@ -3990,6 +4089,65 @@ mod tests {
         let stderr = std::string::String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "the moved EVM was not caught: {stderr}");
         assert!(stderr.contains("was moved out of `Evm::transact_with_inspector`"), "{stderr}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(output.status.signal(), Some(6), "expected an abort: {stderr}");
+        }
+    }
+
+    /// Runs a frame whose inspector moves the EVM out of the host and leaks it, so the moved EVM
+    /// keeps pointing at the frame after it returns.
+    fn move_evm_out_of_running_frame() {
+        struct MovingInspector;
+
+        impl Inspector<BaseEvmTypes> for MovingInspector {
+            fn log(&mut self, _log: &Log, host: &mut Evm<'_, BaseEvmTypes>) {
+                core::mem::forget(core::mem::replace(host, lifecycle_evm()));
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_inspector(MovingInspector);
+        let mut message = MessageExt {
+            gas_limit: 100_000,
+            code: legacy_bytecode([op::PUSH0, op::PUSH0, op::LOG0, op::STOP]),
+            ..Default::default()
+        };
+        let _ = Host::execute_message(&mut evm, &mut message);
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    #[cfg_attr(miri, ignore = "spawns a process")]
+    fn moving_evm_out_of_running_frame_aborts() {
+        const CHILD: &str = "EVM2_TEST_MOVE_EVM_OUT_OF_RUNNING_FRAME";
+        if std::env::var_os(CHILD).is_some() {
+            move_evm_out_of_running_frame();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "evm::tests::moving_evm_out_of_running_frame_aborts",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = std::string::String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "the moved EVM was not caught: {stderr}");
+        assert!(
+            stderr.contains("an EVM was moved out of the host of a running interpreter frame"),
+            "{stderr}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
@@ -7127,5 +7285,156 @@ mod tests {
 
         assert_eq!(result.stop, InstrStop::Return);
         assert_eq!(result.output[..], [0xaa; 32]);
+    }
+
+    /// Code that calls `target` through `call_op` without input or value and returns the first 32
+    /// bytes of the callee's output.
+    fn forward_call_code(target: Address, call_op: u8) -> Vec<u8> {
+        let mut code = Vec::new();
+        push_all(&mut code, [Word::from(32), Word::ZERO, Word::ZERO, Word::ZERO]);
+        if matches!(call_op, op::CALL | op::CALLCODE) {
+            push_all(&mut code, [Word::ZERO]);
+        }
+        push_all(&mut code, [address_to_word(&target), Word::from(100_000)]);
+        code.extend([call_op, op::POP, op::PUSH1, 32, op::PUSH0, op::RETURN]);
+        code
+    }
+
+    /// Encodes the caller, destination, depth and static flag of each of `frames`.
+    fn encode_frames<'m>(
+        frames: impl IntoIterator<Item = (&'m Address, &'m Address, u16, bool)>,
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        for (caller, destination, depth, is_static) in frames {
+            data.extend_from_slice(caller.as_slice());
+            data.extend_from_slice(destination.as_slice());
+            data.extend_from_slice(&depth.to_be_bytes());
+            data.push(is_static.into());
+        }
+        data
+    }
+
+    #[test]
+    fn precompile_sees_the_frames_that_called_it() {
+        const ORIGIN: Address = Address::with_last_byte(0x01);
+        const OUTER: Address = Address::with_last_byte(0xa1);
+        const INNER: Address = Address::with_last_byte(0xa2);
+
+        /// Logs the frames it runs below.
+        fn log_frames(
+            evm: &mut Evm<'_, BaseEvmTypes>,
+            _: &Message,
+            _: &mut GasTracker,
+        ) -> crate::precompiles::PrecompileResult {
+            let frames =
+                encode_frames(evm.frames().map(|frame| {
+                    (&frame.caller, &frame.destination, frame.depth, frame.is_static())
+                }));
+            evm.log(Log::new_unchecked(TEST_PRECOMPILE, Vec::new(), frames.into()));
+            Ok(PrecompileOutput::new(Bytes::new()))
+        }
+
+        let outer = legacy_bytecode(forward_call_code(INNER, op::STATICCALL));
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(&OUTER, AccountInfo::default().with_code(outer.clone()));
+        database.insert_account_info(
+            &INNER,
+            AccountInfo::default()
+                .with_code(legacy_bytecode(forward_call_code(TEST_PRECOMPILE, op::CALL))),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            precompiles_with([test_precompile(TEST_PRECOMPILE, log_frames)]),
+        );
+        assert_eq!(evm.frames().count(), 0);
+
+        let mut message = MessageExt {
+            gas_limit: 1_000_000,
+            destination: OUTER,
+            call_target: OUTER,
+            caller: ORIGIN,
+            code: outer,
+            code_address: OUTER,
+            ..Default::default()
+        };
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(evm.frames().count(), 0);
+        // The frame that called the precompile comes first.
+        let expected = encode_frames([(&OUTER, &INNER, 1, true), (&ORIGIN, &OUTER, 0, false)]);
+        assert_eq!(evm.logs()[0].data.data[..], expected);
+
+        // A precompile that the transaction calls directly runs below no frame.
+        let mut message = precompile_message(TEST_PRECOMPILE);
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert!(evm.logs()[1].data.data.is_empty());
+    }
+
+    /// The opcode [`frame_count`] is installed at.
+    const FRAME_COUNT: u8 = 0xb0;
+
+    /// Pushes the number of running frames, after checking that its own frame comes first.
+    #[instruction(EvmTypes = BaseEvmTypes)]
+    fn frame_count(cx: _) -> Result<out> {
+        let message: *const Message = cx.state.message();
+        let mut frames = cx.state.host().frames();
+        assert!(frames.next().is_some_and(|frame| core::ptr::eq(frame, message)));
+        *out = Word::from(1 + frames.count());
+    }
+
+    /// The base config with [`frame_count`] installed at [`FRAME_COUNT`].
+    struct FrameCountConfig;
+
+    impl EvmConfig<BaseEvmTypes> for FrameCountConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<frame_count>(FRAME_COUNT, 2);
+            config
+        };
+    }
+
+    #[test]
+    fn instruction_sees_its_own_frame_first() {
+        const CALLEE: Address = Address::with_last_byte(0xca);
+
+        let mut callee = vec![FRAME_COUNT];
+        return_top_word(&mut callee);
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(
+            &CALLEE,
+            AccountInfo::default().with_code(legacy_bytecode(callee.clone())),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+            ExecutionConfig::for_config::<FrameCountConfig>(),
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            precompile::NoPrecompiles::default(),
+        );
+
+        for (code, frames) in [
+            (callee, 1),
+            (forward_call_code(CALLEE, op::CALL), 2),
+            (forward_call_code(CALLEE, op::DELEGATECALL), 2),
+        ] {
+            let mut message = MessageExt {
+                gas_limit: 1_000_000,
+                code: legacy_bytecode(code),
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+            assert_eq!(result.stop, InstrStop::Return);
+            assert_eq!(result.output[..], Word::from(frames).to_be_bytes::<32>());
+        }
     }
 }

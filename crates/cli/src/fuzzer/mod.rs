@@ -1,4 +1,4 @@
-//! Differential fuzzing proof-of-concept for evm2 against revm.
+//! Differential fuzzing for the evm2 interpreter, revm and the optional LLVM JIT.
 //!
 //! This is intentionally a structured, deterministic generator rather than a
 //! property-test harness. Run it with, for example:
@@ -30,13 +30,12 @@ mod program;
 mod rng;
 
 use self::{
-    backend::{Evm2Backend, EvmBackend, RevmBackend},
+    backend::{Backend, Backends, Failure},
     case::{CaseGenerator, EvmCase},
     cli::FuzzCommand,
     coverage::Coverage,
     io::{case_paths, read_case, write_failure_case, write_minimized_case},
-    minimize::{differs, minimize_case},
-    normalize::Outcome,
+    minimize::minimize_case,
     rng::Gen,
 };
 use std::{
@@ -53,48 +52,55 @@ use std::{
 pub(crate) use cli::Options;
 
 pub(crate) fn run(opts: Options) -> Result<(), String> {
-    let backends: &mut [&mut dyn EvmBackend; 2] =
-        &mut [&mut RevmBackend::default(), &mut Evm2Backend::default()];
-    match opts.command.clone().unwrap_or(FuzzCommand::Generate) {
-        FuzzCommand::Generate => run_generated(&opts)?,
-        FuzzCommand::Replay { path } => {
-            let case = read_case(&path)?;
-            let mut coverage = Coverage::default();
-            coverage.record_case(&case);
-            let outcome = compare_case(backends, &case, FuzzCaseContext::Path(&path))?;
-            coverage.record_outcome(&outcome);
-            println!("ok: replayed {}", path.display());
-            coverage.print();
-        }
-        FuzzCommand::Corpus { path } => {
-            let mut paths = case_paths(&path)?;
-            paths.sort();
-            let mut coverage = Coverage::default();
-            for path in &paths {
-                let case = read_case(path)?;
-                coverage.record_case(&case);
-                let outcome = compare_case(backends, &case, FuzzCaseContext::Path(path))?;
-                coverage.record_outcome(&outcome);
-            }
-            println!("ok: replayed {} corpus cases", paths.len());
-            coverage.print();
-        }
+    if !opts.backends.contains(&Backend::Evm2)
+        || opts.backends.iter().enumerate().any(|(i, b)| opts.backends[..i].contains(b))
+    {
+        return Err("--backends requires evm2 and no duplicates".into());
+    }
+    let command = opts.command.clone().unwrap_or(FuzzCommand::Generate);
+    if matches!(command, FuzzCommand::Generate) {
+        return run_generated(&opts);
+    }
+    if opts.backends.len() == 1 {
+        return Err("select a second backend for replay or minimization".into());
+    }
+    let mut backends = Backends::new(&opts.backends)?;
+    let mut coverage = Coverage::default();
+    let mut paths = match command {
+        FuzzCommand::Generate => unreachable!(),
+        FuzzCommand::Replay { path } => vec![path],
+        FuzzCommand::Corpus { path } => case_paths(&path)?,
         FuzzCommand::Minimize { path } => {
             let case = read_case(&path)?;
-            if !differs(backends, &case) {
-                return Err(format!("{} does not reproduce a mismatch", path.display()));
-            }
-            let minimized = minimize_case(backends, case);
+            let kinds = match backends.compare(&case) {
+                Err(Failure::Mismatch { kinds, .. }) => kinds,
+                #[cfg(feature = "jit")]
+                Err(_) => return Err(format!("{}: not compiled", path.display())),
+                Ok(_) => return Err(format!("{} does not reproduce a mismatch", path.display())),
+            };
+            let minimized = minimize_case(&mut backends, case, kinds);
             let path = write_minimized_case(&minimized)?;
             println!("ok: wrote minimized case to {}", path.display());
+            return Ok(());
         }
+    };
+    paths.sort();
+    for path in &paths {
+        let case = read_case(path)?;
+        compare_case(&mut backends, &case, FuzzCaseContext::Path(path), &mut coverage)?;
     }
+    coverage.print();
+    if coverage.skipped() > 0 {
+        return Err(format!("{} cases not compiled", coverage.skipped()));
+    }
+    println!("ok: replayed {} cases", paths.len());
     Ok(())
 }
 
 fn run_generated(opts: &Options) -> Result<(), String> {
     let seed = opts.seed.unwrap_or_else(rand::random);
-    println!("seed: {seed}");
+    let control_flow_weight = opts.control_flow_weight;
+    println!("seed: {seed}, --control-flow-weight {control_flow_weight}");
     let workers = resolve_threads(opts.threads);
     if workers != 1 {
         println!("workers: {workers}");
@@ -113,8 +119,7 @@ fn run_generated(opts: &Options) -> Result<(), String> {
             let next_case = Arc::clone(&next_case);
             let stop = Arc::clone(&stop);
             handles.push(scope.spawn(move || {
-                let backends: &mut [&mut dyn EvmBackend; 2] =
-                    &mut [&mut RevmBackend::default(), &mut Evm2Backend::default()];
+                let mut backends = Backends::new(&opts.backends)?;
                 let mut coverage = Coverage::default();
                 let mut executed = 0;
                 let mut generator = CaseGenerator::default();
@@ -127,13 +132,14 @@ fn run_generated(opts: &Options) -> Result<(), String> {
                     }
 
                     let mut rng = Gen::new(seed ^ case_index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                    let case = generator.generate(&mut rng);
-                    let context = FuzzCaseContext::Generated { seed, case_index };
-                    coverage.record_case(case);
-                    let outcome = compare_case(backends, case, context).inspect_err(|_| {
-                        stop.store(true, Ordering::Relaxed);
-                    })?;
-                    coverage.record_outcome(&outcome);
+                    let case = generator.generate(&mut rng, control_flow_weight);
+                    let context =
+                        FuzzCaseContext::Generated { seed, case_index, control_flow_weight };
+                    compare_case(&mut backends, case, context, &mut coverage).inspect_err(
+                        |_| {
+                            stop.store(true, Ordering::Relaxed);
+                        },
+                    )?;
                     executed += 1;
                 }
                 Ok::<_, String>((executed, coverage))
@@ -149,8 +155,16 @@ fn run_generated(opts: &Options) -> Result<(), String> {
         Ok::<_, String>(())
     })?;
 
-    println!("ok: {executed} structured differential cases");
+    let elapsed = started.elapsed().as_secs_f64();
+    let completed = executed - coverage.skipped();
+    println!(
+        "{executed} generated, {completed} completed in {elapsed:.3}s ({:.2} completed cases/s)",
+        completed as f64 / elapsed
+    );
     coverage.print();
+    if coverage.fallbacks > 0 || (executed > 0 && completed == 0) {
+        return Err(format!("{} cases not compiled", coverage.skipped()));
+    }
     Ok(())
 }
 
@@ -164,15 +178,18 @@ fn resolve_threads(threads: usize) -> usize {
 
 #[derive(Clone, Copy, Debug)]
 enum FuzzCaseContext<'a> {
-    Generated { seed: u64, case_index: u64 },
+    Generated { seed: u64, case_index: u64, control_flow_weight: u8 },
     Path(&'a Path),
 }
 
 impl fmt::Display for FuzzCaseContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Generated { seed, case_index } => {
-                write!(f, "generated case {case_index}, seed {seed}")
+            Self::Generated { seed, case_index, control_flow_weight } => {
+                write!(
+                    f,
+                    "generated case {case_index}, seed {seed}, --control-flow-weight {control_flow_weight}"
+                )
             }
             Self::Path(path) => write!(f, "{}", path.display()),
         }
@@ -180,27 +197,39 @@ impl fmt::Display for FuzzCaseContext<'_> {
 }
 
 fn compare_case(
-    backends: &mut [&mut dyn EvmBackend; 2],
+    backends: &mut Backends,
     case: &EvmCase,
     context: FuzzCaseContext<'_>,
-) -> Result<Outcome, String> {
-    let baseline = backends[0].run(case);
-    let got = backends[1].run(case);
-    if got != baseline {
-        if let FuzzCaseContext::Generated { seed, case_index } = context {
-            let path = write_failure_case(seed, case_index, case)?;
-            eprintln!("wrote failing case to {}", path.display());
-            let minimized = minimize_case(backends, case.clone());
-            if minimized != *case {
-                let path = write_minimized_case(&minimized)?;
-                eprintln!("wrote minimized failing case to {}", path.display());
-            }
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    coverage.record_case(case);
+    match backends.compare(case) {
+        Ok(outcome) => coverage.record_outcome(&outcome),
+        #[cfg(feature = "jit")]
+        Err(Failure::Fallback) => {
+            eprintln!("{context}: not compiled (interpreter fallback)");
+            coverage.fallbacks += 1;
         }
-        eprintln!("differential mismatch at {context}");
-        eprintln!("case:\n{case:#?}");
-        eprintln!("{}:\n{baseline:#?}", backends[0].name());
-        eprintln!("{}:\n{got:#?}", backends[1].name());
-        return Err("differential mismatch".into());
+        #[cfg(feature = "jit")]
+        Err(Failure::NoFrame) => {
+            if matches!(context, FuzzCaseContext::Path(_)) {
+                eprintln!("{context}: not compiled (no frame)");
+            }
+            coverage.no_frame += 1;
+        }
+        Err(Failure::Mismatch { kinds, details }) => {
+            eprintln!("differential mismatch at {context}\ncase: {case:#?}\n{details}");
+            if let FuzzCaseContext::Generated { seed, case_index, .. } = context {
+                let path = write_failure_case(seed, case_index, case)?;
+                eprintln!("wrote failing case to {}", path.display());
+                let minimized = minimize_case(backends, case.clone(), kinds);
+                if minimized != *case {
+                    let path = write_minimized_case(&minimized)?;
+                    eprintln!("wrote minimized failing case to {}", path.display());
+                }
+            }
+            return Err("differential mismatch".into());
+        }
     }
-    Ok(baseline)
+    Ok(())
 }
