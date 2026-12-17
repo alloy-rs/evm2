@@ -26,7 +26,7 @@ use evm2::{SpecId, evm::TxResult};
 #[cfg(feature = "jit")]
 use evm2_jit_runtime::{
     evm2_evm::JitInterpreterRunner,
-    runtime::{CompileMode, JitBackend as Runtime, RuntimeConfig},
+    runtime::{JitBackend as Runtime, RuntimeConfig},
 };
 
 #[derive(Default)]
@@ -403,7 +403,7 @@ mod tests {
         backends.jit = Some(
             // The first frame asks for its compilation and runs on the interpreter.
             JitBackend::new(RuntimeConfig {
-                compile_mode: CompileMode::Background,
+                compile_mode: evm2_jit_runtime::runtime::CompileMode::Background,
                 ..RuntimeConfig::eager()
             })
             .unwrap(),
