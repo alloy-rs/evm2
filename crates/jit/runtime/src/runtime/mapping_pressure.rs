@@ -18,6 +18,8 @@ pub(crate) struct MappingPressure {
     last_sample: Instant,
     #[cfg(target_os = "linux")]
     blocked: bool,
+    #[cfg(target_os = "linux")]
+    sample_failed: bool,
     #[cfg(any(test, target_os = "linux"))]
     test_watermarks: Option<(usize, usize)>,
 }
@@ -35,6 +37,8 @@ impl MappingPressure {
             last_sample: Instant::now(),
             #[cfg(target_os = "linux")]
             blocked: false,
+            #[cfg(target_os = "linux")]
+            sample_failed: false,
             #[cfg(any(test, target_os = "linux"))]
             test_watermarks,
         }
@@ -56,25 +60,46 @@ impl MappingPressure {
         }
         #[cfg(target_os = "linux")]
         {
-            if self.blocked && !force && self.last_sample.elapsed() < Duration::from_secs(1) {
-                return Err("native mapping pressure has not subsided".to_owned());
-            }
-            let blocked = self.blocked;
-            if !force && !blocked && self.remaining > 0 {
-                self.remaining -= 1;
-                return Ok(false);
-            }
-            let (used, limit) = mapping_usage().map_err(|e| e.to_string())?;
-            self.last_sample = Instant::now();
-            self.remaining = (limit / 1024).clamp(1, 64) - 1;
-            let (high, low) = self.test_watermarks.unwrap_or_else(|| watermarks(limit));
-            if used < high && (!blocked || used <= low) {
-                self.blocked = false;
-                return Ok(false);
-            }
-            self.blocked = true;
-            Ok(true)
+            self.check_with_usage(force, mapping_usage)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_with_usage(
+        &mut self,
+        force: bool,
+        usage: impl FnOnce() -> io::Result<(usize, usize)>,
+    ) -> Result<bool, String> {
+        if self.sample_failed && self.last_sample.elapsed() < Duration::from_secs(1) {
+            return Err("native mapping pressure sample retry pending".to_owned());
+        }
+        if self.blocked && !force && self.last_sample.elapsed() < Duration::from_secs(1) {
+            return Err("native mapping pressure has not subsided".to_owned());
+        }
+        let blocked = self.blocked;
+        if !force && !blocked && self.remaining > 0 {
+            self.remaining -= 1;
+            return Ok(false);
+        }
+        let (used, limit) = match usage() {
+            Ok(usage) => usage,
+            Err(error) => {
+                self.remaining = 0;
+                self.sample_failed = true;
+                self.last_sample = Instant::now();
+                return Err(error.to_string());
+            }
+        };
+        self.sample_failed = false;
+        self.last_sample = Instant::now();
+        self.remaining = (limit / 1024).clamp(1, 64) - 1;
+        let (high, low) = self.test_watermarks.unwrap_or_else(|| watermarks(limit));
+        if used < high && (!blocked || used <= low) {
+            self.blocked = false;
+            return Ok(false);
+        }
+        self.blocked = true;
+        Ok(true)
     }
 
     pub(crate) fn below_low(&self) -> Result<bool, String> {
@@ -212,5 +237,25 @@ mod tests {
         guard.last_sample = Instant::now() - Duration::from_secs(2);
         assert!(!guard.check(false).unwrap());
         assert!(!guard.blocked);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn failed_forced_sample_clears_cached_admissions_and_retries() {
+        let mut guard = MappingPressure::new(Some((500, 250)));
+        assert!(!guard.check_with_usage(true, || Ok((400, 65_530))).unwrap());
+        assert!(guard.remaining > 0);
+
+        let error =
+            guard.check_with_usage(true, || Err(io::Error::other("sample failed"))).unwrap_err();
+        assert_eq!(error, "sample failed");
+        assert_eq!(guard.remaining, 0);
+        assert!(guard.check_with_usage(false, || panic!("sampled during backoff")).is_err());
+        assert!(guard.check_with_usage(true, || panic!("forced sample during backoff")).is_err());
+
+        guard.last_sample = Instant::now() - Duration::from_secs(2);
+        assert!(!guard.check_with_usage(false, || Ok((400, 65_530))).unwrap());
+        assert!(!guard.blocked);
+        assert!(!guard.check_with_usage(false, || panic!("sampled after recovery")).unwrap());
     }
 }
