@@ -103,7 +103,7 @@ impl Default for CaseGenerator {
 }
 
 impl CaseGenerator {
-    pub(crate) fn generate(&mut self, rng: &mut Gen) -> &EvmCase {
+    pub(crate) fn generate(&mut self, rng: &mut Gen, weight: u8) -> &EvmCase {
         let Self { case, program, address_pool, call_pool } = self;
         let EvmCase { spec, block, tx, extra_txs, features, accounts } = case;
         *spec = match rng.range(15) {
@@ -123,6 +123,11 @@ impl CaseGenerator {
             13 => SpecId::OSAKA,
             _ => SpecId::AMSTERDAM,
         };
+        // Weight zero must consume no extra random numbers for existing seeds.
+        let control_flow = weight != 0 && rng.range(100) < usize::from(weight);
+        if control_flow && rng.one_in(2) {
+            *spec = SpecId::AMSTERDAM;
+        }
         let spec = *spec;
         *block = CaseBlock::generate(rng, spec);
         let extra_accounts = rng.range_inclusive(0, 4);
@@ -149,7 +154,8 @@ impl CaseGenerator {
                 call_pool.push(address);
             }
         }
-        let (program, program_features) = program.generate(rng, spec, address_pool, call_pool);
+        let (program, program_features) =
+            program.generate(rng, spec, address_pool, call_pool, control_flow);
         *features = program_features;
         let target = &mut accounts[1];
         target.code = program;
@@ -158,7 +164,19 @@ impl CaseGenerator {
             target.storage.insert(rng.biased_word(), rng.biased_word());
         }
         let input_len = rng.range_inclusive(0, 64);
-        tx.generate(rng, spec, accounts, input_len, 0);
+        if control_flow {
+            // Always enter the generated program before randomized follow-up transactions.
+            *tx = CaseTx {
+                caller: CALLER,
+                target: TARGET,
+                gas_limit: 1_000_000,
+                gas_price: 1,
+                input: rng.bytes(input_len).into(),
+                ..Default::default()
+            };
+        } else {
+            tx.generate(rng, spec, accounts, input_len, 0);
+        }
         extra_txs.resize_with(rng.range_inclusive(0, 3), CaseTx::default);
         for (i, tx) in extra_txs.iter_mut().enumerate() {
             let input_len = rng.range_inclusive(0, 64);
@@ -766,8 +784,8 @@ mod tests {
         for seed in 0..512 {
             let mut rng = Gen::new(seed);
             let mut fresh_rng = Gen::new(seed);
-            let reused = generator.generate(&mut rng).clone();
-            let fresh = CaseGenerator::default().generate(&mut fresh_rng).clone();
+            let reused = generator.generate(&mut rng, 0).clone();
+            let fresh = CaseGenerator::default().generate(&mut fresh_rng, 0).clone();
             assert_eq!(rng.bytes(32), fresh_rng.bytes(32), "RNG state at seed {seed}");
             assert_eq!(reused, fresh, "seed {seed}");
         }
@@ -776,9 +794,9 @@ mod tests {
     #[test]
     fn serialized_case_is_reproducible_and_round_trips() {
         for seed in 0..64 {
-            let case = CaseGenerator::default().generate(&mut Gen::new(seed)).clone();
+            let case = CaseGenerator::default().generate(&mut Gen::new(seed), 0).clone();
             let json = serde_json::to_vec(&case).unwrap();
-            let fresh = CaseGenerator::default().generate(&mut Gen::new(seed)).clone();
+            let fresh = CaseGenerator::default().generate(&mut Gen::new(seed), 0).clone();
             assert_eq!(serde_json::to_vec(&fresh).unwrap(), json, "seed {seed}");
             let decoded = serde_json::from_slice::<EvmCase>(&json).unwrap();
             assert_eq!(decoded, case, "seed {seed}");
@@ -803,5 +821,15 @@ mod tests {
             case.validate(),
             Err("eip4844 transactions cannot create contracts".to_string())
         );
+    }
+
+    #[test]
+    fn control_flow_is_deterministic() {
+        let mut generator = CaseGenerator::default();
+        for seed in 0..128 {
+            let case = generator.generate(&mut Gen::new(seed), 100);
+            let mut fresh = CaseGenerator::default();
+            assert_eq!(case, fresh.generate(&mut Gen::new(seed), 100), "seed {seed}");
+        }
     }
 }

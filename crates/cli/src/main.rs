@@ -22,6 +22,10 @@ use tracing_subscriber::EnvFilter;
 static ALLOC: utils::Allocator = utils::new_allocator();
 
 fn main() -> ExitCode {
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
+
     init_tracing();
     if let Err(error) = run() {
         let style = style::ERROR;

@@ -178,6 +178,33 @@ impl<T: EvmTypesHost> OpcodeConfig<T> {
         }
     }
 
+    /// Removes the instruction and static gas of `opcode`, leaving it undefined.
+    ///
+    /// The interpreter then halts on `opcode` as on an opcode its spec does not define, consuming
+    /// all gas: with [`InstrStop::NotActivated`](crate::interpreter::InstrStop::NotActivated) for
+    /// an opcode that some spec defines and
+    /// [`InstrStop::OpcodeNotFound`](crate::interpreter::InstrStop::OpcodeNotFound) otherwise.
+    /// [`is_defined`](Self::is_defined) returns `false` for it, and [`view`](Self::view) reports
+    /// it as [`OpcodeChange::Undefined`]. Removing an undefined opcode changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics for `INVALID`, and for `STOP`, `JUMP` and `JUMPI`, which compiled code relies on:
+    /// it stops at the end of the bytecode without reading the table, and its control flow
+    /// analysis treats `JUMP` and `JUMPI` as jumps.
+    #[inline(always)]
+    pub const fn remove_instruction(&mut self, opcode: u8) {
+        assert!(opcode != op::INVALID, "INVALID opcode cannot be overridden");
+        assert!(
+            !matches!(opcode, op::STOP | op::JUMP | op::JUMPI),
+            "STOP, JUMP and JUMPI cannot be removed"
+        );
+        self.set_static_gas(opcode, 0);
+        if self.instruction_impls.remove(opcode) {
+            self.bump_revision(opcode);
+        }
+    }
+
     #[inline(always)]
     const fn bump_revision(&mut self, opcode: u8) {
         self.revisions[opcode as usize] += 1;
@@ -294,6 +321,16 @@ impl<T: EvmTypesHost> InstructionImplTable<T> {
         self.flags[index] = flags;
         true
     }
+
+    /// Removes the instruction implementation for `opcode`, returning whether it had one.
+    #[inline(always)]
+    const fn remove(&mut self, opcode: u8) -> bool {
+        let index = opcode as usize;
+        let removed = self.instrs[index].is_some();
+        self.instrs[index] = None;
+        self.flags[index] = InstructionFlags::empty();
+        removed
+    }
 }
 
 #[cfg(test)]
@@ -335,5 +372,34 @@ mod tests {
         let view = config.view(None);
         assert_eq!(view.change(op::ADD), OpcodeChange::Instruction);
         assert_eq!(view.change(op::SUB), OpcodeChange::Undefined);
+    }
+
+    #[rstest::rstest]
+    #[should_panic(expected = "STOP, JUMP and JUMPI cannot be removed")]
+    fn control_flow_cannot_be_removed(#[values(op::STOP, op::JUMP, op::JUMPI)] opcode: u8) {
+        let mut config =
+            OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        config.remove_instruction(opcode);
+    }
+
+    #[test]
+    fn removed_instruction_is_undefined() {
+        let base = OpcodeConfig::<BaseEvmTypes>::base_for_spec(SpecId::OSAKA);
+        let mut config =
+            OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        assert!(config.same_table(base));
+        config.remove_instruction(op::BLOBBASEFEE);
+
+        assert!(base.is_defined(op::BLOBBASEFEE));
+        assert!(!config.is_defined(op::BLOBBASEFEE));
+        assert_eq!(config.static_gas(op::BLOBBASEFEE), 0);
+        assert_ne!(config.revision(op::BLOBBASEFEE), base.revision(op::BLOBBASEFEE));
+        assert!(!config.same_table(base));
+        assert_eq!(config.view(Some(base)).change(op::BLOBBASEFEE), OpcodeChange::Undefined);
+
+        // Removing an undefined opcode changes nothing.
+        let revision = config.revision(0x0c);
+        config.remove_instruction(0x0c);
+        assert_eq!(config.revision(0x0c), revision);
     }
 }

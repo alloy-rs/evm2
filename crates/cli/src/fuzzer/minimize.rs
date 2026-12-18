@@ -1,27 +1,40 @@
 use crate::fuzzer::{
-    backend::EvmBackend,
+    backend::{Backends, Failure, Mismatch},
     case::{EvmCase, TARGET},
 };
 use evm2::interpreter::op;
 
-pub(crate) fn differs(backends: &mut [&mut dyn EvmBackend; 2], case: &EvmCase) -> bool {
-    backends[0].run(case) != backends[1].run(case)
-}
-
-pub(crate) fn minimize_case(backends: &mut [&mut dyn EvmBackend; 2], mut case: EvmCase) -> EvmCase {
-    minimize_accounts(backends, &mut case);
-    minimize_storage(backends, &mut case);
-    minimize_calldata(backends, &mut case);
-    minimize_target_code(backends, &mut case);
+pub(super) fn minimize_case(
+    backends: &mut Backends,
+    mut case: EvmCase,
+    required: Mismatch,
+) -> EvmCase {
+    let mut differs = |candidate: &EvmCase| {
+        let Err(Failure::Mismatch { kinds, .. }) = backends.compare(candidate) else {
+            return false;
+        };
+        kinds.contains(required)
+    };
+    // Remove trailing transactions first so a failure in the target can stand alone.
+    while let Some(tx) = case.extra_txs.pop() {
+        if !differs(&case) {
+            case.extra_txs.push(tx);
+            break;
+        }
+    }
+    minimize_accounts(&mut differs, &mut case);
+    minimize_storage(&mut differs, &mut case);
+    minimize_calldata(&mut differs, &mut case);
+    minimize_target_code(&mut differs, &mut case);
     case
 }
 
-fn minimize_accounts(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_accounts(differs: &mut impl FnMut(&EvmCase) -> bool, case: &mut EvmCase) {
     let mut index = 2;
     while index < case.accounts.len() {
         let mut candidate = case.clone();
         candidate.accounts.remove(index);
-        if differs(backends, &candidate) {
+        if differs(&candidate) {
             *case = candidate;
         } else {
             index += 1;
@@ -29,12 +42,12 @@ fn minimize_accounts(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase
     }
 }
 
-fn minimize_storage(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_storage(differs: &mut impl FnMut(&EvmCase) -> bool, case: &mut EvmCase) {
     for account_index in 0..case.accounts.len() {
         while let Some(key) = case.accounts[account_index].storage.keys().min().copied() {
             let mut candidate = case.clone();
             candidate.accounts[account_index].storage.shift_remove(&key);
-            if differs(backends, &candidate) {
+            if differs(&candidate) {
                 *case = candidate;
             } else {
                 break;
@@ -43,13 +56,13 @@ fn minimize_storage(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase)
     }
 }
 
-fn minimize_calldata(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_calldata(differs: &mut impl FnMut(&EvmCase) -> bool, case: &mut EvmCase) {
     let mut len = case.tx.input.len();
     while len > 0 {
         let next = len / 2;
         let mut candidate = case.clone();
         candidate.tx.input = candidate.tx.input.slice(..next);
-        if differs(backends, &candidate) {
+        if differs(&candidate) {
             *case = candidate;
             len = next;
         } else {
@@ -58,7 +71,7 @@ fn minimize_calldata(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase
     }
 }
 
-fn minimize_target_code(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmCase) {
+fn minimize_target_code(differs: &mut impl FnMut(&EvmCase) -> bool, case: &mut EvmCase) {
     let Some(target_index) = case.accounts.iter().position(|account| account.address == TARGET)
     else {
         return;
@@ -76,7 +89,7 @@ fn minimize_target_code(backends: &mut [&mut dyn EvmBackend; 2], case: &mut EvmC
         let mut code = candidate.accounts[target_index].code.slice(..next).to_vec();
         code.push(op::STOP);
         candidate.accounts[target_index].code = code.into();
-        if differs(backends, &candidate) {
+        if differs(&candidate) {
             *case = candidate;
             len = next + 1;
         } else {

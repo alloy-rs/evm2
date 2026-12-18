@@ -32,6 +32,9 @@ pub use builder::{
     parity::{self, ParityTraceBuilder, PrecompileExclusion},
 };
 
+#[cfg(feature = "std")]
+mod call_json;
+
 mod config;
 pub use config::{StackSnapshotType, TracingInspectorConfig};
 
@@ -379,6 +382,10 @@ impl TracingInspector {
     ///
     /// Unlike [Self::into_parity_builder], this keeps or leaves out calls to precompiles as the
     /// tracer's `includePrecompiles` option says.
+    ///
+    /// The builder always emits Parity error names. Geth's `convertParityErrors` option is applied
+    /// by the flat tracer of [`DebugInspector`] and [`MuxInspector`], which return geth's native
+    /// error text by default.
     #[inline]
     pub fn into_flat_call_builder(self, config: &FlatCallConfig) -> ParityTraceBuilder {
         ParityTraceBuilder::new(self.traces.arena, PrecompileExclusion::for_flat_call(config))
@@ -775,7 +782,12 @@ impl TracingInspector {
         if self.config.record_stack_snapshots.is_all()
             || self.config.record_stack_snapshots.is_pushes()
         {
-            let outputs = if step.op.is_valid() { step.op.outputs() as usize } else { 0 };
+            // A failed step pushed nothing.
+            let outputs = if step.op.is_valid() && interp.result().is_ok() {
+                step.op.outputs() as usize
+            } else {
+                0
+            };
             let stack = interp.stack();
             step.push_stack = Some(
                 stack

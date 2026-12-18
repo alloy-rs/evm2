@@ -132,8 +132,8 @@ pub(crate) struct ReusableStepLog {
 }
 
 impl ReusableStepLog {
-    pub(crate) fn new(ctx: &mut Context, op_names: OpcodeNames) -> JsResult<Self> {
-        let state = Shared::new(StepLogState::new(op_names));
+    pub(crate) fn new(ctx: &mut Context) -> JsResult<Self> {
+        let state = Shared::new(StepLogState::new());
         let object = JsObject::with_object_proto(ctx.intrinsics());
 
         object.set(js_string!("op"), build_step_op_object(state.clone(), ctx)?, false, ctx)?;
@@ -192,7 +192,7 @@ impl ReusableStepLog {
     /// so callers cannot leak it, and the input borrows remain live throughout the callback.
     pub(crate) fn with_scope<'a, R>(
         &'a self,
-        snapshot: &'a mut StepSnapshot,
+        snapshot: &'a mut Box<StepSnapshot>,
         stack: &'a [U256],
         memory: &'a [u8],
         info: StepInfo<'_>,
@@ -468,8 +468,13 @@ impl ReusableEvmDb {
     }
 
     /// Borrows the in-flight state only for the duration of a callback.
-    pub(crate) fn with_state_scope<R>(&self, state: &mut State<'_>, f: impl FnOnce() -> R) -> R {
-        self.with_scope(&mut StateDbReader { state }, f)
+    pub(crate) fn with_state_scope<R>(
+        &self,
+        state: &mut State<'_>,
+        pre_op: Option<&PreOp>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        self.with_scope(&mut StateDbReader { state, pre_op }, f)
     }
 
     /// Borrows a transaction's pending state and backing database during a callback.
@@ -519,12 +524,49 @@ impl core::fmt::Debug for dyn EvmDbReader {
     }
 }
 
+/// The state an SSTORE or SELFDESTRUCT changes before evm2 delivers its JS step, as it was before
+/// the opcode.
+#[derive(Debug)]
+pub(crate) enum PreOp {
+    /// The value of the slot SSTORE overwrites.
+    Store { address: Address, key: Word, value: Option<Word> },
+    /// Previously loaded source and target metadata. The outer option distinguishes a cached
+    /// absent account from an address the opcode has yet to load.
+    Destruct(Box<[(Address, Option<Option<AccountInfo>>); 2]>),
+}
+
+impl PreOp {
+    pub(crate) fn store(state: &State<'_>, address: Address, key: Word) -> Self {
+        Self::Store { address, key, value: state.get_storage(&address, &key) }
+    }
+
+    pub(crate) fn destruct(state: &State<'_>, source: Address, target: Address) -> Self {
+        let changes = state.transaction_changes();
+        Self::Destruct(Box::new([source, target].map(|address| {
+            (address, changes.account_changes_for(&address).map(|a| a.current.cloned()))
+        })))
+    }
+}
+
 struct StateDbReader<'a, 'db> {
+    pre_op: Option<&'a PreOp>,
     state: &'a mut State<'db>,
 }
 
 impl EvmDbReader for StateDbReader<'_, '_> {
     fn read_basic(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+        if let Some(PreOp::Destruct(accounts)) = self.pre_op
+            && let Some((_, info)) = accounts.iter().find(|(addr, _)| addr == address)
+        {
+            if let Some(info) = info {
+                return Ok(info.clone());
+            }
+            // SELFDESTRUCT first loaded this account, so its transaction original is the
+            // pre-op value. If it never reached the load, read through only on a JS query.
+            if let Some(account) = self.state.transaction_changes().account_changes_for(address) {
+                return Ok(account.original.cloned());
+            }
+        }
         self.state.account_info_untracked(address)
     }
 
@@ -533,7 +575,20 @@ impl EvmDbReader for StateDbReader<'_, '_> {
     }
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
-        self.state.read_committed_storage(address, slot)
+        if let Some(PreOp::Store { address: store, key, value }) = self.pre_op
+            && store == address
+            && key == slot
+        {
+            if let Some(value) = value {
+                return Ok(*value);
+            }
+            if let Some(account) = self.state.transaction_changes().account_changes_for(address)
+                && let Some(loaded) = account.storage.slots.get(slot)
+            {
+                return Ok(loaded.value.original);
+            }
+        }
+        self.state.storage_slot_untracked(address, slot)
     }
 }
 
@@ -576,7 +631,9 @@ impl EvmDbReader for ChangesDbReader<'_> {
     }
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
-        // Storage is always read from the backing database, not the transaction changes.
+        if let Some(value) = self.changes.changes().storage_after_commit(address, slot) {
+            return Ok(value);
+        }
         self.db.get_storage(address, slot)
     }
 }
@@ -637,14 +694,13 @@ impl StepSnapshot {
 
 #[derive(Debug)]
 struct StepLogState {
-    snapshot: StepSnapshot,
+    snapshot: Box<StepSnapshot>,
     cost: u64,
     refund: u64,
     depth: u64,
     error: Option<String>,
     contract: Contract,
     call_id: u64,
-    op_names: OpcodeNames,
 }
 
 impl core::ops::Deref for StepLogState {
@@ -661,44 +717,35 @@ impl core::ops::DerefMut for StepLogState {
 }
 
 impl StepLogState {
-    fn new(op_names: OpcodeNames) -> Self {
+    fn new() -> Self {
         Self {
-            snapshot: StepSnapshot::default(),
+            snapshot: Box::default(),
             cost: 0,
             refund: 0,
             depth: 0,
             error: None,
             contract: Contract::default(),
             call_id: 0,
-            op_names,
         }
     }
 }
 
-/// Lazily initialized JS strings of all opcode names.
-///
-/// The first `log.op.toString()` call initializes the table; subsequent calls do not allocate.
-/// The table is shared by all step log objects an inspector creates, so rebuilding the objects on
-/// `fuse` does not rebuild the strings.
-#[derive(Clone, Debug)]
-pub(crate) struct OpcodeNames(Rc<OnceCell<Box<[JsString]>>>);
+std::thread_local! {
+    /// These immutable strings contain no references to tracer objects or JavaScript realms.
+    static OP_NAMES: [OnceCell<JsString>; 256] = const { [const { OnceCell::new() }; 256] };
+}
 
-impl OpcodeNames {
-    pub(crate) fn new() -> Self {
-        Self(Rc::new(OnceCell::new()))
-    }
-
-    fn get(&self, op: u8) -> JsString {
-        let names = self.0.get_or_init(|| {
-            (0..=u8::MAX)
-                .map(|op| match OpCode::new(op) {
-                    Some(op) => JsString::from(op.as_str()),
-                    None => JsString::from(format!("opcode {op:x} not defined").as_str()),
-                })
-                .collect()
-        });
-        names[op as usize].clone()
-    }
+/// Returns the JS string of an opcode name, allocated on first use of each name on the current
+/// thread.
+fn opcode_name(op: u8) -> JsString {
+    let name = || match OpCode::new(op) {
+        Some(known) => JsString::from(known.as_str()),
+        None => JsString::from(format!("opcode {op:#x} not defined").as_str()),
+    };
+    // An embedder can still request a name after this thread's cache was destroyed.
+    OP_NAMES
+        .try_with(|names| names[usize::from(op)].get_or_init(name).clone())
+        .unwrap_or_else(|_| name())
 }
 
 /// Pre-execution view of the stack, reconstructed from the post-execution stack and the items the
@@ -768,7 +815,7 @@ impl StackView {
 ///
 /// Opcodes only ever expand memory or overwrite a single range, so restoring that range and
 /// truncating to the pre-execution length yields the pre-execution memory. Call output ranges are
-/// also saved because evm2 reports `step_end` after the child has returned.
+/// not saved: the step of a call runs before the child, and the output is written after it.
 #[derive(Debug, Default)]
 struct MemoryView {
     /// Pre-execution length.
@@ -853,8 +900,6 @@ fn memory_write_range(op: u8, stack: &[U256]) -> Option<(usize, usize)> {
             (peek(0)?, peek(2)?)
         }
         opcode::EXTCODECOPY => (peek(1)?, peek(3)?),
-        opcode::CALL | opcode::CALLCODE => (peek(5)?, peek(6)?),
-        opcode::DELEGATECALL | opcode::STATICCALL => (peek(4)?, peek(5)?),
         _ => return None,
     };
     Some((usize::try_from(offset).ok()?, usize::try_from(size).ok()?))
@@ -885,7 +930,7 @@ fn build_step_op_object(state: Shared<StepLogState>, ctx: &mut Context) -> JsRes
     });
     let to_string = state_fn(ctx, state, 0, |state, _, _| {
         let state = state.borrow();
-        Ok(state.op_names.get(state.op).into())
+        Ok(opcode_name(state.op).into())
     });
 
     obj.set(js_string!("toNumber"), to_number, false, ctx)?;
@@ -1132,7 +1177,7 @@ mod tests {
         contract: &'a Contract,
         f: impl FnOnce() -> R,
     ) -> R {
-        let mut snapshot = StepSnapshot::default();
+        let mut snapshot = Box::<StepSnapshot>::default();
         snapshot.record(PreStep {
             pc: 0,
             op,
@@ -1172,7 +1217,7 @@ mod tests {
         register_builtins(&mut ctx).unwrap();
 
         let memory = RefCell::new(Vec::new());
-        let reusable_step = ReusableStepLog::new(&mut ctx, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut ctx).unwrap();
         with_step(&reusable_step, 0, &[], &memory, &contract, || {
             let s = "({
                 caller: function(log) { return log.contract.getCaller(); },
@@ -1357,6 +1402,64 @@ mod tests {
     }
 
     #[test]
+    fn result_storage_reads_only_pending_writes() {
+        let address = Address::with_last_byte(1);
+        let slot = Word::from(7);
+        let value = Word::from(6);
+        let account = AccountInfo::default().with_balance(Word::ONE);
+        let mut db = Db::new(BackingDb { address, account: account.clone(), slot, value });
+        let mut changes = PendingState::default();
+        changes.insert_account(address, None, None);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            value
+        );
+        changes.insert_account(address, Some(account.clone()), None);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            Word::ZERO
+        );
+        changes.insert_account(address, Some(account.clone()), Some(account));
+        // A read cached against a discarded storage baseline is absent from the commit write set.
+        changes.insert_storage(address, slot, Word::ZERO, Word::ZERO);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            value
+        );
+
+        changes.insert_storage(address, slot, value, Word::ZERO);
+        assert_eq!(
+            ChangesDbReader { changes: &changes, db: &mut db }.read_state(&address, &slot).unwrap(),
+            Word::ZERO
+        );
+    }
+
+    #[test]
+    fn pre_op_reads_first_loaded_values_without_prefetching() {
+        let source = Address::with_last_byte(1);
+        let target = Address::with_last_byte(2);
+        let key = Word::ONE;
+        let account = AccountInfo::default().with_balance(Word::from(9));
+        let mut state = State::new(Db::new(BackingDb {
+            address: target,
+            account: account.clone(),
+            slot: key,
+            value: Word::from(6),
+        }));
+        let destruct = PreOp::destruct(&state, source, target);
+        let store = PreOp::store(&state, target, key);
+        assert!(state.overlay_db().cache.accounts.is_empty());
+        assert!(state.overlay_db().cache.storage.is_empty());
+
+        state.account(&target).unwrap().set_balance(Word::ONE);
+        state.storage_slot(&target, key).unwrap().write(Word::ZERO);
+        let mut reader = StateDbReader { pre_op: Some(&destruct), state: &mut state };
+        assert_eq!(reader.read_basic(&target).unwrap(), Some(account));
+        reader.pre_op = Some(&store);
+        assert_eq!(reader.read_state(&target, &key).unwrap(), Word::from(6));
+    }
+
+    #[test]
     fn test_evm_db_reads_backing_dyn_database() {
         let mut context = Context::default();
         register_builtins(&mut context).unwrap();
@@ -1473,7 +1576,7 @@ mod tests {
         let stack = [U256::from(35000); 3];
         let memory = RefCell::new(Vec::new());
         let contract = Contract::default();
-        let reusable_step = ReusableStepLog::new(&mut context, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut context).unwrap();
         with_step(&reusable_step, 0, &stack, &memory, &contract, || {
             step_fn.call(&eval, &[reusable_step.value()], &mut context).unwrap();
         });
@@ -1543,7 +1646,7 @@ mod tests {
         let stack = [U256::from(35000); 3];
         let memory = RefCell::new(Vec::new());
         let contract = Contract::default();
-        let reusable_step = ReusableStepLog::new(&mut context, OpcodeNames::new()).unwrap();
+        let reusable_step = ReusableStepLog::new(&mut context).unwrap();
         with_step(&reusable_step, 85, &stack, &memory, &contract, || {
             step_fn.call(&eval, &[reusable_step.value()], &mut context).unwrap();
         });
@@ -1554,10 +1657,31 @@ mod tests {
     }
 
     #[test]
+    fn test_opcode_names() {
+        let mut ctx = Context::default();
+        register_builtins(&mut ctx).unwrap();
+        let log = ReusableStepLog::new(&mut ctx).unwrap();
+        let name =
+            ctx.eval(Source::from_bytes("(function(log) { return log.op.toString(); })")).unwrap();
+        let name = name.as_callable().unwrap();
+
+        let memory = RefCell::new(Vec::new());
+        let contract = Contract::default();
+        for (op, expected) in
+            [(0x01, "ADD"), (0x0c, "opcode 0xc not defined"), (0xef, "opcode 0xef not defined")]
+        {
+            with_step(&log, op, &[], &memory, &contract, || {
+                let res = name.call(&JsValue::undefined(), &[log.value()], &mut ctx).unwrap();
+                assert_eq!(res.to_string(&mut ctx).unwrap().to_std_string().unwrap(), expected);
+            });
+        }
+    }
+
+    #[test]
     fn test_scopes_revoke_access_on_return_error_and_unwind() {
         let mut ctx = Context::default();
         register_builtins(&mut ctx).unwrap();
-        let log = ReusableStepLog::new(&mut ctx, OpcodeNames::new()).unwrap();
+        let log = ReusableStepLog::new(&mut ctx).unwrap();
         let db = ReusableEvmDb::new(&mut ctx).unwrap();
         ctx.global_object().set(js_string!("savedLog"), log.value(), false, &mut ctx).unwrap();
         ctx.global_object().set(js_string!("savedDb"), db.value(), false, &mut ctx).unwrap();
@@ -1682,6 +1806,13 @@ mod tests {
         );
         assert_eq!(view.patch_offset, 4);
         assert_eq!(view.patch, pre[4..6]);
+
+        // STATICCALL: gas, address, args = 0, 0, ret = 8, 16. The step runs before the child writes
+        // the output, so nothing is saved.
+        let mut view = MemoryView::default();
+        let stack = [U256::from(16), U256::from(8), U256::ZERO, U256::ZERO, U256::ONE, U256::ONE];
+        view.record(opcode::STATICCALL, &stack, &pre);
+        assert!(view.patch.is_empty());
 
         // out of range operands fail without writing
         let mut view = MemoryView::default();

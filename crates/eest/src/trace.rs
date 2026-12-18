@@ -13,7 +13,7 @@
 
 use alloy_primitives::{B256, Bytes, U256};
 use evm2::{
-    EvmTypesHost, Inspector,
+    EvmTypes, EvmTypesHost, Inspector,
     interpreter::{InstrStop, Interpreter, Message, MessageResult, opcode::OpCode},
 };
 use serde_json::json;
@@ -28,6 +28,7 @@ struct PendingStep {
     stack: Vec<U256>,
     depth: u16,
     mem_size: usize,
+    /// Transaction-wide refund counter before the opcode executes.
     refund: i64,
 }
 
@@ -93,8 +94,9 @@ impl<W: Write> Eip3155Tracer<W> {
     }
 }
 
-impl<W: Write, T: EvmTypesHost> Inspector<T> for Eip3155Tracer<W> {
+impl<W: Write, T: EvmTypes> Inspector<T> for Eip3155Tracer<W> {
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        let frame_refunded = interp.gas().refunded();
         self.pending = Some(PendingStep {
             pc: interp.pc(),
             op: interp.opcode(),
@@ -102,7 +104,7 @@ impl<W: Write, T: EvmTypesHost> Inspector<T> for Eip3155Tracer<W> {
             stack: interp.stack().as_slice().to_vec(),
             depth: interp.message().depth,
             mem_size: interp.memory().len(),
-            refund: interp.gas().refunded(),
+            refund: interp.host().tx_refunded(frame_refunded),
         });
     }
 
@@ -152,6 +154,16 @@ fn hex_u64(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::{TxLegacy, transaction::Recovered};
+    use alloy_primitives::{Address, TxKind};
+    use evm2::{
+        BaseEvmTypes, Evm, Precompiles, SpecId,
+        bytecode::Bytecode,
+        env::BlockEnvExt,
+        ethereum::{TxEnvelope, ethereum_tx_registry},
+        evm::{AccountInfo, InMemoryDB},
+        interpreter::op,
+    };
 
     #[test]
     fn summary_line_is_valid_json_with_hex_gas() {
@@ -171,5 +183,65 @@ mod tests {
     fn hex_u64_is_minimal_quantity() {
         assert_eq!(hex_u64(0), "0x0");
         assert_eq!(hex_u64(255), "0xff");
+    }
+
+    #[test]
+    fn refund_is_transaction_wide() {
+        let caller = Address::with_last_byte(0x10);
+        let parent = Address::with_last_byte(0x20);
+        let child = Address::with_last_byte(0x30);
+
+        // The parent clears slot 0, which refunds 4800, and delegate-calls code that restores the
+        // slot, which removes that refund and adds 2800.
+        let mut parent_code = vec![op::PUSH1, 0, op::PUSH1, 0, op::SSTORE];
+        parent_code.extend([op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH20]);
+        parent_code.extend(child.as_slice());
+        parent_code.extend([op::GAS, op::DELEGATECALL, op::STOP]);
+        let child_code = vec![op::PUSH1, 1, op::PUSH1, 0, op::SSTORE, op::STOP];
+
+        let mut db = InMemoryDB::default();
+        for (address, code) in [(parent, parent_code), (child, child_code)] {
+            db.insert_account_info(
+                &address,
+                AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
+            );
+        }
+        db.insert_account_storage(&parent, &U256::ZERO, &U256::ONE);
+        let spec = SpecId::CANCUN;
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(spec),
+            db,
+            Precompiles::base(spec),
+        );
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 1_000_000,
+                to: TxKind::Call(parent),
+                ..Default::default()
+            }),
+            caller,
+        );
+        let mut tracer = Eip3155Tracer::new(Vec::new());
+        let result = evm.transact_with_inspector(&tx, &mut tracer).unwrap().discard();
+        assert!(result.is_success());
+
+        let steps = String::from_utf8(tracer.out).unwrap();
+        let child_refunds = steps
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|step| step["depth"] == 2)
+            .map(|mut step| (step["opName"].take(), step["refund"].take()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            child_refunds,
+            [
+                (json!("PUSH1"), json!(hex_u64(4800))),
+                (json!("PUSH1"), json!(hex_u64(4800))),
+                (json!("SSTORE"), json!(hex_u64(4800))),
+                (json!("STOP"), json!(hex_u64(2800))),
+            ]
+        );
     }
 }
