@@ -183,9 +183,9 @@ impl RawStructLogInspector {
                 (br#","gasRefund":"#.as_slice(), result.final_refunded()),
             ] {
                 logs.extend_from_slice(key);
-                let mut gas = ArrayBuf::<20>::new();
-                gas.u64(value);
-                logs.extend_from_slice(gas.as_slice());
+                let mut digits = ArrayBuf::<20>::new();
+                digits.u64(value);
+                logs.extend_from_slice(digits.as_slice());
             }
         }
         logs.extend_from_slice(br#","returnValue":"0x"#);
@@ -794,7 +794,8 @@ pub struct RawDefaultFrame {
     pub failed: bool,
     /// The gas used by the transaction, as its receipt reports it.
     pub gas: u64,
-    /// The execution gas used by the transaction, reported once EIP-8037 is active.
+    /// The regular (execution) gas used by the transaction, serialized as `regularGasUsed` and
+    /// reported once EIP-8037 is active.
     pub execution_gas_used: Option<u64>,
     /// The state gas used by the transaction, reported once EIP-8037 is active.
     pub state_gas_used: Option<u64>,
