@@ -178,14 +178,14 @@ impl RawStructLogInspector {
         logs.extend_from_slice(gas.as_slice());
         if self.features.contains(EvmFeatures::EIP8037) {
             for (key, value) in [
-                (br#","executionGasUsed":"#.as_slice(), result.execution_gas_spent()),
+                (br#","regularGasUsed":"#.as_slice(), result.execution_gas_spent()),
                 (br#","stateGasUsed":"#.as_slice(), result.state_gas_spent()),
                 (br#","gasRefund":"#.as_slice(), result.final_refunded()),
             ] {
                 logs.extend_from_slice(key);
-                let mut word = [0; WORD_JSON_LEN];
-                let len = write_word(&mut word, &U256::from(value));
-                logs.extend_from_slice(&word[..len]);
+                let mut gas = ArrayBuf::<20>::new();
+                gas.u64(value);
+                logs.extend_from_slice(gas.as_slice());
             }
         }
         logs.extend_from_slice(br#","returnValue":"0x"#);
