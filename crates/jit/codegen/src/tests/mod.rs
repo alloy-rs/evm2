@@ -56,6 +56,9 @@ mod entry_stack;
 
 mod large_section_gas;
 
+#[cfg(all(feature = "llvm", feature = "synth"))]
+mod bench_synth_vs_llvm;
+
 mod runner;
 pub use runner::*;
 
@@ -66,6 +69,18 @@ pub fn with_jit_compiler<R>(
 ) -> R {
     init_tracing();
     let mut compiler = EvmCompiler::new_llvm(false).unwrap();
+    compiler.set_opt_level(opt_level);
+    compiler.set_single_error(false);
+    f(&mut compiler)
+}
+
+#[cfg(feature = "synth")]
+pub fn with_synth_jit_compiler<R>(
+    opt_level: evm2_jit_backend::OptimizationLevel,
+    f: fn(&mut EvmCompiler<evm2_jit_synth::EvmSynthBackend>) -> R,
+) -> R {
+    init_tracing();
+    let mut compiler = EvmCompiler::new_synth(false).unwrap();
     compiler.set_opt_level(opt_level);
     compiler.set_single_error(false);
     f(&mut compiler)
