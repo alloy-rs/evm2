@@ -1,0 +1,25 @@
+[package]
+name = "evm2-jit-synth"
+description = "Correct-by-construction, fast JIT backend for evm2-jit using JitSynth, denotational semantics, aegraphs, ISLE, and verified regalloc2-style allocation"
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+exclude.workspace = true
+
+[package.metadata.docs.rs]
+no-default-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+evm2-jit-backend.workspace = true
+libc.workspace = true
+ruint.workspace = true

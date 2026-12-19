@@ -27,6 +27,7 @@ evm2-jit-codegen.workspace = true
 evm2-jit-context.workspace = true
 evm2-jit-llvm = { workspace = true, optional = true }
 evm2-jit-runtime.workspace = true
+evm2-jit-synth = { workspace = true, optional = true }
 
 [build-dependencies]
 evm2-jit-build.workspace = true
@@ -34,4 +35,5 @@ evm2-jit-build.workspace = true
 [features]
 default = ["llvm"]
 llvm = ["dep:evm2-jit-llvm", "evm2-jit-codegen/llvm", "evm2-jit-runtime/llvm"]
+synth = ["dep:evm2-jit-synth", "evm2-jit-codegen/synth", "evm2-jit-runtime/synth"]
 asm-keccak = ["evm2-jit-codegen/asm-keccak", "evm2-jit-runtime/asm-keccak"]
