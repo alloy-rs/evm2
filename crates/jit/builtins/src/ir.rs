@@ -1,6 +1,7 @@
 use evm2_jit_backend::{
     Attribute, Backend, Builder, CallConv, FunctionAttributeLocation, TypeMethods,
 };
+use evm2_jit_context::{EvmContext, EvmWord};
 
 // Must be kept in sync with `evm2-jit-build`.
 const MANGLE_PREFIX: &str = "__revmc_builtin_";
@@ -51,6 +52,7 @@ impl<B: Backend> Builtins<B> {
     }
 
     /// Get the function for the given builtin.
+    #[inline]
     pub fn get(&mut self, builtin: Builtin, bcx: &mut B::Builder<'_>) -> B::Function {
         let (resolver, suffix) = (self.resolver, self.suffix);
         *self.functions[builtin as usize]
@@ -104,38 +106,37 @@ impl<B: Backend> Builtins<B> {
     }
 
     fn add_attrs(builtin: Builtin, f: B::Function, bcx: &mut B::Builder<'_>) {
-        let param_attrs = builtin.param_attrs();
-        let mut attrs = Vec::with_capacity(16);
-        attrs.extend(builtin.attrs());
-        attrs.extend([Attribute::NoFree, Attribute::NoSync, Attribute::NoUnwind]);
-        // `argmem` is only valid if the function does not access memory reachable through pointers
-        // *loaded* from its arguments (only memory directly derived from arguments via
-        // GEP/bitcast). Builtins that take a writable `EvmContext` mutate state through
-        // `ecx.host`, `ecx.gas`, etc., which are loaded from `ecx` and thus outside
-        // `argmem`. Apply `ArgMemOnly` only when no parameter is a writable `EvmContext`.
-        let evm_ctx_size =
-            core::mem::size_of::<evm2_jit_context::EvmContext<'static, 'static, 'static>>() as u64;
-        let writes_ecx = param_attrs.iter().any(|p| {
-            let writable = p.iter().any(|a| matches!(a, Attribute::Writable));
-            let is_ecx =
-                p.iter().any(|a| matches!(a, Attribute::Dereferenceable(s) if *s == evm_ctx_size));
-            writable && is_ecx
-        });
-        if !writes_ecx {
-            attrs.push(Attribute::ArgMemOnly);
-        }
-        for attr in attrs {
-            bcx.add_function_attribute(Some(f), attr, FunctionAttributeLocation::Function);
-        }
-        for (i, param_attrs) in param_attrs.iter().enumerate() {
-            for attr in param_attrs {
-                bcx.add_function_attribute(
-                    Some(f),
-                    *attr,
-                    FunctionAttributeLocation::Param(i as u32),
-                );
+        builtin.with_param_attrs(|param_attrs| {
+            // `argmem` is only valid if the function does not access memory reachable through
+            // pointers *loaded* from its arguments (only memory directly derived from arguments via
+            // GEP/bitcast). Builtins that take a writable `EvmContext` mutate state through
+            // `ecx.host`, `ecx.gas`, etc., which are loaded from `ecx` and thus outside
+            // `argmem`. Apply `ArgMemOnly` only when no parameter is a writable `EvmContext`.
+            let evm_ctx_size = core::mem::size_of::<
+                evm2_jit_context::EvmContext<'static, 'static, 'static>,
+            >() as u64;
+            let writes_ecx = param_attrs.iter().any(|p| {
+                let writable = p.iter().any(|a| matches!(a, Attribute::Writable));
+                let is_ecx = p
+                    .iter()
+                    .any(|a| matches!(a, Attribute::Dereferenceable(s) if *s == evm_ctx_size));
+                writable && is_ecx
+            });
+            let common = [Attribute::NoFree, Attribute::NoSync, Attribute::NoUnwind];
+            let arg_mem = (!writes_ecx).then_some(Attribute::ArgMemOnly);
+            for attr in builtin.attrs().iter().copied().chain(common).chain(arg_mem) {
+                bcx.add_function_attribute(Some(f), attr, FunctionAttributeLocation::Function);
             }
-        }
+            for (i, param_attrs) in param_attrs.iter().enumerate() {
+                for &attr in *param_attrs {
+                    bcx.add_function_attribute(
+                        Some(f),
+                        attr,
+                        FunctionAttributeLocation::Param(i as u32),
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -205,13 +206,17 @@ macro_rules! builtins {
 
             #[allow(non_upper_case_globals)]
             pub fn param_attrs(self) -> Vec<Vec<Attribute>> {
+                self.with_param_attrs(|params| params.iter().map(|p| p.to_vec()).collect())
+            }
+
+            fn with_param_attrs<R>(self, apply: impl FnOnce(&[&[Attribute]]) -> R) -> R {
                 #[allow(unused_imports)]
                 use Attribute::*;
                 let $op = self;
-                let default = || vec![Attribute::NoUndef];
+                let default = || &[Attribute::NoUndef][..];
                 $($attrs_init)*
                 match self {
-                    $(Self::$ident => vec![$(builtins!(@param_attr default $($param_attr)?)),*]),*
+                    $(Self::$ident => apply(&[$(builtins!(@param_attr default $($param_attr)?)),*])),*
                 }
             }
 
@@ -255,54 +260,30 @@ builtins! {
     }
 
     @param_attrs |op| {
-        fn size_and_align<T>() -> Vec<Attribute> {
-            size_and_align_with(Some(core::mem::size_of::<T>()), core::mem::align_of::<T>())
-        }
+        type Context = EvmContext<'static, 'static, 'static>;
+        let context = |access| [
+            NoAlias, NoCapture, NoUndef, Align(align_of::<Context>() as u64),
+            Dereferenceable(size_of::<Context>() as u64), access,
+        ];
+        let ecx = &context(Writable);
+        let ecx_ro = &context(ReadOnly);
+        let align = Align(align_of::<EvmWord>() as u64);
+        let sp_dyn = &[NoAlias, NoCapture, NoUndef, align, Writable];
 
-        fn size_and_align_with(size: Option<usize>, align: usize) -> Vec<Attribute> {
-            let mut vec = Vec::with_capacity(8);
-            vec.push(Attribute::NoAlias);
-            vec.push(Attribute::NoCapture);
-            vec.push(Attribute::NoUndef);
-            vec.push(Attribute::Align(align as u64));
-            if let Some(size) = size {
-                vec.push(Attribute::Dereferenceable(size as u64));
-            }
-            vec
-        }
-
-        let op = op.op();
-        let (inputs, outputs) = if let Some(info) = evm2::interpreter::opcode::OPCODE_INFO[op as usize] {
-            (info.inputs(), info.outputs())
-        } else {
-            (0, 0)
+        let (inputs, outputs) = evm2::interpreter::opcode::OPCODE_INFO[usize::from(op.op())]
+            .map_or((0, 0), |info| (info.inputs(), info.outputs()));
+        // The stack pointer can access max(inputs, outputs) words.
+        let bytes = size_of::<EvmWord>() as u64 * u64::from(inputs.max(outputs));
+        let access = match (inputs, outputs) {
+            (0, 0) => ReadNone,
+            (_, 0) => ReadOnly,
+            _ => Writable,
         };
-
-        let ecx_base = size_and_align::<evm2_jit_context::EvmContext<'static, 'static, 'static>>();
-        let mut ecx = ecx_base.clone();
-        ecx.push(Attribute::Writable);
-        let mut ecx_ro = ecx_base;
-        ecx_ro.push(Attribute::ReadOnly);
-
-        let sp_base = size_and_align_with(None, core::mem::align_of::<evm2_jit_context::EvmWord>());
-        let mut sp_dyn = sp_base.clone();
-        sp_dyn.push(Attribute::Writable);
-
-        let mut sp = sp_base;
-        // `sp` is at `top - inputs`, we have access to `max(inputs, outputs)` words.
-        let n_stack_words = inputs.max(outputs);
-        let size_of_word = core::mem::size_of::<evm2_jit_context::EvmWord>();
-        sp.push(Attribute::Dereferenceable(size_of_word as u64 * n_stack_words as u64));
-        match (inputs, outputs) {
-            (0, 0) => sp.push(Attribute::ReadNone),
-            (0, 1..) => {
-                sp.push(Attribute::Writable);
-                sp.push(Attribute::WriteOnly);
-                sp.push(Attribute::Initializes(size_of_word as u64 * outputs as u64));
-            }
-            (1.., 0) => sp.push(Attribute::ReadOnly),
-            (1.., 1..) => sp.push(Attribute::Writable),
-        }
+        let stack = [
+            NoAlias, NoCapture, NoUndef, align, Dereferenceable(bytes), access,
+            WriteOnly, Initializes(bytes),
+        ];
+        let sp = if inputs == 0 && outputs != 0 { &stack[..] } else { &stack[..6] };
     }
 
     Panic          = #[Cold] #[NoReturn] __revmc_builtin_panic(ptr, usize) None,
@@ -354,5 +335,35 @@ impl Builtin {
             Self::Mresize => CallConv::Cold,
             _ => CallConv::Default,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_attrs_representative_variants() {
+        // Read-only context + 0-input/1-output stack pointer gets WriteOnly + Initializes(32).
+        let diff = Builtin::Difficulty.param_attrs();
+        assert!(diff[0].contains(&Attribute::ReadOnly));
+        assert!(!diff[0].contains(&Attribute::Writable));
+        assert!(diff[1].contains(&Attribute::Dereferenceable(32)));
+        assert!(diff[1].contains(&Attribute::WriteOnly));
+        assert!(diff[1].contains(&Attribute::Initializes(32)));
+
+        // Writable context + 1-input/1-output stack pointer omits WriteOnly / Initializes.
+        let sload = Builtin::Sload.param_attrs();
+        assert!(sload[0].contains(&Attribute::Writable));
+        assert!(sload[1].contains(&Attribute::Dereferenceable(32)));
+        assert!(sload[1].contains(&Attribute::Writable));
+        assert!(!sload[1].contains(&Attribute::WriteOnly));
+
+        // Dynamic stack pointer omits Dereferenceable / WriteOnly / Initializes.
+        let log = Builtin::Log.param_attrs();
+        assert!(log[0].contains(&Attribute::Writable));
+        assert!(log[1].contains(&Attribute::Writable));
+        assert!(!log[1].iter().any(|a| matches!(a, Attribute::Dereferenceable(_))));
+        assert!(!log[1].contains(&Attribute::WriteOnly));
     }
 }
