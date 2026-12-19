@@ -492,6 +492,7 @@ impl TracingInspector {
         kind: CallKind,
         caller: Address,
         gas_limit: u64,
+        state_gas_reservoir: Option<u64>,
         maybe_precompile: Option<bool>,
     ) {
         // find an empty steps vec or create a new one
@@ -512,6 +513,7 @@ impl TracingInspector {
                 caller,
                 maybe_precompile,
                 gas_limit,
+                state_gas_reservoir,
                 steps,
                 ..Default::default()
             },
@@ -973,6 +975,7 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
             message.kind.into(),
             from,
             message.gas_limit,
+            self.features.contains(EvmFeatures::EIP8037).then_some(message.reservoir),
             maybe_precompile,
         );
 
@@ -1016,6 +1019,7 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
             message.kind.into(),
             message.caller,
             message.gas_limit,
+            self.features.contains(EvmFeatures::EIP8037).then_some(message.reservoir),
             Some(false),
         );
         self.budget.halt(interp, false);
@@ -1241,6 +1245,7 @@ mod tests {
             CallKind::Call,
             Address::ZERO,
             0,
+            None,
             None,
         );
         let event = Log::default();
