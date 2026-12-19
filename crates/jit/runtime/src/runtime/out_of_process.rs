@@ -272,7 +272,7 @@ impl HelperProcessInner {
     }
 
     fn matches_config(&self, config: &RuntimeConfig) -> bool {
-        self.init == helper_init(config) && self.configured_path == config.jit_helper_path
+        self.configured_path == config.jit_helper_path && self.init.matches_config(config)
     }
 
     fn compile(
@@ -525,6 +525,50 @@ struct HelperInit {
     symbol_suffix: Option<u64>,
     jit_worker_count: usize,
     compiler_recycle_threshold: usize,
+}
+
+impl HelperInit {
+    /// Compares the cached wire initialization against `config` without materializing a fresh
+    /// [`HelperInit`]. Destructures every field exhaustively so adding a field fails to compile
+    /// until handled here.
+    fn matches_config(&self, config: &RuntimeConfig) -> bool {
+        let Self {
+            debug_assertions,
+            single_error,
+            no_dedup,
+            no_dse,
+            dump_dir,
+            gas_params,
+            layout,
+            opcode_view,
+            symbol_suffix,
+            jit_worker_count,
+            compiler_recycle_threshold,
+        } = self;
+
+        *debug_assertions == config.debug_assertions
+            && *single_error == config.single_error
+            && *no_dedup == config.no_dedup
+            && *no_dse == config.no_dse
+            && *jit_worker_count == config.tuning.jit_worker_count
+            && *compiler_recycle_threshold == config.tuning.compiler_recycle_threshold
+            && *symbol_suffix == config.host.resolver.map(|resolver| resolver as usize as u64)
+            && *layout == config.host.layout.to_words().map(|word| word as u64)
+            && dump_dir.as_deref()
+                == config.dump_dir.as_ref().map(|p| p.to_string_lossy()).as_deref()
+            && match (gas_params, &config.gas_params) {
+                (None, None) => true,
+                (Some(pairs), Some(gas)) => {
+                    pairs.len() == GAS_PARAM_COUNT
+                        && pairs.iter().enumerate().all(|(i, &(id, value))| {
+                            usize::from(id) == i
+                                && GasId::from_usize(i).is_some_and(|key| gas[key] == value)
+                        })
+                }
+                _ => false,
+            }
+            && opcode_view.as_deref() == config.host.opcodes.as_ref().map(|o| o.view.as_ref())
+    }
 }
 
 #[derive(SchemaWrite, SchemaRead)]
@@ -1098,5 +1142,112 @@ mod tests {
 
         let helper_path = default_helper_path().unwrap();
         assert_eq!(std::fs::read(helper_path).unwrap(), original);
+    }
+
+    #[test]
+    fn helper_init_matches_config_parity() {
+        fn dummy_resolver(_: evm2_jit_builtins::Builtin) -> usize {
+            0x1234
+        }
+        let check = |init: &HelperInit, cfg: &RuntimeConfig| {
+            assert_eq!(init.matches_config(cfg), *init == helper_init(cfg));
+        };
+
+        let osaka_view =
+            evm2::OpcodeConfig::<BaseEvmTypes>::base_for_spec(SpecId::OSAKA).view(None);
+        let cancun_view =
+            evm2::OpcodeConfig::<BaseEvmTypes>::base_for_spec(SpecId::CANCUN).view(None);
+        assert_ne!(osaka_view, cancun_view);
+
+        let mut base = RuntimeConfig::default();
+        base.dump_dir = Some(PathBuf::from("/tmp/jit-dump"));
+        base.gas_params = Some(Version::base(SpecId::OSAKA).gas_params);
+        base.host.opcodes = Some(HostOpcodes { view: Arc::new(osaka_view), config: 0 });
+        base.host.resolver = Some(dummy_resolver);
+        let init = helper_init(&base);
+        assert!(init.matches_config(&base));
+        check(&init, &base);
+
+        // Toggle each scalar/option field individually.
+        let mut c = base.clone();
+        c.debug_assertions = !c.debug_assertions;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.single_error = !c.single_error;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.no_dedup = !c.no_dedup;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.no_dse = !c.no_dse;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.tuning.jit_worker_count += 1;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.tuning.compiler_recycle_threshold += 1;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.host.resolver = None;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.dump_dir = Some(PathBuf::from("/tmp/other"));
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.dump_dir = None;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.gas_params = None;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        let mut gas = Version::base(SpecId::OSAKA).gas_params;
+        gas.set(GasId::ExpByte, gas[GasId::ExpByte].wrapping_add(1));
+        c.gas_params = Some(gas);
+        check(&init, &c);
+
+        // Corrupted gas pair order in cached init must fail comparison.
+        let mut reordered = init.clone();
+        reordered.gas_params.as_mut().unwrap().swap(0, 1);
+        assert!(!reordered.matches_config(&base));
+        check(&reordered, &base);
+
+        let mut c = base.clone();
+        c.host.opcodes = None;
+        check(&init, &c);
+
+        let mut c = base.clone();
+        c.host.opcodes = Some(HostOpcodes { view: Arc::new(cancun_view), config: 0 });
+        check(&init, &c);
+
+        let mut altered_layout = init;
+        altered_layout.layout[0] ^= 1;
+        assert!(!altered_layout.matches_config(&base));
+        check(&altered_layout, &base);
+
+        #[cfg(unix)]
+        {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+            let mut lossy_a = base.clone();
+            lossy_a.dump_dir = Some(PathBuf::from(OsStr::from_bytes(b"/tmp/\xffa")));
+            let mut lossy_b = base.clone();
+            lossy_b.dump_dir = Some(PathBuf::from(OsStr::from_bytes(b"/tmp/\xfea")));
+            let mut lossy_c = base;
+            lossy_c.dump_dir = Some(PathBuf::from(OsStr::from_bytes(b"/tmp/\xffb")));
+            let init_a = helper_init(&lossy_a);
+            assert!(init_a.matches_config(&lossy_b));
+            check(&init_a, &lossy_b);
+            assert!(!init_a.matches_config(&lossy_c));
+            check(&init_a, &lossy_c);
+        }
     }
 }
