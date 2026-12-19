@@ -1001,11 +1001,11 @@ impl Builder {
         &self,
         value: Value,
         default: Block,
-        cases: &[(Value, Block)],
+        cases: impl ExactSizeIterator<Item = (Value, Block)>,
     ) -> Inst {
         unsafe {
             let switch = LLVMBuildSwitch(self.raw, value.0, default.0, cases.len() as u32);
-            for &(value, block) in cases {
+            for (value, block) in cases {
                 LLVMAddCase(switch, value.0, block.0);
             }
             Inst(switch)

@@ -22,7 +22,6 @@ use std::{
     cell::Cell,
     ffi::{CStr, CString},
     fmt::{self, Write},
-    iter,
     mem::ManuallyDrop,
     path::Path,
     sync::{
@@ -1187,16 +1186,8 @@ impl EvmLlvmBuilder<'_> {
         })
     }
 
-    fn set_branch_weights(&self, inst: Inst, weights: impl IntoIterator<Item = u32>) {
-        let weights = weights.into_iter();
-        let mut values = Vec::<Metadata>::with_capacity(1 + weights.size_hint().1.unwrap());
-        values.push(self.cx().metadata_string("branch_weights"));
-        for weight in weights {
-            values.push(self.ty_i32.const_int(weight as u64, false).as_metadata());
-        }
-        let metadata = self.cx().metadata_node(&values);
-        let kind_id = self.cx().get_kind_id("prof");
-        inst.set_metadata(metadata, kind_id);
+    fn weight(&self, weight: u32) -> Metadata {
+        self.ty_i32.const_int(u64::from(weight), false).as_metadata()
     }
 }
 
@@ -1449,8 +1440,13 @@ impl Builder for EvmLlvmBuilder<'_> {
         then_is_cold: bool,
     ) {
         let inst = self.bcx.build_conditional_branch(cond, then_block, else_block);
-        let weights = if then_is_cold { [1, DEFAULT_WEIGHT] } else { [DEFAULT_WEIGHT, 1] };
-        self.set_branch_weights(inst, weights);
+        // LLVM interns these tuples in its context. Build the binary operand
+        // list on the stack so builders without cold branches pay nothing.
+        let cold = self.weight(1);
+        let hot = self.weight(DEFAULT_WEIGHT);
+        let (then, otherwise) = if then_is_cold { (cold, hot) } else { (hot, cold) };
+        let values = [self.cx().metadata_string("branch_weights\0"), then, otherwise];
+        inst.set_metadata(self.cx().metadata_node(&values), self.cx().get_kind_id("prof"));
     }
 
     fn switch(
@@ -1461,12 +1457,16 @@ impl Builder for EvmLlvmBuilder<'_> {
         default_is_cold: bool,
     ) {
         let ty = index.get_type();
-        let targets =
-            targets.iter().map(|(v, b)| (ty.const_int(*v, false), *b)).collect::<Vec<_>>();
-        let inst = self.bcx.build_switch(index, default, &targets);
+        let cases = targets.iter().map(|&(v, b)| (ty.const_int(v, false), b));
+        let inst = self.bcx.build_switch(index, default, cases);
         if default_is_cold {
-            let weights = iter::once(1).chain(iter::repeat_n(DEFAULT_WEIGHT, targets.len()));
-            self.set_branch_weights(inst, weights);
+            let mut values = Vec::with_capacity(targets.len() + 2);
+            values.push(self.cx().metadata_string("branch_weights\0"));
+            values.push(self.weight(1));
+            if !targets.is_empty() {
+                values.resize(targets.len() + 2, self.weight(DEFAULT_WEIGHT));
+            }
+            inst.set_metadata(self.cx().metadata_node(&values), self.cx().get_kind_id("prof"));
         }
     }
 
