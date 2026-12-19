@@ -1,11 +1,11 @@
 //! Artifact storage trait and data model.
 
-use crate::{OptimizationLevel, eyre, runtime::RuntimeConfig};
+use crate::{OptimizationLevel, eyre, runtime::BackendConfig};
 use alloy_primitives::{B256, keccak256};
 use dashmap::DashMap;
 use evm2::{SpecId, version::GasId};
 use std::{
-    array, fs,
+    array,
     hash::{Hash, Hasher},
     io::Write,
     path::PathBuf,
@@ -13,7 +13,7 @@ use std::{
 
 /// Runtime cache key: the minimal identity for a compiled program at runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuntimeCacheKey {
+pub(crate) struct RuntimeCacheKey {
     /// The code hash of the contract bytecode.
     pub code_hash: B256,
     /// The EVM spec (hardfork) the code was compiled against.
@@ -35,7 +35,7 @@ impl Hash for RuntimeCacheKey {
 ///
 /// Persisted artifacts must match all fields of this key to be loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ArtifactKey {
+pub(crate) struct ArtifactKey {
     /// The runtime cache key (code_hash + spec_id).
     pub runtime: RuntimeCacheKey,
     /// The compiler backend used.
@@ -45,7 +45,7 @@ pub struct ArtifactKey {
     /// The [`ABI_VERSION`](crate::ABI_VERSION) of the compiler that produced the artifact.
     pub abi_version: u32,
     /// Digest of the compile-time configuration that changes generated code: the gas parameters
-    /// and compiler flags of the [`RuntimeConfig`].
+    /// and compiler flags of the [`BackendConfig`].
     pub config_hash: B256,
 }
 
@@ -67,12 +67,12 @@ impl ArtifactKey {
     }
 }
 
-/// Returns the digest of the [`RuntimeConfig`] fields that change generated code but are not part
+/// Returns the digest of the [`BackendConfig`] fields that change generated code but are not part
 /// of the other [`ArtifactKey`] fields: the gas parameters (`None` selects the spec's base
 /// schedule, which the key's spec already identifies) and the compiler flags.
 ///
 /// The encoding is explicit, so the digest is stable across processes and builds.
-pub(crate) fn compile_config_hash(config: &RuntimeConfig) -> B256 {
+pub(crate) fn compile_config_hash(config: &BackendConfig) -> B256 {
     let mut bytes = vec![
         config.debug_assertions as u8,
         config.single_error as u8,
@@ -91,16 +91,17 @@ pub(crate) fn compile_config_hash(config: &RuntimeConfig) -> B256 {
 
 /// A stored artifact consisting of a manifest and a path to the relocatable object.
 #[derive(Clone, Debug)]
-pub struct StoredArtifact {
+pub(crate) struct StoredArtifact {
     /// Metadata about the artifact.
     pub manifest: ArtifactManifest,
     /// Path to the relocatable object on disk. The store owns and manages these files.
     pub object_path: PathBuf,
 }
 
-/// Metadata for a stored artifact.
+/// Metadata for a stored artifact, which a store may read.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
-pub struct ArtifactManifest {
+pub(crate) struct ArtifactManifest {
     /// The full artifact key.
     pub artifact_key: ArtifactKey,
     /// The symbol name of the compiled function in the object.
@@ -117,7 +118,7 @@ pub struct ArtifactManifest {
 
 /// Backend selection for compilation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BackendSelection {
+pub(crate) enum BackendSelection {
     /// Automatically select the best available backend.
     #[default]
     Auto,
@@ -129,7 +130,7 @@ pub enum BackendSelection {
 ///
 /// Implementations manage artifact files on the filesystem. The store owns the object files and
 /// returns paths to them. The backend links the objects in process from these paths.
-pub trait ArtifactStore: Send + Sync + 'static {
+pub(crate) trait ArtifactStore: Send + Sync + 'static {
     /// Loads all available artifacts from storage.
     fn load_all(&self) -> eyre::Result<Vec<(ArtifactKey, StoredArtifact)>>;
 
@@ -146,32 +147,36 @@ pub trait ArtifactStore: Send + Sync + 'static {
     ) -> eyre::Result<()>;
 
     /// Deletes an artifact by key.
+    #[cfg(test)]
     fn delete(&self, key: &ArtifactKey) -> eyre::Result<()>;
 
     /// Clears all stored artifacts.
+    #[cfg(test)]
     fn clear(&self) -> eyre::Result<()>;
 }
 
 /// In-memory artifact index backed by object files in a temporary directory.
 #[derive(Debug)]
-pub struct RuntimeArtifactStore {
+pub(crate) struct RuntimeArtifactStore {
     dir: tempfile::TempDir,
     artifacts: DashMap<ArtifactKey, StoredArtifact>,
 }
 
 impl RuntimeArtifactStore {
     /// Creates an empty temporary runtime artifact store.
-    pub fn new() -> eyre::Result<Self> {
+    pub(crate) fn new() -> eyre::Result<Self> {
         Ok(Self { dir: tempfile::tempdir()?, artifacts: DashMap::default() })
     }
 
     /// Returns the number of artifacts tracked by this store.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.artifacts.len()
     }
 
     /// Returns whether this store contains no artifacts.
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -214,19 +219,21 @@ impl ArtifactStore for RuntimeArtifactStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn delete(&self, key: &ArtifactKey) -> eyre::Result<()> {
         if let Some((_, artifact)) = self.artifacts.remove(key) {
-            let _ = fs::remove_file(artifact.object_path);
+            let _ = std::fs::remove_file(artifact.object_path);
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn clear(&self) -> eyre::Result<()> {
         let paths =
             self.artifacts.iter().map(|entry| entry.object_path.clone()).collect::<Vec<_>>();
         self.artifacts.clear();
         for path in paths {
-            let _ = fs::remove_file(path);
+            let _ = std::fs::remove_file(path);
         }
         Ok(())
     }

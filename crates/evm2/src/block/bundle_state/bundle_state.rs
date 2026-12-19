@@ -553,14 +553,26 @@ impl BundleState {
                     revert
                 }
                 Entry::Vacant(entry) => {
-                    // Make revert from transition account
-                    let present_bundle = transition.present_bundle_account();
-                    let revert = transition.create_revert();
-                    if revert.is_some() {
-                        self.state_size += present_bundle.size_hint();
-                        entry.insert(present_bundle);
+                    if matches!(
+                        transition.status,
+                        AccountStatus::Changed | AccountStatus::InMemoryChange
+                    ) {
+                        let mut present_bundle = transition.original_bundle_account();
+                        let revert = present_bundle.update_and_create_revert(transition);
+                        if revert.is_some() {
+                            self.state_size += present_bundle.size_hint();
+                            entry.insert(present_bundle);
+                        }
+                        revert
+                    } else {
+                        let present_bundle = transition.present_bundle_account();
+                        let revert = transition.create_revert();
+                        if revert.is_some() {
+                            self.state_size += present_bundle.size_hint();
+                            entry.insert(present_bundle);
+                        }
+                        revert
                     }
-                    revert
                 }
             };
 

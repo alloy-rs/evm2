@@ -3,7 +3,7 @@
 use crate::{
     CompileTimings, OptimizationLevel, eyre,
     runtime::{
-        config::{CompilationKind, HostConfig, HostOpcodes, RuntimeConfig},
+        config::{BackendConfig, CompilationKind, HostConfig, HostOpcodes},
         stats::RuntimeStats,
         storage::RuntimeCacheKey,
         worker::{
@@ -60,7 +60,7 @@ pub(super) fn maybe_run_jit_helper() -> eyre::Result<ControlFlow<()>> {
 /// Compiles a job in the out-of-process helper.
 pub(super) fn compile_job(
     job: CompileJob,
-    config: &RuntimeConfig,
+    config: &BackendConfig,
     helper: &HelperProcess,
 ) -> WorkerResult {
     let t0 = Instant::now();
@@ -120,7 +120,7 @@ impl HelperProcess {
     fn compile(
         &self,
         job: &CompileJob,
-        config: &RuntimeConfig,
+        config: &BackendConfig,
     ) -> Result<HelperJobResult, HelperFailure> {
         let helper = {
             let mut slot = self.inner.lock().unwrap();
@@ -200,7 +200,7 @@ struct HelperProcessInner {
 
 impl HelperProcessInner {
     fn spawn(
-        config: &RuntimeConfig,
+        config: &BackendConfig,
         stats: Arc<RuntimeStats>,
         paused: Arc<AtomicBool>,
     ) -> Result<Self, String> {
@@ -271,14 +271,14 @@ impl HelperProcessInner {
         })
     }
 
-    fn matches_config(&self, config: &RuntimeConfig) -> bool {
+    fn matches_config(&self, config: &BackendConfig) -> bool {
         self.init == helper_init(config) && self.configured_path == config.jit_helper_path
     }
 
     fn compile(
         &self,
         job: &CompileJob,
-        config: &RuntimeConfig,
+        config: &BackendConfig,
     ) -> Result<HelperJobResult, HelperFailure> {
         let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = chan::bounded(1);
@@ -296,17 +296,17 @@ impl HelperProcessInner {
             }
         }
 
-        match recv_unpaused(&rx, config.tuning.jit_timeout, &self.paused) {
+        match recv_unpaused(&rx, config.limits.compile_timeout, &self.paused) {
             // An error here comes from the reader draining jobs after the helper died.
             Ok(result) => result.map_err(HelperFailure::transient),
             Err(chan::RecvTimeoutError::Timeout) => {
-                warn!(timeout = ?config.tuning.jit_timeout, "JIT helper timed out");
+                warn!(timeout = ?config.limits.compile_timeout, "JIT helper timed out");
                 self.pending.lock().unwrap().remove(&id);
                 self.stats.jit_helper_timeouts.fetch_add(1, Ordering::Relaxed);
                 self.kill();
                 Err(HelperFailure::deterministic(format!(
                     "JIT helper timed out after {:?}; helper will be restarted",
-                    config.tuning.jit_timeout
+                    config.limits.compile_timeout
                 )))
             }
             Err(chan::RecvTimeoutError::Disconnected) => {
@@ -410,7 +410,7 @@ impl Drop for HelperProcessInner {
     }
 }
 
-fn apply_helper_limits(command: &mut Command, config: &RuntimeConfig) {
+fn apply_helper_limits(command: &mut Command, config: &BackendConfig) {
     let memory_limit = config.tuning.jit_helper_memory_limit_bytes;
     let cpu_count = config.tuning.jit_helper_cpu_count;
 
@@ -705,7 +705,7 @@ impl HelperPauseState {
 fn run_jit_helper_stdio() -> eyre::Result<()> {
     let mut stdin = BufReader::new(std::io::stdin().lock());
     let config = Arc::new(read_helper_init(&mut stdin)?);
-    let worker_count = config.tuning.jit_worker_count.max(1);
+    let worker_count = config.limits.workers().max(1);
     let pool = ThreadPoolBuilder::new()
         .num_threads(worker_count)
         .thread_name(|i| format!("evm2_jit-helper-{i:02}"))
@@ -756,7 +756,7 @@ fn run_jit_helper_stdio() -> eyre::Result<()> {
     Ok(())
 }
 
-fn read_helper_init<R: Read + ?Sized>(stdin: &mut BufReader<R>) -> eyre::Result<RuntimeConfig> {
+fn read_helper_init<R: Read + ?Sized>(stdin: &mut BufReader<R>) -> eyre::Result<BackendConfig> {
     match read_message(stdin)? {
         HelperRequest::Init(init) => runtime_config_from_init(init),
         HelperRequest::Compile(_) | HelperRequest::Pause { .. } | HelperRequest::Resume => {
@@ -911,7 +911,7 @@ fn default_helper_path() -> Result<PathBuf, String> {
     .clone()
 }
 
-fn helper_init(config: &RuntimeConfig) -> HelperInit {
+fn helper_init(config: &BackendConfig) -> HelperInit {
     HelperInit {
         debug_assertions: config.debug_assertions,
         single_error: config.single_error,
@@ -922,12 +922,12 @@ fn helper_init(config: &RuntimeConfig) -> HelperInit {
         layout: config.host.layout.to_words().into_iter().map(|word| word as u64).collect(),
         opcode_view: config.host.opcodes.as_ref().map(|opcodes| Box::new((*opcodes.view).clone())),
         symbol_suffix: config.host.resolver.map(|resolver| resolver as usize as u64),
-        jit_worker_count: config.tuning.jit_worker_count,
+        jit_worker_count: config.limits.workers(),
         compiler_recycle_threshold: config.tuning.compiler_recycle_threshold,
     }
 }
 
-fn runtime_config_from_init(init: HelperInit) -> eyre::Result<RuntimeConfig> {
+fn runtime_config_from_init(init: HelperInit) -> eyre::Result<BackendConfig> {
     // The helper only compiles: builtins stay symbolic and the parent links them to the
     // addresses of its own host type.
     let mut host = HostConfig::for_types::<BaseEvmTypes>();
@@ -937,7 +937,7 @@ fn runtime_config_from_init(init: HelperInit) -> eyre::Result<RuntimeConfig> {
     host.layout = HostLayout::from_words(words.map(|word| word as usize));
     host.symbol_suffix = init.symbol_suffix.map(|suffix| suffix as usize);
     host.opcodes = init.opcode_view.map(|view| HostOpcodes { view: Arc::new(*view), config: 0 });
-    let mut config = RuntimeConfig {
+    let mut config = BackendConfig {
         host,
         dump_dir: init.dump_dir.map(PathBuf::from),
         debug_assertions: init.debug_assertions,
@@ -947,7 +947,7 @@ fn runtime_config_from_init(init: HelperInit) -> eyre::Result<RuntimeConfig> {
         gas_params: init.gas_params.map(gas_params_from_pairs).transpose()?,
         ..Default::default()
     };
-    config.tuning.jit_worker_count = init.jit_worker_count;
+    config.limits.worker_count = init.jit_worker_count;
     config.tuning.compiler_recycle_threshold = init.compiler_recycle_threshold;
     Ok(config)
 }
@@ -965,7 +965,7 @@ mod tests {
         let mut words = host.layout.to_words();
         words[1] += 8;
         host.layout = HostLayout::from_words(words);
-        let config = RuntimeConfig { host: host.clone(), ..Default::default() };
+        let config = BackendConfig { host: host.clone(), ..Default::default() };
         let helper = runtime_config_from_init(helper_init(&config)).unwrap();
         assert_eq!(helper.host.layout, host.layout);
         assert_eq!(helper.host.opcodes.as_ref().map(|o| &*o.view), Some(&view));

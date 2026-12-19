@@ -465,7 +465,100 @@ fn normalize_code_hash(info: &mut AccountInfo) {
 
 mod typed {
     use super::*;
-    use crate::evm::Database;
+    use crate::evm::{Database, DatabaseRef};
+
+    impl<ExtDB: DatabaseRef> DatabaseRef for CacheDB<ExtDB> {
+        type Error = DatabaseError;
+
+        fn is_fatal(error: &Self::Error) -> bool {
+            error.is_fatal()
+        }
+
+        #[inline]
+        fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+            let bal_account = match self.bal_context.get_bal_account(address) {
+                Ok(bal_account) => bal_account,
+                Err(err) => return Err(DatabaseError::new(err, false)),
+            };
+
+            let mut account = match self.cache.accounts.get(address) {
+                Some(entry) => entry.clone(),
+                None => self.db.get_account(address).map_err(|err| {
+                    let fatal = ExtDB::is_fatal(&err);
+                    DatabaseError::new(err, fatal)
+                })?,
+            };
+
+            if let Some(info) = &mut account {
+                normalize_code_hash(info);
+            }
+
+            if let Some(bal_account) = bal_account {
+                self.bal_context.populate_bal_account(bal_account, &mut account);
+            }
+            Ok(account)
+        }
+
+        #[inline]
+        fn get_code_by_hash(&self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+            let code_hash = if code_hash.is_zero() { &KECCAK256_EMPTY } else { code_hash };
+            if let Some(code) = self.cache.contracts.get(code_hash) {
+                return Ok(code.clone());
+            }
+            self.db.get_code_by_hash(code_hash).map_err(|err| {
+                let fatal = ExtDB::is_fatal(&err);
+                DatabaseError::new(err, fatal)
+            })
+        }
+
+        #[inline]
+        fn get_storage(&self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
+            match self.bal_context.bal_storage(address, key) {
+                Ok(Some(value)) => return Ok(value),
+                Ok(None) => {}
+                Err(err) => return Err(DatabaseError::new(err, false)),
+            }
+
+            if let Some(storage) = self.cache.storage.get(address) {
+                if let Some(&value) = storage.slots.get(key) {
+                    return Ok(value);
+                }
+                if storage.wiped
+                    || self.cache.deleted.contains(address)
+                    || (self.cache.accounts.get(address).is_some_and(Option::is_none)
+                        && !self.db.has_storage_for_absent_accounts())
+                {
+                    return Ok(Word::ZERO);
+                }
+            } else if self.cache.deleted.contains(address)
+                || (self.cache.accounts.get(address).is_some_and(Option::is_none)
+                    && !self.db.has_storage_for_absent_accounts())
+            {
+                return Ok(Word::ZERO);
+            }
+
+            self.db.get_storage(address, key).map_err(|err| {
+                let fatal = ExtDB::is_fatal(&err);
+                DatabaseError::new(err, fatal)
+            })
+        }
+
+        #[inline]
+        fn get_block_hash(&self, number: &Word) -> Result<B256, Self::Error> {
+            if let Some(&hash) = self.cache.block_hashes.get(number) {
+                return Ok(hash);
+            }
+            self.db.get_block_hash(number).map_err(|err| {
+                let fatal = ExtDB::is_fatal(&err);
+                DatabaseError::new(err, fatal)
+            })
+        }
+
+        #[inline]
+        fn has_storage_for_absent_accounts(&self) -> bool {
+            self.db.has_storage_for_absent_accounts()
+        }
+    }
 
     impl<ExtDB: DynDatabase> Database for CacheDB<ExtDB> {
         type Error = DatabaseError;

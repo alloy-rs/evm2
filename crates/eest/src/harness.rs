@@ -242,10 +242,15 @@ pub(crate) const fn descend_all(_: &Path) -> bool {
 
 #[cfg(feature = "jit")]
 pub(crate) fn compiled_roots(roots: Vec<TestRoot>, mode: CompiledMode) -> Vec<TestRoot> {
+    suffixed_roots(roots, mode.suffix())
+}
+
+/// Appends `suffix` to the name of each root.
+pub(crate) fn suffixed_roots(roots: Vec<TestRoot>, suffix: &str) -> Vec<TestRoot> {
     roots
         .into_iter()
         .map(|mut root| {
-            root.name = format!("{}::{}", root.name, mode.suffix());
+            root.name = format!("{}::{suffix}", root.name);
             root
         })
         .collect()
