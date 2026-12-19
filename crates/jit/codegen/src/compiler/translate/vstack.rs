@@ -172,7 +172,10 @@ impl<T: Copy> VStack<T> {
     ///
     /// Offsets outside the tracked range are silently skipped (they are already materialized
     /// by the previous section or not yet live).
-    pub(super) fn pending_stores(&self, range: Range<i32>) -> impl Iterator<Item = (i32, T)> + '_ {
+    pub(super) fn pending_stores(
+        &self,
+        range: Range<i32>,
+    ) -> impl DoubleEndedIterator<Item = (i32, T)> + '_ {
         range.filter_map(|off| match self.slots[self.slot_index(off)?].as_ref()? {
             VSlot::Virtual(v) => Some((off, *v)),
             VSlot::Materialized(_) => None,

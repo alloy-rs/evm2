@@ -1648,11 +1648,28 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
 
     /// Returns a stack pointer offset from `section_start_sp`.
     fn sp_from_section(&mut self, offset: i64) -> B::Value {
+        Self::section_ptr(
+            &mut self.bcx,
+            self.section_start_sp,
+            self.isize_type,
+            self.word_type,
+            offset,
+        )
+    }
+
+    #[inline]
+    fn section_ptr(
+        bcx: &mut B::Builder<'a>,
+        start: B::Value,
+        isize_type: B::Type,
+        word_type: B::Type,
+        offset: i64,
+    ) -> B::Value {
         if offset == 0 {
-            return self.section_start_sp;
+            return start;
         }
-        let offset = self.bcx.iconst(self.isize_type, offset);
-        self.bcx.gep(self.word_type, self.section_start_sp, &[offset], "sp")
+        let offset = bcx.iconst(isize_type, offset);
+        bcx.gep(word_type, start, &[offset], "sp")
     }
 
     /// Returns the stack pointer at `stack_bytes` (`&stack[stack_bytes / 32]`).
@@ -1723,8 +1740,8 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
             return;
         }
 
-        let virtual_count = self.vstack.virtual_count();
-        if virtual_count <= HIGH_WATER {
+        // Newly pushed values are near the top. Stop once the hot window overflows.
+        if self.vstack.pending_stores(live.clone()).rev().nth(HIGH_WATER).is_none() {
             return;
         }
 
@@ -1732,10 +1749,15 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
         let cold_end = (self.vstack.top_offset() - KEEP_HOT as i32).max(live.start);
         if cold_end > live.start {
             let range = live.start..cold_end;
-            let pending: Vec<_> = self.vstack.pending_stores(range.clone()).collect();
-            for (off, value) in pending {
-                self.observe_slots(off..off + 1);
-                let sp = self.sp_from_section(off as i64);
+            for (off, value) in self.vstack.pending_stores(range.clone()) {
+                self.relief_stores.retain(|&(slot, ..)| slot != off);
+                let sp = Self::section_ptr(
+                    &mut self.bcx,
+                    self.section_start_sp,
+                    self.isize_type,
+                    self.word_type,
+                    i64::from(off),
+                );
                 let store = self.bcx.store(value, sp);
                 self.relief_stores.push((off, store, self.joins));
             }
@@ -1762,10 +1784,18 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
     /// Stores all virtual slots in the given section-relative offset range without marking
     /// them materialized.
     fn store_range(&mut self, range: Range<i32>) {
+        if range.is_empty() {
+            return;
+        }
         self.observe_slots(range.clone());
-        let pending: Vec<_> = self.vstack.pending_stores(range).collect();
-        for (off, value) in pending {
-            let sp = self.sp_from_section(off as i64);
+        for (off, value) in self.vstack.pending_stores(range) {
+            let sp = Self::section_ptr(
+                &mut self.bcx,
+                self.section_start_sp,
+                self.isize_type,
+                self.word_type,
+                i64::from(off),
+            );
             self.bcx.store(value, sp);
         }
     }
