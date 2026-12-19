@@ -1,7 +1,18 @@
 //! W^X executable JIT memory manager (`mmap` -> write -> `mprotect(PROT_READ | PROT_EXEC)`).
 
 use evm2_jit_backend::Result;
-use std::ptr;
+use std::{
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+static LIVE_CODE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `(code_bytes, data_bytes)` currently mapped by `evm2-jit-synth`.
+#[inline]
+pub fn jit_memory_usage() -> (usize, usize) {
+    (LIVE_CODE_BYTES.load(Ordering::Relaxed), 0)
+}
 
 /// An executable memory region holding one JIT-compiled function.
 #[derive(Debug)]
@@ -40,6 +51,7 @@ impl JitAllocation {
                 return Err(evm2_jit_backend::eyre::eyre!("mprotect(PROT_EXEC) failed"));
             }
         }
+        LIVE_CODE_BYTES.fetch_add(len, Ordering::Relaxed);
         Ok(Self { ptr: ptr.cast::<u8>(), len, code_size })
     }
 
@@ -54,11 +66,18 @@ impl JitAllocation {
     pub const fn code_size(&self) -> usize {
         self.code_size
     }
+
+    /// Mapped page-rounded allocation size in bytes.
+    #[inline]
+    pub const fn mapped_len(&self) -> usize {
+        self.len
+    }
 }
 
 impl Drop for JitAllocation {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            LIVE_CODE_BYTES.fetch_sub(self.len, Ordering::Relaxed);
             unsafe {
                 libc::munmap(self.ptr.cast(), self.len);
             }

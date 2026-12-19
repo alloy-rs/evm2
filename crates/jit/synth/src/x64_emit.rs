@@ -1,7 +1,9 @@
 //! Direct x86-64 machine code emitter (`MachBuffer`-style, zero external dependencies).
 
-use crate::ir::{BlockId, DataId, Module};
-use crate::mach::{Cond, MachFunc, MachInst, MemWidth, PReg};
+use crate::{
+    ir::{BlockId, DataId, Module},
+    mach::{Cond, MachFunc, MachInst, MemWidth, PReg},
+};
 use std::collections::HashMap;
 
 /// Emitted machine code buffer ready to be copied into executable memory.
@@ -57,6 +59,23 @@ pub fn emit_function(module: &Module, func: &MachFunc) -> EmittedCode {
         e.buf[patch_off..patch_off + 4].copy_from_slice(&rel32.to_le_bytes());
     }
 
+    // Append 4-byte-aligned RIP-relative jump tables in .rodata and patch their LEA fixups.
+    for (lea_patch_off, targets) in e.jump_tables {
+        while !e.buf.len().is_multiple_of(4) {
+            e.buf.push(0);
+        }
+        let table_off = e.buf.len();
+        let lea_rel = (table_off as isize) - ((lea_patch_off + 4) as isize);
+        let lea_rel32 = i32::try_from(lea_rel).expect("jump table out of rel32 range");
+        e.buf[lea_patch_off..lea_patch_off + 4].copy_from_slice(&lea_rel32.to_le_bytes());
+        for target in targets {
+            let target_off = e.block_offsets[&target];
+            let rel = (target_off as isize) - (table_off as isize);
+            let rel32 = i32::try_from(rel).expect("jump table target out of rel32 range");
+            e.buf.extend_from_slice(&rel32.to_le_bytes());
+        }
+    }
+
     // Patch RIP-relative .rodata fixups.
     for (patch_off, data_id) in e.data_fixups {
         let target_off = data_offsets[&data_id];
@@ -74,6 +93,7 @@ struct Emitter<'a> {
     block_offsets: HashMap<BlockId, usize>,
     block_fixups: Vec<(usize, BlockId)>,
     data_fixups: Vec<(usize, DataId)>,
+    jump_tables: Vec<(usize, Vec<BlockId>)>,
 }
 
 impl<'a> Emitter<'a> {
@@ -84,6 +104,7 @@ impl<'a> Emitter<'a> {
             block_offsets: HashMap::with_capacity(func.blocks.len()),
             block_fixups: Vec::new(),
             data_fixups: Vec::new(),
+            jump_tables: Vec::new(),
         }
     }
 
@@ -162,9 +183,22 @@ impl<'a> Emitter<'a> {
         self.emit_push(PReg::Rbp);
         self.buf.extend_from_slice(&[0x48, 0x89, 0xe5]);
 
-        // sub rsp, frame_size
+        // sub rsp, frame_size with 4 KiB stack probes so large frames never skip the guard page.
         let frame = self.func.frame_size();
-        if frame > 0 {
+        if frame >= 4096 {
+            self.emit_mov_imm64(PReg::R11, frame as u64);
+            let loop_start = self.buf.len();
+            self.emit_alu_ri(5, PReg::Rsp, 4096);
+            // test qword ptr [rsp], r11
+            self.buf.extend_from_slice(&[0x4c, 0x85, 0x1c, 0x24]);
+            self.emit_alu_ri(5, PReg::R11, 4096);
+            self.emit_alu_ri(7, PReg::R11, 4096);
+            let rel = (loop_start as isize) - ((self.buf.len() + 2) as isize);
+            self.buf.extend_from_slice(&[0x73, rel as i8 as u8]);
+            // sub rsp, r11; test qword ptr [rsp], r11
+            self.emit_alu_rr(0x29, PReg::Rsp, PReg::R11);
+            self.buf.extend_from_slice(&[0x4c, 0x85, 0x1c, 0x24]);
+        } else if frame > 0 {
             self.emit_alu_ri(5, PReg::Rsp, frame as i32);
         }
 
@@ -557,6 +591,32 @@ impl<'a> Emitter<'a> {
                 let patch = self.buf.len();
                 self.buf.extend_from_slice(&0i32.to_le_bytes());
                 self.block_fixups.push((patch, target));
+            }
+            MachInst::JumpTable { idx, default_bb, ref targets } => {
+                let p_idx = idx.as_phys();
+                // cmp p_idx, targets.len(); jae default_bb
+                self.emit_alu_ri(7, p_idx, targets.len() as i32);
+                self.buf.extend_from_slice(&[0x0f, 0x80 | Cond::Ae.cc_enc()]);
+                let def_patch = self.buf.len();
+                self.buf.extend_from_slice(&0i32.to_le_bytes());
+                self.block_fixups.push((def_patch, default_bb));
+                // lea r11, [rip + table_rel32]
+                self.buf.extend_from_slice(&[0x4c, 0x8d, 0x1d]);
+                let lea_patch = self.buf.len();
+                self.buf.extend_from_slice(&0i32.to_le_bytes());
+                self.jump_tables.push((lea_patch, targets.clone()));
+                // movsxd tmp, dword ptr [r11 + p_idx*4] (tmp is rax or rcx, distinct from p_idx)
+                let tmp = if p_idx != PReg::Rax { PReg::Rax } else { PReg::Rcx };
+                let t_enc = tmp.hw_enc();
+                let i_enc = p_idx.hw_enc();
+                self.rex_always(true, t_enc, i_enc, PReg::R11.hw_enc());
+                self.buf.push(0x63);
+                self.modrm(0, t_enc, 4);
+                // SIB: scale=2 (*4), index=i_enc&7, base=r11&7 (=3)
+                self.buf.push((2 << 6) | ((i_enc & 7) << 3) | 3);
+                // add r11, tmp; jmp r11
+                self.emit_alu_rr(0x01, PReg::R11, tmp);
+                self.buf.extend_from_slice(&[0x41, 0xff, 0xe3]);
             }
             MachInst::Ret { .. } => {
                 self.emit_epilogue();

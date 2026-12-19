@@ -97,8 +97,10 @@ impl PReg {
     pub const SCRATCH2: Self = Self::R10;
 
     /// Allocatable caller-saved GPRs for intra-block fastalloc (R11 reserved as scratch).
+    /// Ordered with non-fixed registers first so `rax`/`rdx` (`mul`/`div`) and `rcx` (shifts)
+    /// suffer minimal eviction spills.
     pub const ALLOCATABLE_TEMP: [Self; 8] =
-        [Self::Rax, Self::Rcx, Self::Rdx, Self::Rsi, Self::Rdi, Self::R8, Self::R9, Self::R10];
+        [Self::R8, Self::R9, Self::R10, Self::Rsi, Self::Rdi, Self::Rcx, Self::Rdx, Self::Rax];
 
     /// Register name for disassembly.
     pub const fn name(self) -> &'static str {
@@ -667,6 +669,16 @@ pub enum MachInst {
         /// Target block.
         target: BlockId,
     },
+    /// O(1) RIP-relative jump table dispatch: if `idx < targets.len()`, jumps to `targets[idx]`,
+    /// otherwise jumps to `default_bb`.
+    JumpTable {
+        /// Unsigned 0-based index register.
+        idx: Reg,
+        /// Default target if out of bounds.
+        default_bb: BlockId,
+        /// Dense table of target basic blocks.
+        targets: Vec<BlockId>,
+    },
     /// Return from function (optional return value in `val`).
     Ret {
         /// Optional return value.
@@ -794,6 +806,9 @@ impl MachInst {
                     f(r, RegRole::Def);
                 }
             }
+            Self::JumpTable { idx, .. } => {
+                f(*idx, RegRole::Use);
+            }
             Self::Ret { val } => {
                 if let Some(v) = *val {
                     f(v, RegRole::Use);
@@ -829,7 +844,8 @@ pub struct MachBlock {
     pub insts: Vec<MachInst>,
     /// Successor block IDs.
     pub succs: Vec<BlockId>,
-    /// Parallel phi-resolution moves to perform before jumping to each successor `(target, moves)`.
+    /// Parallel phi-resolution moves to perform before jumping to each successor `(target,
+    /// moves)`.
     pub edge_moves: Vec<(BlockId, Vec<EdgeMove>)>,
 }
 

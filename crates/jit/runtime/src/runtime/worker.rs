@@ -476,6 +476,7 @@ fn compile_out_of_process_job(
 #[cfg(feature = "llvm")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompilerTarget {
+    #[cfg_attr(feature = "synth", allow(dead_code))]
     Jit,
     JitObject,
     Aot,
@@ -821,6 +822,18 @@ fn compile_job(
     config: &RuntimeConfig,
     _helper: OutOfProcessHelper,
 ) -> WorkerResult {
+    if config.jit_mode == super::config::JitMode::OutOfProcess {
+        return WorkerResult {
+            key: job.key,
+            outcome: Err("out-of-process JIT requires the llvm feature on Unix".into()),
+            kind: job.kind,
+            sync_notifier: job.sync_notifier,
+            generation: job.generation,
+            compile_duration: Duration::ZERO,
+            timings: CompileTimings::default(),
+            transient: false,
+        };
+    }
     compile_synth_job(job, config)
 }
 

@@ -66,12 +66,29 @@ pub fn verify_allocation(func: &MachFunc) -> Result<(), String> {
                         target.0, b.id.0
                     ));
                 }
+                MachInst::JumpTable { default_bb, ref targets, .. } => {
+                    if !valid_blocks.contains(&default_bb) {
+                        return Err(format!(
+                            "jump table default to unknown block {} in block {} inst {i}",
+                            default_bb.0, b.id.0
+                        ));
+                    }
+                    for &t in targets {
+                        if !valid_blocks.contains(&t) {
+                            return Err(format!(
+                                "jump table target to unknown block {} in block {} inst {i}",
+                                t.0, b.id.0
+                            ));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    // 3. Check stack alignment invariant: frame_size + (used_callee_saved.len() * 8) must be 16-byte aligned.
+    // 3. Check stack alignment invariant: frame_size + (used_callee_saved.len() * 8) must be
+    //    16-byte aligned.
     let total = func.frame_size() as usize + func.used_callee_saved.len() * 8;
     if !total.is_multiple_of(16) {
         return Err(format!(
@@ -81,5 +98,58 @@ pub fn verify_allocation(func: &MachFunc) -> Result<(), String> {
         ));
     }
 
+    Ok(())
+}
+
+/// Symbolically translation-validates a lowered parallel-copy sequence.
+///
+/// Assigns a distinct symbolic token to every initial location, executes `insts`, and verifies
+/// that every `(dst, src)` in `copies` ends up holding `src`'s initial token.
+pub(crate) fn verify_parallel_copies(
+    copies: &[(crate::regalloc::Loc, crate::regalloc::Loc)],
+    insts: &[MachInst],
+) -> Result<(), String> {
+    use crate::regalloc::Loc;
+    use std::collections::HashMap;
+
+    let mut state: HashMap<Loc, usize> = HashMap::new();
+    let mut init: HashMap<Loc, usize> = HashMap::new();
+    let mut next_tok = 1usize;
+    for &(d, s) in copies {
+        for loc in [d, s] {
+            init.entry(loc).or_insert_with(|| {
+                let t = next_tok;
+                next_tok += 1;
+                state.insert(loc, t);
+                t
+            });
+        }
+    }
+    for inst in insts {
+        match *inst {
+            MachInst::MovRR { dst: Reg::Phys(d), src: Reg::Phys(s) } => {
+                let v = state.get(&Loc::Reg(s)).copied().unwrap_or(0);
+                state.insert(Loc::Reg(d), v);
+            }
+            MachInst::Reload { dst, slot } => {
+                let v = state.get(&Loc::Slot(slot)).copied().unwrap_or(0);
+                state.insert(Loc::Reg(dst), v);
+            }
+            MachInst::Spill { src, slot } => {
+                let v = state.get(&Loc::Reg(src)).copied().unwrap_or(0);
+                state.insert(Loc::Slot(slot), v);
+            }
+            _ => return Err(format!("unexpected inst in parallel copy: {inst:?}")),
+        }
+    }
+    for &(d, s) in copies {
+        let expected = init[&s];
+        let got = state.get(&d).copied().unwrap_or(0);
+        if got != expected {
+            return Err(format!(
+                "parallel copy mismatch for {d:?} <- {s:?}: expected token {expected}, got {got}"
+            ));
+        }
+    }
     Ok(())
 }

@@ -3,13 +3,15 @@
 //! Combines:
 //! - **JitSynth** (Van Geffen et al., CAV 2020): per-instruction mini-compilers verified and
 //!   synthesized against executable source & target semantics under a state refinement relation.
-//! - **VeriISLE / Crocus** (Chris Fallin et al., ASPLOS 2024, WAW 2025): modular verification
-//!   of instruction-selection and rewrite rules using denotational bitvector semantics.
+//! - **VeriISLE / Crocus** (Chris Fallin et al., ASPLOS 2024, WAW 2025): modular verification of
+//!   instruction-selection and rewrite rules using denotational bitvector semantics.
 
-use crate::ir::{IrType, Op, ValueId};
-use crate::isle::{emit_bitnot, emit_bswap, emit_clz, emit_iadd, emit_isub};
-use crate::mach::{Cond, MachInst, Reg, VReg};
-use crate::semantics::{Bv, X64State, eval_ir_op, eval_mach_seq};
+use crate::{
+    ir::{IrType, Op, ValueId},
+    isle::{emit_bitnot, emit_bswap, emit_clz, emit_iadd, emit_isub},
+    mach::{Cond, MachInst, Reg, VReg},
+    semantics::{Bv, X64State, eval_ir_op, eval_mach_seq},
+};
 use ruint::aliases::U256;
 
 /// Result of verifying a single lowering or rewrite rule.

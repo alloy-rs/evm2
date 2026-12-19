@@ -2,17 +2,19 @@
 //!
 //! Directly inspired by Chris Fallin's Cranelift aegraph optimizer
 //! (<https://cfallin.org/blog/2026/04/09/aegraph/>):
-//! - Linear-time SimplifyCFG: merges single-predecessor unconditional `Br` chains (critical
-//!   for `evm2-jit-codegen`, which emits one basic block per EVM opcode!).
+//! - Linear-time SimplifyCFG: merges single-predecessor unconditional `Br` chains (critical for
+//!   `evm2-jit-codegen`, which emits one basic block per EVM opcode!).
 //! - Single-pass scoped hash-consing (GVN) over pure SSA operations.
 //! - Constant folding via executable denotational semantics (`semantics::eval_ir_op`).
 //! - Verified ISLE-style algebraic rewrite rules (including `Iadd` constant reassociation and
 //!   `Icmp(NotEqual, Zext(b: i1), 0) -> b`).
-//! - Local store-to-load forwarding (for both stack slots and same-pointer `Store -> Load`),
-//!   dead `StackStore` elimination, and dead pure/load instruction elimination (DCE).
+//! - Local store-to-load forwarding (for both stack slots and same-pointer `Store -> Load`), dead
+//!   `StackStore` elimination, and dead pure/load instruction elimination (DCE).
 
-use crate::ir::{BlockId, Function, InstId, IrType, Op, StackSlotId, ValueId};
-use crate::semantics::{Bv, eval_ir_op, width_mask};
+use crate::{
+    ir::{BlockId, Function, InstId, IrType, Op, StackSlotId, ValueId},
+    semantics::{Bv, eval_ir_op, width_mask},
+};
 use evm2_jit_backend::IntCC;
 use ruint::aliases::U256;
 use std::collections::HashMap;
@@ -130,6 +132,94 @@ fn simplify_cfg(func: &mut Function) -> usize {
     merged
 }
 
+fn compute_rpo(func: &Function) -> Vec<BlockId> {
+    let n = func.blocks.len();
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(func.block_order.len());
+
+    if let Some(&entry) = func.block_order.first() {
+        let mut stack: Vec<(BlockId, bool)> = vec![(entry, false)];
+        while let Some((bb, expanded)) = stack.pop() {
+            if expanded {
+                postorder.push(bb);
+                continue;
+            }
+            if visited[bb.0 as usize] {
+                continue;
+            }
+            visited[bb.0 as usize] = true;
+            stack.push((bb, true));
+            if let Some(&last_id) = func.blocks[bb.0 as usize].insts.last() {
+                match &func.insts[last_id.0 as usize].op {
+                    Op::Br(t) => {
+                        if !visited[t.0 as usize] {
+                            stack.push((*t, false));
+                        }
+                    }
+                    Op::BrIf { then_bb, else_bb, .. } => {
+                        if !visited[else_bb.0 as usize] {
+                            stack.push((*else_bb, false));
+                        }
+                        if !visited[then_bb.0 as usize] {
+                            stack.push((*then_bb, false));
+                        }
+                    }
+                    Op::Switch { default_bb, targets, .. } => {
+                        if !visited[default_bb.0 as usize] {
+                            stack.push((*default_bb, false));
+                        }
+                        for &(_, t) in targets.iter().rev() {
+                            if !visited[t.0 as usize] {
+                                stack.push((t, false));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    postorder.reverse();
+    // Append any unreachable blocks still present in block_order.
+    for &bb in &func.block_order {
+        if !visited[bb.0 as usize] {
+            visited[bb.0 as usize] = true;
+            postorder.push(bb);
+        }
+    }
+    postorder
+}
+
+fn decompose_ptr(func: &Function, consts: &[Option<Bv>], mut ptr: ValueId) -> (ValueId, i64) {
+    let mut total_off = 0i64;
+    for _ in 0..8 {
+        let def_id = func.value_def[ptr.0 as usize];
+        if let Op::Gep { ptr: base, index, scale } = func.insts[def_id.0 as usize].op
+            && let Some(c) = consts[index.0 as usize]
+        {
+            let delta = (c.limbs()[0] as i64).wrapping_mul(scale as i64);
+            total_off = total_off.wrapping_add(delta);
+            ptr = base;
+        } else {
+            break;
+        }
+    }
+    (ptr, total_off)
+}
+
+#[inline]
+fn may_alias(b1: ValueId, o1: i64, sz1: i128, b2: ValueId, o2: i64, sz2: i128) -> bool {
+    if b1 != b2 {
+        return true;
+    }
+    let s1 = o1 as i128;
+    let e1 = s1 + sz1.max(1);
+    let s2 = o2 as i128;
+    let e2 = s2 + sz2.max(1);
+    s1 < e2 && s2 < e1
+}
+
 /// Runs SimplifyCFG + the linear-time acyclic e-graph optimizer on `func`.
 pub fn optimize_function(func: &mut Function) -> AegraphStats {
     let mut stats = AegraphStats { blocks_merged: simplify_cfg(func), ..Default::default() };
@@ -162,15 +252,16 @@ pub fn optimize_function(func: &mut Function) -> AegraphStats {
         root
     };
 
+    let visit_order = compute_rpo(func);
     let mut gvn: HashMap<GvnKey, ValueId> = HashMap::with_capacity(128);
     let mut slot_vals: HashMap<StackSlotId, ValueId> = HashMap::new();
     let mut last_slot_store: HashMap<StackSlotId, InstId> = HashMap::new();
-    for bb_idx in 0..func.block_order.len() {
-        let bb = func.block_order[bb_idx];
+    for bb in visit_order {
         gvn.clear();
         slot_vals.clear();
         last_slot_store.clear();
-        let mut last_mem_store: Option<(ValueId, IrType, ValueId)> = None;
+        let mut mem_vals: HashMap<(ValueId, i64, IrType), ValueId> = HashMap::new();
+        let mut mem_last_store: HashMap<(ValueId, i64, IrType), InstId> = HashMap::new();
 
         let inst_ids: Vec<InstId> = func.blocks[bb.0 as usize].insts.clone();
         for inst_id in inst_ids {
@@ -187,11 +278,25 @@ pub fn optimize_function(func: &mut Function) -> AegraphStats {
             match &op {
                 Op::StackStore(slot, val) => {
                     if !escaped_slots[slot.0 as usize] {
+                        if slot_vals
+                            .get(slot)
+                            .is_some_and(|&prev| resolve(&mut canon, prev) == *val)
+                        {
+                            // Redundant store of the exact value already in this non-escaped slot.
+                            func.insts[inst_id.0 as usize].op = Op::Nop;
+                            stats.dce_removed += 1;
+                            continue;
+                        }
                         if let Some(prev_store_inst) = last_slot_store.insert(*slot, inst_id) {
                             func.insts[prev_store_inst.0 as usize].op = Op::Nop;
                             stats.dce_removed += 1;
                         }
                         slot_vals.insert(*slot, *val);
+                    } else {
+                        // Writing directly to an address-taken stack slot may alias any
+                        // prior pointer Load/Store in this block.
+                        mem_vals.clear();
+                        mem_last_store.clear();
                     }
                     func.insts[inst_id.0 as usize].op = op;
                     continue;
@@ -208,6 +313,9 @@ pub fn optimize_function(func: &mut Function) -> AegraphStats {
                             stats.stack_forwarded += 1;
                             continue;
                         }
+                        if let Some(res) = result {
+                            slot_vals.insert(*slot, res);
+                        }
                         last_slot_store.remove(slot);
                     }
                     func.insts[inst_id.0 as usize].op = op;
@@ -215,28 +323,50 @@ pub fn optimize_function(func: &mut Function) -> AegraphStats {
                 }
                 Op::Store { val, ptr, .. } => {
                     let val_ty = func.value_type(*val);
-                    last_mem_store = Some((*ptr, val_ty, *val));
+                    let (base, off) = decompose_ptr(func, &consts, *ptr);
+                    let key = (base, off, val_ty);
+                    if let Some(&prev_store_inst) = mem_last_store.get(&key) {
+                        func.insts[prev_store_inst.0 as usize].op = Op::Nop;
+                        stats.dce_removed += 1;
+                    }
+                    let sz = val_ty.byte_size() as i128;
+                    mem_vals.retain(|&(b2, o2, t2), _| {
+                        !may_alias(base, off, sz, b2, o2, t2.byte_size() as i128)
+                    });
+                    mem_last_store.retain(|&(b2, o2, t2), _| {
+                        !may_alias(base, off, sz, b2, o2, t2.byte_size() as i128)
+                    });
+                    mem_vals.insert(key, *val);
+                    mem_last_store.insert(key, inst_id);
                     func.insts[inst_id.0 as usize].op = op;
                     continue;
                 }
                 Op::Load { ptr, .. } => {
-                    if let Some((s_ptr, s_ty, s_val)) = last_mem_store
-                        && s_ptr == *ptr
-                        && s_ty == ty
+                    let (base, off) = decompose_ptr(func, &consts, *ptr);
+                    let key = (base, off, ty);
+                    if let Some(&prev_val) = mem_vals.get(&key)
                         && let Some(res) = result
                     {
-                        let s_val = resolve(&mut canon, s_val);
-                        canon[res.0 as usize] = s_val;
-                        consts[res.0 as usize] = consts[s_val.0 as usize];
+                        let prev_val = resolve(&mut canon, prev_val);
+                        canon[res.0 as usize] = prev_val;
+                        consts[res.0 as usize] = consts[prev_val.0 as usize];
                         func.insts[inst_id.0 as usize].op = Op::Nop;
                         stats.stack_forwarded += 1;
                         continue;
+                    }
+                    let sz = ty.byte_size() as i128;
+                    mem_last_store.retain(|&(b2, o2, t2), _| {
+                        !may_alias(base, off, sz, b2, o2, t2.byte_size() as i128)
+                    });
+                    if let Some(res) = result {
+                        mem_vals.insert(key, res);
                     }
                     func.insts[inst_id.0 as usize].op = op;
                     continue;
                 }
                 Op::Call { .. } | Op::Memcpy { .. } => {
-                    last_mem_store = None;
+                    mem_vals.clear();
+                    mem_last_store.clear();
                     func.insts[inst_id.0 as usize].op = op;
                     continue;
                 }
@@ -326,8 +456,10 @@ pub fn optimize_function(func: &mut Function) -> AegraphStats {
         }
     }
 
+    // Re-resolve ALL live instruction uses (not only Phis) so any block visited before a
+    // dominating definition (e.g. unreachable or non-RPO layout) never retains an erased ValueId.
     for inst in &mut func.insts {
-        if matches!(inst.op, Op::Phi(_)) {
+        if !matches!(inst.op, Op::Nop) {
             inst.op.map_uses(|v| resolve(&mut canon, v));
         }
     }

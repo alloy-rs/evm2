@@ -1,8 +1,10 @@
 //! Linear-time `regalloc2::fastalloc`-inspired register allocator with callee-saved pinning,
 //! dead-last-use register reclamation, and zero-instruction move coalescing.
 
-use crate::ir::BlockId;
-use crate::mach::{EdgeMove, MachBlock, MachFunc, MachInst, PReg, Reg, RegRole, VReg};
+use crate::{
+    ir::BlockId,
+    mach::{EdgeMove, MachBlock, MachFunc, MachInst, PReg, Reg, RegRole, VReg},
+};
 use std::collections::HashMap;
 
 /// Home location for a virtual register across blocks/calls.
@@ -32,19 +34,39 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
     let mut cross_block = vec![false; num_vregs];
     let mut is_phi_vreg = vec![false; num_vregs];
 
+    // Detect loop blocks via back-edges in block layout order so hot loop values
+    // get priority for the 5 callee-saved registers over cold entry/exit values.
+    let mut block_pos: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
+    for (pos, b) in func.blocks.iter().enumerate() {
+        block_pos.insert(b.id, pos);
+    }
+    let mut block_weight = vec![1u32; func.blocks.len()];
+    for (pos, b) in func.blocks.iter().enumerate() {
+        for &s in &b.succs {
+            if let Some(&spos) = block_pos.get(&s)
+                && spos <= pos
+            {
+                for w in &mut block_weight[spos..=pos] {
+                    *w = (*w).saturating_add(16);
+                }
+            }
+        }
+    }
+
     for &pv in &func.param_vregs {
         if let Some(entry) = func.blocks.first() {
             def_block[pv.0 as usize] = Some(entry.id);
         }
-        use_counts[pv.0 as usize] += 10;
+        use_counts[pv.0 as usize] += 1;
     }
 
-    for b in &func.blocks {
+    for (b_pos, b) in func.blocks.iter().enumerate() {
+        let w = block_weight[b_pos];
         for inst in &b.insts {
             inst.visit_regs(|r, role| {
                 if let Reg::Virt(v) = r {
                     let idx = v.0 as usize;
-                    use_counts[idx] = use_counts[idx].saturating_add(1);
+                    use_counts[idx] = use_counts[idx].saturating_add(w);
                     match role {
                         RegRole::Def => {
                             if def_block[idx].is_none() {
@@ -101,10 +123,16 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
         }
     }
 
+    // Reserve permanent spill slots for cross-block values (plus 1 optional scratch slot
+    // for parallel-copy cycle breaking); intra-block temps reuse slots starting above them.
+    let mut scratch_slot: Option<u32> = None;
+    let cross_block_spills = next_spill + 1; // reserve slot `next_spill` if cycle-breaking needs it
+    let mut max_spill = next_spill;
     let mut next_trampoline_id = func.blocks.iter().map(|b| b.id.0).max().map_or(0, |m| m + 1);
     let mut extra_blocks: Vec<MachBlock> = Vec::new();
 
     for b_idx in 0..func.blocks.len() {
+        let mut block_spill = cross_block_spills;
         let is_entry = b_idx == 0;
         let orig = std::mem::take(&mut func.blocks[b_idx].insts);
         let edge_moves = std::mem::take(&mut func.blocks[b_idx].edge_moves);
@@ -132,10 +160,34 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
                     param_copies.push((dst, src));
                 }
             }
-            emit_parallel_copies(&param_copies, &mut out);
+            emit_parallel_copies(&param_copies, &mut next_spill, &mut scratch_slot, &mut out);
+            // SysV AMD64 stack-passed arguments (7th+): [rbp + 16 + (i - 6) * 8].
+            for (i, &pv) in func.param_vregs.iter().enumerate().skip(PReg::SYSV_ARGS.len()) {
+                let disp = 16 + ((i - PReg::SYSV_ARGS.len()) as i32) * 8;
+                let dst = home_to_loc(homes[pv.0 as usize]);
+                match dst {
+                    Loc::Reg(p) => {
+                        out.push(MachInst::Load {
+                            dst: Reg::Phys(p),
+                            base: Reg::Phys(PReg::Rbp),
+                            disp,
+                            width: crate::mach::MemWidth::B8,
+                        });
+                    }
+                    Loc::Slot(s) => {
+                        out.push(MachInst::Load {
+                            dst: Reg::Phys(PReg::SCRATCH),
+                            base: Reg::Phys(PReg::Rbp),
+                            disp,
+                            width: crate::mach::MemWidth::B8,
+                        });
+                        out.push(MachInst::Spill { src: PReg::SCRATCH, slot: s });
+                    }
+                }
+            }
         }
 
-        let mut cache = BlockCache::new(&mut homes, &mut next_spill, &cross_block, &last_use);
+        let mut cache = BlockCache::new(&mut homes, &mut block_spill, &cross_block, &last_use);
 
         for (inst_idx, inst) in orig.into_iter().enumerate() {
             cache.cur_inst = inst_idx;
@@ -152,7 +204,7 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
                         };
                         arg_copies.push((Loc::Reg(PReg::SYSV_ARGS[i]), src));
                     }
-                    emit_parallel_copies(&arg_copies, &mut out);
+                    emit_parallel_copies(&arg_copies, &mut next_spill, &mut scratch_slot, &mut out);
 
                     out.push(MachInst::CallAbs { addr, name, args: Vec::new(), ret: None });
 
@@ -188,7 +240,13 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
                 MachInst::Jmp { target } => {
                     cache.flush_cross_block(&mut out);
                     if let Some(moves) = edge_map.get(&target) {
-                        emit_edge_moves(moves, cache.homes, &mut out);
+                        emit_edge_moves(
+                            moves,
+                            cache.homes,
+                            &mut next_spill,
+                            &mut scratch_slot,
+                            &mut out,
+                        );
                     }
                     out.push(MachInst::Jmp { target });
                     cache.invalidate_all();
@@ -201,7 +259,13 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
                         let tramp_id = BlockId(next_trampoline_id);
                         next_trampoline_id += 1;
                         let mut tramp_insts = Vec::new();
-                        emit_edge_moves(moves, cache.homes, &mut tramp_insts);
+                        emit_edge_moves(
+                            moves,
+                            cache.homes,
+                            &mut next_spill,
+                            &mut scratch_slot,
+                            &mut tramp_insts,
+                        );
                         tramp_insts.push(MachInst::Jmp { target });
                         extra_blocks.push(MachBlock {
                             id: tramp_id,
@@ -215,6 +279,51 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
                         out.push(MachInst::Jcc { cond, target });
                     }
                 }
+                MachInst::JumpTable { idx, default_bb, targets } => {
+                    let p_idx = cache.ensure_in_reg(idx, &[], &mut out);
+                    cache.flush_cross_block(&mut out);
+                    let mut tramp_cache: HashMap<BlockId, BlockId> = HashMap::new();
+                    let mut resolve_target = |t: BlockId| -> BlockId {
+                        if let Some(&tr) = tramp_cache.get(&t) {
+                            return tr;
+                        }
+                        if let Some(moves) = edge_map.get(&t)
+                            && !moves.is_empty()
+                        {
+                            let tramp_id = BlockId(next_trampoline_id);
+                            next_trampoline_id += 1;
+                            let mut tramp_insts = Vec::new();
+                            emit_edge_moves(
+                                moves,
+                                cache.homes,
+                                &mut next_spill,
+                                &mut scratch_slot,
+                                &mut tramp_insts,
+                            );
+                            tramp_insts.push(MachInst::Jmp { target: t });
+                            extra_blocks.push(MachBlock {
+                                id: tramp_id,
+                                name: format!("tramp_{}_{}", func.blocks[b_idx].id.0, t.0),
+                                insts: tramp_insts,
+                                succs: vec![t],
+                                edge_moves: Vec::new(),
+                            });
+                            tramp_cache.insert(t, tramp_id);
+                            tramp_id
+                        } else {
+                            t
+                        }
+                    };
+                    let new_default = resolve_target(default_bb);
+                    let new_targets: Vec<BlockId> =
+                        targets.into_iter().map(resolve_target).collect();
+                    out.push(MachInst::JumpTable {
+                        idx: Reg::Phys(p_idx),
+                        default_bb: new_default,
+                        targets: new_targets,
+                    });
+                    cache.invalidate_all();
+                }
                 MachInst::Ud2 => {
                     out.push(MachInst::Ud2);
                     cache.invalidate_all();
@@ -225,10 +334,13 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
             }
         }
 
+        if block_spill > cross_block_spills {
+            max_spill = max_spill.max(block_spill);
+        }
         func.blocks[b_idx].insts = out;
     }
 
-    func.num_spill_slots = next_spill;
+    func.num_spill_slots = max_spill.max(next_spill);
     func.used_callee_saved = used_callee_saved;
     func.blocks.extend(extra_blocks);
 
@@ -236,7 +348,7 @@ pub fn allocate_registers(func: &mut MachFunc) -> AllocInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Loc {
+pub(crate) enum Loc {
     Reg(PReg),
     Slot(u32),
 }
@@ -250,15 +362,27 @@ const fn home_to_loc(h: Home) -> Loc {
     }
 }
 
-fn emit_edge_moves(moves: &[EdgeMove], homes: &[Home], out: &mut Vec<MachInst>) {
+fn emit_edge_moves(
+    moves: &[EdgeMove],
+    homes: &[Home],
+    next_spill: &mut u32,
+    scratch_slot: &mut Option<u32>,
+    out: &mut Vec<MachInst>,
+) {
     let copies: Vec<(Loc, Loc)> = moves
         .iter()
         .map(|m| (home_to_loc(homes[m.dst.0 as usize]), home_to_loc(homes[m.src.0 as usize])))
         .collect();
-    emit_parallel_copies(&copies, out);
+    emit_parallel_copies(&copies, next_spill, scratch_slot, out);
 }
 
-fn emit_parallel_copies(copies: &[(Loc, Loc)], out: &mut Vec<MachInst>) {
+pub(crate) fn emit_parallel_copies(
+    copies: &[(Loc, Loc)],
+    next_spill: &mut u32,
+    scratch_slot: &mut Option<u32>,
+    out: &mut Vec<MachInst>,
+) {
+    let start_len = out.len();
     let mut pending: Vec<(Loc, Loc)> = copies.iter().copied().filter(|(d, s)| d != s).collect();
 
     while !pending.is_empty() {
@@ -267,14 +391,32 @@ fn emit_parallel_copies(copies: &[(Loc, Loc)], out: &mut Vec<MachInst>) {
             emit_single_copy(dst, src, out);
         } else {
             let (_dst, src) = pending[0];
-            emit_single_copy(Loc::Reg(PReg::SCRATCH), src, out);
+            // If any remaining copy is Slot->Slot (which uses PReg::SCRATCH as a temp),
+            // break the cycle using a dedicated scratch spill slot so r11 is never clobbered.
+            let has_slot_to_slot =
+                pending.iter().any(|(d, s)| matches!((d, s), (Loc::Slot(_), Loc::Slot(_))));
+            let tmp = if has_slot_to_slot {
+                let s = *scratch_slot.get_or_insert_with(|| {
+                    let id = *next_spill;
+                    *next_spill += 1;
+                    id
+                });
+                Loc::Slot(s)
+            } else {
+                Loc::Reg(PReg::SCRATCH)
+            };
+            emit_single_copy(tmp, src, out);
             for (_, s) in &mut pending {
                 if *s == src {
-                    *s = Loc::Reg(PReg::SCRATCH);
+                    *s = tmp;
                 }
             }
         }
     }
+    debug_assert!(
+        crate::regalloc_checker::verify_parallel_copies(copies, &out[start_len..]).is_ok(),
+        "parallel copy translation validation failed"
+    );
 }
 
 fn emit_single_copy(dst: Loc, src: Loc, out: &mut Vec<MachInst>) {
@@ -665,6 +807,7 @@ fn rewrite_inst_regs(inst: &mut MachInst, mut f: impl FnMut(Reg) -> Reg) {
         | MachInst::Jmp { .. }
         | MachInst::Jcc { .. }
         | MachInst::Ud2 => {}
+        MachInst::JumpTable { idx, .. } => *idx = f(*idx),
         MachInst::MovImm64 { dst, .. }
         | MachInst::StackSlotAddr { dst, .. }
         | MachInst::DataAddr { dst, .. }

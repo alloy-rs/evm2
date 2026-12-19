@@ -59,16 +59,19 @@ struct ResidentMeta {
     last_hit_at: Instant,
 }
 
-/// Returns the total bytes of JIT-allocated memory via the memory plugin.
+/// Returns the total bytes of JIT-allocated memory across enabled JIT backends.
 fn jit_total_bytes() -> usize {
+    let mut total = 0usize;
     #[cfg(feature = "llvm")]
     {
-        jit_memory_usage().map(|u| u.total_bytes()).unwrap_or(0)
+        total += jit_memory_usage().map(|u| u.total_bytes()).unwrap_or(0);
     }
-    #[cfg(not(feature = "llvm"))]
+    #[cfg(feature = "synth")]
     {
-        0
+        let (code, data) = evm2_jit_synth::jit_mem::jit_memory_usage();
+        total += code + data;
     }
+    total
 }
 
 #[cfg(feature = "llvm")]

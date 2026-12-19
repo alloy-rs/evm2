@@ -4,8 +4,10 @@
 //! and JitSynth's per-instruction mini-compilers: each IR operator is lowered by a
 //! self-contained, verified mini-compiler rule operating on virtual 64-bit limbs.
 
-use crate::ir::{BlockId, Function, IrType, Module, Op, ValueId};
-use crate::mach::{Cond, EdgeMove, MachBlock, MachFunc, MachInst, MemWidth, PReg, Reg, VReg};
+use crate::{
+    ir::{BlockId, Function, IrType, Module, Op, ValueId},
+    mach::{Cond, EdgeMove, MachBlock, MachFunc, MachInst, MemWidth, PReg, Reg, VReg},
+};
 use evm2_jit_backend::IntCC;
 use ruint::aliases::U256;
 
@@ -79,6 +81,10 @@ struct LowerCx<'a> {
     wide_div_scratch: Option<i32>,
     /// Lowered machine blocks.
     blocks: Vec<MachBlock>,
+    /// Extra helper blocks created during lowering (e.g. sparse switch binary search).
+    extra_blocks: Vec<MachBlock>,
+    /// Next fresh BlockId for helper blocks.
+    next_block_id: u32,
 }
 
 impl<'a> LowerCx<'a> {
@@ -223,6 +229,8 @@ impl<'a> LowerCx<'a> {
             ir_stack_bytes,
             wide_div_scratch: None,
             blocks: Vec::with_capacity(func.block_order.len()),
+            extra_blocks: Vec::new(),
+            next_block_id: func.blocks.len() as u32,
         }
     }
 
@@ -285,6 +293,8 @@ impl<'a> LowerCx<'a> {
 
         for &bb in &self.func.block_order {
             let bdata = &self.func.blocks[bb.0 as usize];
+            let mut cur_id = bb;
+            let mut cur_name = bdata.name.clone();
             let mut out = Vec::with_capacity(bdata.insts.len() * 2);
             let mut succs = Vec::new();
             let mut terminated = false;
@@ -297,10 +307,105 @@ impl<'a> LowerCx<'a> {
                 if terminated {
                     break;
                 }
+                // Fast-path i256 multiply when high limbs of `a` are zero (common in EVM!).
+                if let Op::Imul(a, b) = inst.op
+                    && inst.ty == IrType::Int(256)
+                    && !self.val_consts[b.0 as usize].is_some_and(|c| c.is_power_of_two())
+                    && let Some(res) = inst.result
+                {
+                    let slow_id = BlockId(self.next_block_id);
+                    self.next_block_id += 1;
+                    let join_id = BlockId(self.next_block_id);
+                    self.next_block_id += 1;
+                    let as_ = self.vregs(a);
+                    let bs = self.vregs(b);
+                    let dsts = self.vregs(res);
+                    // Fast path: dsts[0..4] = a[0] * b[0..4] (3 mul + 1 imul).
+                    out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: as_[0] });
+                    out.push(MachInst::MulR { src: bs[0] });
+                    out.push(MachInst::MovRR { dst: dsts[0], src: Reg::Phys(PReg::Rax) });
+                    out.push(MachInst::MovRR { dst: dsts[1], src: Reg::Phys(PReg::Rdx) });
+                    let lo1 = self.fresh_vreg();
+                    out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: as_[0] });
+                    out.push(MachInst::MulR { src: bs[1] });
+                    out.push(MachInst::MovRR { dst: lo1, src: Reg::Phys(PReg::Rax) });
+                    out.push(MachInst::MovRR { dst: dsts[2], src: Reg::Phys(PReg::Rdx) });
+                    out.push(MachInst::AddRR { dst: dsts[1], src: lo1 });
+                    out.push(MachInst::AdcRI { dst: dsts[2], imm: 0 });
+                    let lo2 = self.fresh_vreg();
+                    out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: as_[0] });
+                    out.push(MachInst::MulR { src: bs[2] });
+                    out.push(MachInst::MovRR { dst: lo2, src: Reg::Phys(PReg::Rax) });
+                    out.push(MachInst::MovRR { dst: dsts[3], src: Reg::Phys(PReg::Rdx) });
+                    out.push(MachInst::AddRR { dst: dsts[2], src: lo2 });
+                    out.push(MachInst::AdcRI { dst: dsts[3], imm: 0 });
+                    let p3 = self.fresh_vreg();
+                    out.push(MachInst::MovRR { dst: p3, src: as_[0] });
+                    out.push(MachInst::ImulRR { dst: p3, src: bs[3] });
+                    out.push(MachInst::AddRR { dst: dsts[3], src: p3 });
+                    // If (a[1] | a[2] | a[3]) == 0, we are already done!
+                    let hi_a = self.fresh_vreg();
+                    out.push(MachInst::MovRR { dst: hi_a, src: as_[1] });
+                    out.push(MachInst::OrRR { dst: hi_a, src: as_[2] });
+                    out.push(MachInst::OrRR { dst: hi_a, src: as_[3] });
+                    out.push(MachInst::TestRR { lhs: hi_a, rhs: hi_a });
+                    out.push(MachInst::Jcc { cond: Cond::E, target: join_id });
+                    out.push(MachInst::Jmp { target: slow_id });
+                    self.blocks.push(MachBlock {
+                        id: cur_id,
+                        name: cur_name,
+                        insts: out,
+                        succs: vec![join_id, slow_id],
+                        edge_moves: Vec::new(),
+                    });
+                    // Slow path: add remaining 6 cross-products (a[1]*b[0..3], a[2]*b[0..2],
+                    // a[3]*b[0]).
+                    let mut slow_out = Vec::with_capacity(32);
+                    for (i, j) in [(1usize, 0usize), (1, 1), (2, 0)] {
+                        let k = i + j;
+                        let lo = self.fresh_vreg();
+                        let hi = self.fresh_vreg();
+                        slow_out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: as_[i] });
+                        slow_out.push(MachInst::MulR { src: bs[j] });
+                        slow_out.push(MachInst::MovRR { dst: lo, src: Reg::Phys(PReg::Rax) });
+                        slow_out.push(MachInst::MovRR { dst: hi, src: Reg::Phys(PReg::Rdx) });
+                        slow_out.push(MachInst::AddRR { dst: dsts[k], src: lo });
+                        slow_out.push(MachInst::AdcRR { dst: dsts[k + 1], src: hi });
+                        if k + 2 < 4 {
+                            slow_out.push(MachInst::AdcRI { dst: dsts[k + 2], imm: 0 });
+                        }
+                    }
+                    for (i, j) in [(1usize, 2usize), (2, 1), (3, 0)] {
+                        let prod = self.fresh_vreg();
+                        slow_out.push(MachInst::MovRR { dst: prod, src: as_[i] });
+                        slow_out.push(MachInst::ImulRR { dst: prod, src: bs[j] });
+                        slow_out.push(MachInst::AddRR { dst: dsts[3], src: prod });
+                    }
+                    slow_out.push(MachInst::Jmp { target: join_id });
+                    self.extra_blocks.push(MachBlock {
+                        id: slow_id,
+                        name: format!("mul256_slow_{}", slow_id.0),
+                        insts: slow_out,
+                        succs: vec![join_id],
+                        edge_moves: Vec::new(),
+                    });
+                    cur_id = join_id;
+                    cur_name = format!("mul256_join_{}", join_id.0);
+                    out = Vec::new();
+                    succs = Vec::new();
+                    continue;
+                }
                 if inst.op.is_terminator() {
                     terminated = true;
                 }
-                self.lower_inst(&inst.op, inst.ty, inst.result, &mut out, &mut succs);
+                self.lower_inst(
+                    &inst.op,
+                    inst.ty,
+                    inst.result,
+                    &pred_moves[bb.0 as usize],
+                    &mut out,
+                    &mut succs,
+                );
             }
 
             if !terminated {
@@ -308,8 +413,8 @@ impl<'a> LowerCx<'a> {
             }
 
             self.blocks.push(MachBlock {
-                id: bb,
-                name: bdata.name.clone(),
+                id: cur_id,
+                name: cur_name,
                 insts: out,
                 succs,
                 edge_moves: std::mem::take(&mut pred_moves[bb.0 as usize]),
@@ -322,6 +427,7 @@ impl<'a> LowerCx<'a> {
         op: &Op,
         ty: IrType,
         result: Option<ValueId>,
+        edge_moves: &[(BlockId, Vec<EdgeMove>)],
         out: &mut Vec<MachInst>,
         succs: &mut Vec<BlockId>,
     ) {
@@ -504,6 +610,8 @@ impl<'a> LowerCx<'a> {
                     self.emit_wide_div_helper(
                         synth_udiv256 as *const () as usize,
                         "synth_udiv256",
+                        w,
+                        false,
                         *a,
                         *b,
                         res,
@@ -546,6 +654,8 @@ impl<'a> LowerCx<'a> {
                     self.emit_wide_div_helper(
                         synth_urem256 as *const () as usize,
                         "synth_urem256",
+                        w,
+                        false,
                         *a,
                         *b,
                         res,
@@ -563,6 +673,23 @@ impl<'a> LowerCx<'a> {
                     let sb = self.fresh_vreg();
                     self.emit_sext_to_64(w, ar, sa, out);
                     self.emit_sext_to_64(w, br, sb, out);
+                    if w == 64 {
+                        // Guard i64::MIN / -1 (which traps with SIGFPE on x86-64 IDIV):
+                        // replace divisor with 1 -> i64::MIN / 1 == i64::MIN.
+                        let min_r = self.fresh_vreg();
+                        let is_min = self.fresh_vreg();
+                        let is_neg1 = self.fresh_vreg();
+                        let one_r = self.fresh_vreg();
+                        out.push(MachInst::MovImm64 { dst: min_r, imm: i64::MIN as u64 });
+                        out.push(MachInst::CmpRR { lhs: sa, rhs: min_r });
+                        out.push(MachInst::Setcc { cond: Cond::E, dst: is_min });
+                        out.push(MachInst::CmpRI { lhs: sb, imm: -1 });
+                        out.push(MachInst::Setcc { cond: Cond::E, dst: is_neg1 });
+                        out.push(MachInst::AndRR { dst: is_min, src: is_neg1 });
+                        out.push(MachInst::MovImm64 { dst: one_r, imm: 1 });
+                        out.push(MachInst::TestRR { lhs: is_min, rhs: is_min });
+                        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: sb, src: one_r });
+                    }
                     out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: sa });
                     out.push(MachInst::Cqo);
                     out.push(MachInst::IdivR { src: sb });
@@ -572,6 +699,8 @@ impl<'a> LowerCx<'a> {
                     self.emit_wide_div_helper(
                         synth_sdiv256 as *const () as usize,
                         "synth_sdiv256",
+                        w,
+                        true,
                         *a,
                         *b,
                         res,
@@ -589,6 +718,23 @@ impl<'a> LowerCx<'a> {
                     let sb = self.fresh_vreg();
                     self.emit_sext_to_64(w, ar, sa, out);
                     self.emit_sext_to_64(w, br, sb, out);
+                    if w == 64 {
+                        // Guard i64::MIN % -1 (which traps with SIGFPE on x86-64 IDIV):
+                        // replace divisor with 1 -> i64::MIN % 1 == 0.
+                        let min_r = self.fresh_vreg();
+                        let is_min = self.fresh_vreg();
+                        let is_neg1 = self.fresh_vreg();
+                        let one_r = self.fresh_vreg();
+                        out.push(MachInst::MovImm64 { dst: min_r, imm: i64::MIN as u64 });
+                        out.push(MachInst::CmpRR { lhs: sa, rhs: min_r });
+                        out.push(MachInst::Setcc { cond: Cond::E, dst: is_min });
+                        out.push(MachInst::CmpRI { lhs: sb, imm: -1 });
+                        out.push(MachInst::Setcc { cond: Cond::E, dst: is_neg1 });
+                        out.push(MachInst::AndRR { dst: is_min, src: is_neg1 });
+                        out.push(MachInst::MovImm64 { dst: one_r, imm: 1 });
+                        out.push(MachInst::TestRR { lhs: is_min, rhs: is_min });
+                        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: sb, src: one_r });
+                    }
                     out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: sa });
                     out.push(MachInst::Cqo);
                     out.push(MachInst::IdivR { src: sb });
@@ -598,6 +744,8 @@ impl<'a> LowerCx<'a> {
                     self.emit_wide_div_helper(
                         synth_srem256 as *const () as usize,
                         "synth_srem256",
+                        w,
+                        true,
                         *a,
                         *b,
                         res,
@@ -623,13 +771,43 @@ impl<'a> LowerCx<'a> {
                         out.push(MachInst::Cmovcc { cond: Cond::A, dst: dsts[0], src: max_r });
                     }
                 } else {
-                    emit_iadd(w, &dsts, &as_, &bs, out);
-                    // CF is set iff 256-bit unsigned addition overflowed!
-                    let max_r = self.fresh_vreg();
-                    out.push(MachInst::MovImm64 { dst: max_r, imm: u64::MAX });
                     let n = ty.num_limbs();
-                    for k in 0..n {
-                        out.push(MachInst::Cmovcc { cond: Cond::B, dst: dsts[k], src: max_r });
+                    if w.is_multiple_of(64) {
+                        emit_iadd(w, &dsts, &as_, &bs, out);
+                        // CF is set iff the w-bit unsigned addition overflowed.
+                        let max_r = self.fresh_vreg();
+                        out.push(MachInst::MovImm64 { dst: max_r, imm: u64::MAX });
+                        for k in 0..n {
+                            out.push(MachInst::Cmovcc { cond: Cond::B, dst: dsts[k], src: max_r });
+                        }
+                    } else {
+                        // Non-multiple-of-64 wide width (e.g. i160): sum limbs without masking top
+                        // limb yet. Since a[n-1], b[n-1] <= top_mask < 2^63, dsts[n-1] never wraps
+                        // 64 bits and overflow occurred iff dsts[n-1] > top_mask.
+                        out.push(MachInst::MovRR { dst: dsts[0], src: as_[0] });
+                        out.push(MachInst::AddRR { dst: dsts[0], src: bs[0] });
+                        for k in 1..n {
+                            out.push(MachInst::MovRR { dst: dsts[k], src: as_[k] });
+                            out.push(MachInst::AdcRR { dst: dsts[k], src: bs[k] });
+                        }
+                        let top_mask = (1u64 << (w % 64)) - 1;
+                        let top_max = self.fresh_vreg();
+                        let full_max = self.fresh_vreg();
+                        out.push(MachInst::MovImm64 { dst: top_max, imm: top_mask });
+                        out.push(MachInst::MovImm64 { dst: full_max, imm: u64::MAX });
+                        out.push(MachInst::CmpRR { lhs: dsts[n - 1], rhs: top_max });
+                        for k in 0..(n - 1) {
+                            out.push(MachInst::Cmovcc {
+                                cond: Cond::A,
+                                dst: dsts[k],
+                                src: full_max,
+                            });
+                        }
+                        out.push(MachInst::Cmovcc {
+                            cond: Cond::A,
+                            dst: dsts[n - 1],
+                            src: top_max,
+                        });
                     }
                 }
             }
@@ -996,23 +1174,7 @@ impl<'a> LowerCx<'a> {
             }
             Op::Switch { index, default_bb, targets } => {
                 let idx_r = self.vreg(*index);
-                for &(case_val, target) in targets {
-                    if let Ok(imm32) = i32::try_from(case_val as i64) {
-                        out.push(MachInst::CmpRI { lhs: idx_r, imm: imm32 });
-                    } else {
-                        let tmp = self.fresh_vreg();
-                        out.push(MachInst::MovImm64 { dst: tmp, imm: case_val });
-                        out.push(MachInst::CmpRR { lhs: idx_r, rhs: tmp });
-                    }
-                    out.push(MachInst::Jcc { cond: Cond::E, target });
-                    if !succs.contains(&target) {
-                        succs.push(target);
-                    }
-                }
-                out.push(MachInst::Jmp { target: *default_bb });
-                if !succs.contains(default_bb) {
-                    succs.push(*default_bb);
-                }
+                self.emit_switch(idx_r, *default_bb, targets, edge_moves, out, succs);
             }
             Op::Ret(val) => {
                 let v = val.map(|id| self.vreg(id));
@@ -1022,6 +1184,157 @@ impl<'a> LowerCx<'a> {
                 out.push(MachInst::Ud2);
             }
         }
+    }
+
+    fn emit_switch(
+        &mut self,
+        idx_r: Reg,
+        default_bb: BlockId,
+        targets: &[(u64, BlockId)],
+        edge_moves: &[(BlockId, Vec<EdgeMove>)],
+        out: &mut Vec<MachInst>,
+        succs: &mut Vec<BlockId>,
+    ) {
+        if targets.is_empty() {
+            out.push(MachInst::Jmp { target: default_bb });
+            if !succs.contains(&default_bb) {
+                succs.push(default_bb);
+            }
+            return;
+        }
+        let mut sorted: Vec<(u64, BlockId)> = targets.to_vec();
+        sorted.sort_unstable_by_key(|&(v, _)| v);
+        sorted.dedup_by_key(|&mut (v, _)| v);
+
+        if sorted.len() <= 3 {
+            for &(case_val, target) in &sorted {
+                Self::emit_cmp_imm64(self, idx_r, case_val, out);
+                out.push(MachInst::Jcc { cond: Cond::E, target });
+                if !succs.contains(&target) {
+                    succs.push(target);
+                }
+            }
+            out.push(MachInst::Jmp { target: default_bb });
+            if !succs.contains(&default_bb) {
+                succs.push(default_bb);
+            }
+            return;
+        }
+
+        let min_val = sorted[0].0;
+        let max_val = sorted[sorted.len() - 1].0;
+        let span = max_val.checked_sub(min_val).and_then(|d| d.checked_add(1));
+        let dense_limit = (sorted.len() as u64).saturating_mul(8).max(64);
+        if let Some(s) = span
+            && s <= 32768
+            && s <= dense_limit
+        {
+            // O(1) RIP-relative jump table.
+            let mut dense = vec![default_bb; s as usize];
+            for &(v, target) in &sorted {
+                dense[(v - min_val) as usize] = target;
+                if !succs.contains(&target) {
+                    succs.push(target);
+                }
+            }
+            if !succs.contains(&default_bb) {
+                succs.push(default_bb);
+            }
+            let table_idx = if min_val == 0 {
+                idx_r
+            } else {
+                let t = self.fresh_vreg();
+                out.push(MachInst::MovRR { dst: t, src: idx_r });
+                if let Ok(imm32) = i32::try_from(min_val as i64) {
+                    out.push(MachInst::SubRI { dst: t, imm: imm32 });
+                } else {
+                    let m = self.fresh_vreg();
+                    out.push(MachInst::MovImm64 { dst: m, imm: min_val });
+                    out.push(MachInst::SubRR { dst: t, src: m });
+                }
+                t
+            };
+            out.push(MachInst::JumpTable { idx: table_idx, default_bb, targets: dense });
+            return;
+        }
+
+        // Sparse switch: O(log N) balanced binary search tree.
+        self.emit_switch_bst(idx_r, default_bb, &sorted, edge_moves, out, succs);
+    }
+
+    fn emit_cmp_imm64(&mut self, lhs: Reg, val: u64, out: &mut Vec<MachInst>) {
+        if let Ok(imm32) = i32::try_from(val as i64) {
+            out.push(MachInst::CmpRI { lhs, imm: imm32 });
+        } else {
+            let tmp = self.fresh_vreg();
+            out.push(MachInst::MovImm64 { dst: tmp, imm: val });
+            out.push(MachInst::CmpRR { lhs, rhs: tmp });
+        }
+    }
+
+    fn emit_switch_bst(
+        &mut self,
+        idx_r: Reg,
+        default_bb: BlockId,
+        cases: &[(u64, BlockId)],
+        edge_moves: &[(BlockId, Vec<EdgeMove>)],
+        out: &mut Vec<MachInst>,
+        succs: &mut Vec<BlockId>,
+    ) {
+        if cases.len() <= 3 {
+            for &(case_val, target) in cases {
+                self.emit_cmp_imm64(idx_r, case_val, out);
+                out.push(MachInst::Jcc { cond: Cond::E, target });
+                if !succs.contains(&target) {
+                    succs.push(target);
+                }
+            }
+            out.push(MachInst::Jmp { target: default_bb });
+            if !succs.contains(&default_bb) {
+                succs.push(default_bb);
+            }
+            return;
+        }
+        let mid = cases.len() / 2;
+        let (mid_val, mid_target) = cases[mid];
+        let lo_cases = &cases[..mid];
+        let hi_cases = &cases[mid + 1..];
+        let hi_bb = if hi_cases.is_empty() {
+            default_bb
+        } else {
+            let id = BlockId(self.next_block_id);
+            self.next_block_id += 1;
+            let mut hi_out = Vec::new();
+            let mut hi_succs = Vec::new();
+            self.emit_switch_bst(
+                idx_r,
+                default_bb,
+                hi_cases,
+                edge_moves,
+                &mut hi_out,
+                &mut hi_succs,
+            );
+            let hi_moves: Vec<(BlockId, Vec<EdgeMove>)> =
+                edge_moves.iter().filter(|(t, _)| hi_succs.contains(t)).cloned().collect();
+            self.extra_blocks.push(MachBlock {
+                id,
+                name: format!("sw_hi_{}", id.0),
+                insts: hi_out,
+                succs: hi_succs,
+                edge_moves: hi_moves,
+            });
+            id
+        };
+        self.emit_cmp_imm64(idx_r, mid_val, out);
+        out.push(MachInst::Jcc { cond: Cond::E, target: mid_target });
+        out.push(MachInst::Jcc { cond: Cond::A, target: hi_bb });
+        if !succs.contains(&mid_target) {
+            succs.push(mid_target);
+        }
+        if !succs.contains(&hi_bb) {
+            succs.push(hi_bb);
+        }
+        self.emit_switch_bst(idx_r, default_bb, lo_cases, edge_moves, out, succs);
     }
 
     fn emit_load(
@@ -1249,8 +1562,9 @@ impl<'a> LowerCx<'a> {
                         let sl = self.fresh_vreg();
                         let sr = self.fresh_vreg();
                         let sh = (64 - (w % 64)) as u8;
-                        // Save CF via sbb before shifting? Better: handle i160 signed cmp with full 256-bit trick:
-                        // Actually, i160 is never signed-compared in EVM, but let's be sound anyway:
+                        // Save CF via sbb before shifting? Better: handle i160 signed cmp with full
+                        // 256-bit trick: Actually, i160 is never signed-compared in EVM, but let's
+                        // be sound anyway:
                         let cf_r = self.fresh_vreg();
                         out.push(MachInst::Setcc { cond: Cond::B, dst: cf_r });
                         out.push(MachInst::MovRR { dst: sl, src: lhs[k] });
@@ -1281,53 +1595,64 @@ impl<'a> LowerCx<'a> {
         out: &mut Vec<MachInst>,
     ) {
         let n = w.div_ceil(64) as usize;
-        // Schoolbook n x n -> lower n limbs.
-        // Zero accumulators dsts[0..n].
-        for k in 0..n {
+        // Schoolbook n x n -> lower n limbs with minimal register pressure:
+        // 1. Initialize dsts[0], dsts[1] directly from a[0] * b[0] (no zero reg needed!).
+        out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: a[0] });
+        out.push(MachInst::MulR { src: b[0] });
+        out.push(MachInst::MovRR { dst: dsts[0], src: Reg::Phys(PReg::Rax) });
+        out.push(MachInst::MovRR { dst: dsts[1], src: Reg::Phys(PReg::Rdx) });
+        for k in 2..n {
             out.push(MachInst::MovImm64 { dst: dsts[k], imm: 0 });
         }
-        let zero = self.fresh_vreg();
-        out.push(MachInst::MovImm64 { dst: zero, imm: 0 });
 
+        // 2. Full 64x64->128 products for i + j < n - 1 (excluding (0, 0)), using AdcRI(0).
         for i in 0..n {
-            for j in 0..(n - i) {
+            for j in 0..(n - 1 - i) {
+                if i == 0 && j == 0 {
+                    continue;
+                }
                 let k = i + j;
-                if k == n - 1 {
-                    // Only need low 64 bits for the highest limb!
-                    let prod = self.fresh_vreg();
-                    out.push(MachInst::MovRR { dst: prod, src: a[i] });
-                    out.push(MachInst::ImulRR { dst: prod, src: b[j] });
-                    out.push(MachInst::AddRR { dst: dsts[k], src: prod });
-                } else {
-                    // Full 64x64->128 product: rdx:rax = a[i] * b[j].
-                    let lo = self.fresh_vreg();
-                    let hi = self.fresh_vreg();
-                    out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: a[i] });
-                    out.push(MachInst::MulR { src: b[j] });
-                    out.push(MachInst::MovRR { dst: lo, src: Reg::Phys(PReg::Rax) });
-                    out.push(MachInst::MovRR { dst: hi, src: Reg::Phys(PReg::Rdx) });
-                    out.push(MachInst::AddRR { dst: dsts[k], src: lo });
-                    out.push(MachInst::AdcRR { dst: dsts[k + 1], src: hi });
-                    for m in (k + 2)..n {
-                        out.push(MachInst::AdcRR { dst: dsts[m], src: zero });
-                    }
+                let lo = self.fresh_vreg();
+                let hi = self.fresh_vreg();
+                out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rax), src: a[i] });
+                out.push(MachInst::MulR { src: b[j] });
+                out.push(MachInst::MovRR { dst: lo, src: Reg::Phys(PReg::Rax) });
+                out.push(MachInst::MovRR { dst: hi, src: Reg::Phys(PReg::Rdx) });
+                out.push(MachInst::AddRR { dst: dsts[k], src: lo });
+                out.push(MachInst::AdcRR { dst: dsts[k + 1], src: hi });
+                for m in (k + 2)..n {
+                    out.push(MachInst::AdcRI { dst: dsts[m], imm: 0 });
                 }
             }
         }
+
+        // 3. Low-64-only products for the top limb (i + j == n - 1) via ImulRR (no rdx clobber!).
+        for i in 0..n {
+            let j = n - 1 - i;
+            let prod = self.fresh_vreg();
+            out.push(MachInst::MovRR { dst: prod, src: a[i] });
+            out.push(MachInst::ImulRR { dst: prod, src: b[j] });
+            out.push(MachInst::AddRR { dst: dsts[n - 1], src: prod });
+        }
+
         if !w.is_multiple_of(64) {
             emit_mask(w % 64, dsts[n - 1], out);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_wide_div_helper(
         &mut self,
         helper_addr: usize,
         name: &str,
+        w: u32,
+        signed: bool,
         a: ValueId,
         b: ValueId,
         res: ValueId,
         out: &mut Vec<MachInst>,
     ) {
+        let n = w.div_ceil(64) as usize;
         let base_off = self.ensure_wide_div_scratch();
         let pa = self.fresh_vreg();
         let pb = self.fresh_vreg();
@@ -1337,20 +1662,51 @@ impl<'a> LowerCx<'a> {
         out.push(MachInst::Lea { dst: po, base: Reg::Phys(PReg::Rbp), disp: base_off + 64 });
         let as_ = self.vregs(a);
         let bs = self.vregs(b);
-        for k in 0..4 {
+        let mut store_operand = |limbs: &[Reg; 4], ptr: Reg| {
+            for k in 0..(n - 1) {
+                out.push(MachInst::Store {
+                    src: limbs[k],
+                    base: ptr,
+                    disp: (k as i32) * 8,
+                    width: MemWidth::B8,
+                });
+            }
+            let top = if signed && !w.is_multiple_of(64) {
+                let t = self.fresh_vreg();
+                let sh = (64 - (w % 64)) as u8;
+                out.push(MachInst::MovRR { dst: t, src: limbs[n - 1] });
+                out.push(MachInst::ShlRI { dst: t, imm: sh });
+                out.push(MachInst::SarRI { dst: t, imm: sh });
+                t
+            } else {
+                limbs[n - 1]
+            };
             out.push(MachInst::Store {
-                src: as_[k],
-                base: pa,
-                disp: (k as i32) * 8,
+                src: top,
+                base: ptr,
+                disp: ((n - 1) as i32) * 8,
                 width: MemWidth::B8,
             });
-            out.push(MachInst::Store {
-                src: bs[k],
-                base: pb,
-                disp: (k as i32) * 8,
-                width: MemWidth::B8,
-            });
-        }
+            if n < 4 {
+                let fill = self.fresh_vreg();
+                if signed {
+                    out.push(MachInst::MovRR { dst: fill, src: top });
+                    out.push(MachInst::SarRI { dst: fill, imm: 63 });
+                } else {
+                    out.push(MachInst::MovImm64 { dst: fill, imm: 0 });
+                }
+                for k in n..4 {
+                    out.push(MachInst::Store {
+                        src: fill,
+                        base: ptr,
+                        disp: (k as i32) * 8,
+                        width: MemWidth::B8,
+                    });
+                }
+            }
+        };
+        store_operand(&as_, pa);
+        store_operand(&bs, pb);
         out.push(MachInst::CallAbs {
             addr: helper_addr,
             name: name.to_string(),
@@ -1358,13 +1714,16 @@ impl<'a> LowerCx<'a> {
             ret: None,
         });
         let dsts = self.vregs(res);
-        for k in 0..4 {
+        for k in 0..n {
             out.push(MachInst::Load {
                 dst: dsts[k],
                 base: po,
                 disp: (k as i32) * 8,
                 width: MemWidth::B8,
             });
+        }
+        if !w.is_multiple_of(64) {
+            emit_mask(w % 64, dsts[n - 1], out);
         }
     }
 
@@ -1532,54 +1891,70 @@ impl<'a> LowerCx<'a> {
             emit_mask(w, dsts[0], out);
             return;
         }
-        // 256-bit branchless dynamic left shift!
+        // Wide (65..=256-bit) branchless dynamic left shift using fresh temps for unused limbs.
+        let n = w.div_ceil(64) as usize;
         let zero = self.fresh_vreg();
         out.push(MachInst::MovImm64 { dst: zero, imm: 0 });
+        let sa = [
+            a[0],
+            if n > 1 { a[1] } else { zero },
+            if n > 2 { a[2] } else { zero },
+            if n > 3 { a[3] } else { zero },
+        ];
+        let td = [
+            dsts[0],
+            if n > 1 { dsts[1] } else { self.fresh_vreg() },
+            if n > 2 { dsts[2] } else { self.fresh_vreg() },
+            if n > 3 { dsts[3] } else { self.fresh_vreg() },
+        ];
 
         // Step 1: bit shift by (b[0] & 63) in CL.
-        out.push(MachInst::MovRR { dst: dsts[3], src: a[3] });
+        out.push(MachInst::MovRR { dst: td[3], src: sa[3] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShldCl { dst: dsts[3], src: a[2] });
-        out.push(MachInst::MovRR { dst: dsts[2], src: a[2] });
+        out.push(MachInst::ShldCl { dst: td[3], src: sa[2] });
+        out.push(MachInst::MovRR { dst: td[2], src: sa[2] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShldCl { dst: dsts[2], src: a[1] });
-        out.push(MachInst::MovRR { dst: dsts[1], src: a[1] });
+        out.push(MachInst::ShldCl { dst: td[2], src: sa[1] });
+        out.push(MachInst::MovRR { dst: td[1], src: sa[1] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShldCl { dst: dsts[1], src: a[0] });
-        out.push(MachInst::MovRR { dst: dsts[0], src: a[0] });
+        out.push(MachInst::ShldCl { dst: td[1], src: sa[0] });
+        out.push(MachInst::MovRR { dst: td[0], src: sa[0] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShlCl { dst: dsts[0] });
+        out.push(MachInst::ShlCl { dst: td[0] });
 
         // Step 2: limb shift by 2 if (b[0] & 128) != 0.
         let bit128 = self.fresh_vreg();
         out.push(MachInst::MovRR { dst: bit128, src: b[0] });
         out.push(MachInst::AndRI { dst: bit128, imm: 128 });
         out.push(MachInst::TestRR { lhs: bit128, rhs: bit128 });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[3], src: dsts[1] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[2], src: dsts[0] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[1], src: zero });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[0], src: zero });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[3], src: td[1] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[2], src: td[0] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[1], src: zero });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[0], src: zero });
 
         // Step 3: limb shift by 1 if (b[0] & 64) != 0.
         let bit64 = self.fresh_vreg();
         out.push(MachInst::MovRR { dst: bit64, src: b[0] });
         out.push(MachInst::AndRI { dst: bit64, imm: 64 });
         out.push(MachInst::TestRR { lhs: bit64, rhs: bit64 });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[3], src: dsts[2] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[2], src: dsts[1] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[1], src: dsts[0] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[0], src: zero });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[3], src: td[2] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[2], src: td[1] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[1], src: td[0] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[0], src: zero });
 
-        // Step 4: zero all limbs if b >= 256 (b[0] >= 256 || b[1]|b[2]|b[3] != 0).
+        // Step 4: zero all active limbs if b >= w (b[0] >= w || b[1..n] != 0).
         let hi = self.fresh_vreg();
-        out.push(MachInst::MovRR { dst: hi, src: b[0] });
-        out.push(MachInst::ShrRI { dst: hi, imm: 8 });
-        out.push(MachInst::OrRR { dst: hi, src: b[1] });
-        out.push(MachInst::OrRR { dst: hi, src: b[2] });
-        out.push(MachInst::OrRR { dst: hi, src: b[3] });
+        out.push(MachInst::CmpRI { lhs: b[0], imm: w as i32 });
+        out.push(MachInst::Setcc { cond: Cond::Ae, dst: hi });
+        for k in 1..n {
+            out.push(MachInst::OrRR { dst: hi, src: b[k] });
+        }
         out.push(MachInst::TestRR { lhs: hi, rhs: hi });
-        for k in 0..4 {
-            out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[k], src: zero });
+        for k in 0..n {
+            out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[k], src: zero });
+        }
+        if !w.is_multiple_of(64) {
+            emit_mask(w % 64, dsts[n - 1], out);
         }
     }
 
@@ -1601,50 +1976,63 @@ impl<'a> LowerCx<'a> {
             out.push(MachInst::Cmovcc { cond: Cond::Ae, dst: dsts[0], src: zero });
             return;
         }
-        // 256-bit branchless dynamic logical right shift!
+        // Wide (65..=256-bit) branchless dynamic logical right shift using fresh temps.
+        let n = w.div_ceil(64) as usize;
         let zero = self.fresh_vreg();
         out.push(MachInst::MovImm64 { dst: zero, imm: 0 });
+        let sa = [
+            a[0],
+            if n > 1 { a[1] } else { zero },
+            if n > 2 { a[2] } else { zero },
+            if n > 3 { a[3] } else { zero },
+        ];
+        let td = [
+            dsts[0],
+            if n > 1 { dsts[1] } else { self.fresh_vreg() },
+            if n > 2 { dsts[2] } else { self.fresh_vreg() },
+            if n > 3 { dsts[3] } else { self.fresh_vreg() },
+        ];
 
-        out.push(MachInst::MovRR { dst: dsts[0], src: a[0] });
+        out.push(MachInst::MovRR { dst: td[0], src: sa[0] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShrdCl { dst: dsts[0], src: a[1] });
-        out.push(MachInst::MovRR { dst: dsts[1], src: a[1] });
+        out.push(MachInst::ShrdCl { dst: td[0], src: sa[1] });
+        out.push(MachInst::MovRR { dst: td[1], src: sa[1] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShrdCl { dst: dsts[1], src: a[2] });
-        out.push(MachInst::MovRR { dst: dsts[2], src: a[2] });
+        out.push(MachInst::ShrdCl { dst: td[1], src: sa[2] });
+        out.push(MachInst::MovRR { dst: td[2], src: sa[2] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShrdCl { dst: dsts[2], src: a[3] });
-        out.push(MachInst::MovRR { dst: dsts[3], src: a[3] });
+        out.push(MachInst::ShrdCl { dst: td[2], src: sa[3] });
+        out.push(MachInst::MovRR { dst: td[3], src: sa[3] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShrCl { dst: dsts[3] });
+        out.push(MachInst::ShrCl { dst: td[3] });
 
         let bit128 = self.fresh_vreg();
         out.push(MachInst::MovRR { dst: bit128, src: b[0] });
         out.push(MachInst::AndRI { dst: bit128, imm: 128 });
         out.push(MachInst::TestRR { lhs: bit128, rhs: bit128 });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[0], src: dsts[2] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[1], src: dsts[3] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[2], src: zero });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[3], src: zero });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[0], src: td[2] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[1], src: td[3] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[2], src: zero });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[3], src: zero });
 
         let bit64 = self.fresh_vreg();
         out.push(MachInst::MovRR { dst: bit64, src: b[0] });
         out.push(MachInst::AndRI { dst: bit64, imm: 64 });
         out.push(MachInst::TestRR { lhs: bit64, rhs: bit64 });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[0], src: dsts[1] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[1], src: dsts[2] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[2], src: dsts[3] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[3], src: zero });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[0], src: td[1] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[1], src: td[2] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[2], src: td[3] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[3], src: zero });
 
         let hi = self.fresh_vreg();
-        out.push(MachInst::MovRR { dst: hi, src: b[0] });
-        out.push(MachInst::ShrRI { dst: hi, imm: 8 });
-        out.push(MachInst::OrRR { dst: hi, src: b[1] });
-        out.push(MachInst::OrRR { dst: hi, src: b[2] });
-        out.push(MachInst::OrRR { dst: hi, src: b[3] });
+        out.push(MachInst::CmpRI { lhs: b[0], imm: w as i32 });
+        out.push(MachInst::Setcc { cond: Cond::Ae, dst: hi });
+        for k in 1..n {
+            out.push(MachInst::OrRR { dst: hi, src: b[k] });
+        }
         out.push(MachInst::TestRR { lhs: hi, rhs: hi });
-        for k in 0..4 {
-            out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[k], src: zero });
+        for k in 0..n {
+            out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[k], src: zero });
         }
     }
 
@@ -1668,55 +2056,94 @@ impl<'a> LowerCx<'a> {
             emit_mask(w, dsts[0], out);
             return;
         }
-        // 256-bit branchless dynamic arithmetic right shift!
+        // Wide (65..=256-bit) branchless dynamic arithmetic right shift using fresh temps.
+        let n = w.div_ceil(64) as usize;
+        let top = if !w.is_multiple_of(64) {
+            let t = self.fresh_vreg();
+            let sh = (64 - (w % 64)) as u8;
+            out.push(MachInst::MovRR { dst: t, src: a[n - 1] });
+            out.push(MachInst::ShlRI { dst: t, imm: sh });
+            out.push(MachInst::SarRI { dst: t, imm: sh });
+            t
+        } else {
+            a[n - 1]
+        };
         let fill = self.fresh_vreg();
-        out.push(MachInst::MovRR { dst: fill, src: a[3] });
+        out.push(MachInst::MovRR { dst: fill, src: top });
         out.push(MachInst::SarRI { dst: fill, imm: 63 });
+        let sa = [
+            if n == 1 { top } else { a[0] },
+            if n == 2 {
+                top
+            } else if n > 2 {
+                a[1]
+            } else {
+                fill
+            },
+            if n == 3 {
+                top
+            } else if n > 3 {
+                a[2]
+            } else {
+                fill
+            },
+            if n == 4 { top } else { fill },
+        ];
+        let td = [
+            dsts[0],
+            if n > 1 { dsts[1] } else { self.fresh_vreg() },
+            if n > 2 { dsts[2] } else { self.fresh_vreg() },
+            if n > 3 { dsts[3] } else { self.fresh_vreg() },
+        ];
 
-        out.push(MachInst::MovRR { dst: dsts[0], src: a[0] });
+        out.push(MachInst::MovRR { dst: td[0], src: sa[0] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShrdCl { dst: dsts[0], src: a[1] });
-        out.push(MachInst::MovRR { dst: dsts[1], src: a[1] });
+        out.push(MachInst::ShrdCl { dst: td[0], src: sa[1] });
+        out.push(MachInst::MovRR { dst: td[1], src: sa[1] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShrdCl { dst: dsts[1], src: a[2] });
-        out.push(MachInst::MovRR { dst: dsts[2], src: a[2] });
+        out.push(MachInst::ShrdCl { dst: td[1], src: sa[2] });
+        out.push(MachInst::MovRR { dst: td[2], src: sa[2] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::ShrdCl { dst: dsts[2], src: a[3] });
-        out.push(MachInst::MovRR { dst: dsts[3], src: a[3] });
+        out.push(MachInst::ShrdCl { dst: td[2], src: sa[3] });
+        out.push(MachInst::MovRR { dst: td[3], src: sa[3] });
         out.push(MachInst::MovRR { dst: Reg::Phys(PReg::Rcx), src: b[0] });
-        out.push(MachInst::SarCl { dst: dsts[3] });
+        out.push(MachInst::SarCl { dst: td[3] });
 
         let bit128 = self.fresh_vreg();
         out.push(MachInst::MovRR { dst: bit128, src: b[0] });
         out.push(MachInst::AndRI { dst: bit128, imm: 128 });
         out.push(MachInst::TestRR { lhs: bit128, rhs: bit128 });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[0], src: dsts[2] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[1], src: dsts[3] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[2], src: fill });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[3], src: fill });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[0], src: td[2] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[1], src: td[3] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[2], src: fill });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[3], src: fill });
 
         let bit64 = self.fresh_vreg();
         out.push(MachInst::MovRR { dst: bit64, src: b[0] });
         out.push(MachInst::AndRI { dst: bit64, imm: 64 });
         out.push(MachInst::TestRR { lhs: bit64, rhs: bit64 });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[0], src: dsts[1] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[1], src: dsts[2] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[2], src: dsts[3] });
-        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[3], src: fill });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[0], src: td[1] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[1], src: td[2] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[2], src: td[3] });
+        out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[3], src: fill });
 
         let hi = self.fresh_vreg();
-        out.push(MachInst::MovRR { dst: hi, src: b[0] });
-        out.push(MachInst::ShrRI { dst: hi, imm: 8 });
-        out.push(MachInst::OrRR { dst: hi, src: b[1] });
-        out.push(MachInst::OrRR { dst: hi, src: b[2] });
-        out.push(MachInst::OrRR { dst: hi, src: b[3] });
+        out.push(MachInst::CmpRI { lhs: b[0], imm: w as i32 });
+        out.push(MachInst::Setcc { cond: Cond::Ae, dst: hi });
+        for k in 1..n {
+            out.push(MachInst::OrRR { dst: hi, src: b[k] });
+        }
         out.push(MachInst::TestRR { lhs: hi, rhs: hi });
-        for k in 0..4 {
-            out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: dsts[k], src: fill });
+        for k in 0..n {
+            out.push(MachInst::Cmovcc { cond: Cond::Ne, dst: td[k], src: fill });
+        }
+        if !w.is_multiple_of(64) {
+            emit_mask(w % 64, dsts[n - 1], out);
         }
     }
 
-    fn finish(self) -> MachFunc {
+    fn finish(mut self) -> MachFunc {
+        self.blocks.append(&mut self.extra_blocks);
         let param_vregs =
             self.func.param_values.iter().map(|&v| self.val_regs[v.0 as usize][0]).collect();
         MachFunc {

@@ -260,7 +260,8 @@ impl Op {
         )
     }
 
-    /// Returns true if this operation is pure (no side effects, no memory read/write, deterministic).
+    /// Returns true if this operation is pure (no side effects, no memory read/write,
+    /// deterministic).
     #[inline]
     pub const fn is_pure(&self) -> bool {
         matches!(
@@ -522,6 +523,8 @@ pub struct Function {
     pub block_order: Vec<BlockId>,
     /// Stack slots.
     pub stack_slots: Vec<StackSlotData>,
+    /// Whether inline 4 KiB stack probes were requested.
+    pub inline_stack_probes: bool,
 }
 
 impl Function {
@@ -544,6 +547,7 @@ impl Function {
             blocks: Vec::new(),
             block_order: Vec::new(),
             stack_slots: Vec::new(),
+            inline_stack_probes: false,
         }
     }
 
@@ -621,6 +625,24 @@ impl Function {
             }
             for (idx, &inst_id) in b.insts.iter().enumerate() {
                 let inst = &self.insts[inst_id.0 as usize];
+                if !matches!(inst.op, Op::Nop) {
+                    let mut bad_use: Option<ValueId> = None;
+                    inst.op.visit_uses(|v| {
+                        if let Some(&def_id) = self.value_def.get(v.0 as usize) {
+                            if matches!(self.insts[def_id.0 as usize].op, Op::Nop) {
+                                bad_use = Some(v);
+                            }
+                        } else {
+                            bad_use = Some(v);
+                        }
+                    });
+                    if let Some(v) = bad_use {
+                        return Err(format!(
+                            "block {} ({}) inst {} references erased/invalid value v{}",
+                            bb.0, b.name, inst_id.0, v.0
+                        ));
+                    }
+                }
                 if inst.op.is_terminator() && idx + 1 != b.insts.len() {
                     // Check if remaining insts are all Nop.
                     let all_nop = b.insts[idx + 1..]

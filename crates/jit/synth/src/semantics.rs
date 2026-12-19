@@ -5,8 +5,10 @@
 //! allowing algebraic rewrite rules (aegraph) and instruction-selection mini-compilers (ISLE)
 //! to be mechanically verified for semantic equivalence under a state refinement relation.
 
-use crate::ir::{IrType, Op};
-use crate::mach::{Cond, MachInst, PReg, Reg};
+use crate::{
+    ir::{IrType, Op},
+    mach::{Cond, MachInst, PReg, Reg},
+};
 use evm2_jit_backend::IntCC;
 use ruint::aliases::U256;
 

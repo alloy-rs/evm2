@@ -5,8 +5,8 @@
 //! - Executable **denotational semantics** for SSA IR and x86-64 (`semantics`),
 //! - Chris Fallin's **Acyclic E-Graph (aegraph)** linear-time mid-end optimizer (`aegraph`),
 //! - **JitSynth + ISLE** verified per-instruction mini-compilers (`isle`, `jitsynth`),
-//! - `regalloc2::fastalloc`-inspired linear-time register allocation with callee-saved pinning
-//!   and a **Symbolic Register Allocation Checker** (`regalloc`, `regalloc_checker`),
+//! - `regalloc2::fastalloc`-inspired linear-time register allocation with callee-saved pinning and
+//!   a **Symbolic Register Allocation Checker** (`regalloc`, `regalloc_checker`),
 //! - Direct zero-LLVM x86-64 machine code emission (`x64_emit`, `jit_mem`).
 
 use evm2_jit_backend::{
@@ -57,6 +57,17 @@ impl EvmSynthBackend {
     pub fn new(aot: bool) -> Result<Self> {
         if aot {
             return Err(eyre::eyre!("evm2-jit-synth currently supports JIT mode only"));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            return Err(eyre::eyre!(
+                "evm2-jit-synth only supports x86-64 hosts (current arch: {})",
+                std::env::consts::ARCH
+            ));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("popcnt") {
+            return Err(eyre::eyre!("evm2-jit-synth requires x86-64 POPCNT CPU support"));
         }
         Ok(Self {
             aot,
@@ -206,6 +217,7 @@ impl Backend for EvmSynthBackend {
         }
         for func in &mut self.module.functions {
             let _stats = aegraph::optimize_function(func);
+            func.verify().map_err(|e| eyre::eyre!("IR verify failed after aegraph: {e}"))?;
         }
         Ok(())
     }
@@ -844,10 +856,13 @@ impl Builder for SynthBuilder<'_> {
 
     fn add_function_attribute(
         &mut self,
-        _function: Option<Self::Function>,
-        _attribute: Attribute,
+        function: Option<Self::Function>,
+        attribute: Attribute,
         _loc: FunctionAttributeLocation,
     ) {
+        if function.is_none() && matches!(attribute, Attribute::InlineStackProbes) {
+            self.module.functions[self.fn_idx].inline_stack_probes = true;
+        }
     }
 }
 
@@ -922,5 +937,406 @@ mod tests {
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
         assert_eq!(f(17, 25), 42);
         assert_eq!(f(u64::MAX, 1), 0);
+    }
+
+    #[test]
+    fn jit_sdiv_srem_i64_min_neg1_no_sigfpe() {
+        let mut backend = EvmSynthBackend::new(false).unwrap();
+        let i64_ty = backend.type_int(64);
+        let (mut bcx, f_div) = backend
+            .build_function("sdiv64", Some(i64_ty), &[i64_ty, i64_ty], &["a", "b"], Linkage::Public)
+            .unwrap();
+        let a = bcx.fn_param(0);
+        let b = bcx.fn_param(1);
+        let q = bcx.sdiv(a, b);
+        bcx.ret(&[q]);
+
+        let (mut bcx, f_rem) = backend
+            .build_function("srem64", Some(i64_ty), &[i64_ty, i64_ty], &["a", "b"], Linkage::Public)
+            .unwrap();
+        let a = bcx.fn_param(0);
+        let b = bcx.fn_param(1);
+        let r = bcx.srem(a, b);
+        bcx.ret(&[r]);
+
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let sdiv: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(backend.jit_function(f_div).unwrap()) };
+        let srem: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(backend.jit_function(f_rem).unwrap()) };
+
+        assert_eq!(sdiv(i64::MIN, -1), i64::MIN);
+        assert_eq!(srem(i64::MIN, -1), 0);
+        assert_eq!(sdiv(i64::MIN, 2), i64::MIN / 2);
+        assert_eq!(srem(-7, 3), -1);
+    }
+
+    #[test]
+    fn jit_wide_i128_i160_shifts_div_uadd_sat_preserve_vreg0() {
+        // Every function takes (sentinel: i64, a_ptr: ptr, b_ptr: ptr, out_ptr: ptr) -> sentinel
+        // so any clobbering or aliasing of VReg(0) is immediately caught!
+        for w in [128u32, 160, 256] {
+            let mut backend = EvmSynthBackend::new(false).unwrap();
+            let i64_ty = backend.type_int(64);
+            let ptr_ty = backend.type_ptr();
+            let ty = backend.type_int(w);
+            let mask = semantics::width_mask(w);
+
+            let build_binop = |backend: &mut EvmSynthBackend,
+                               name: &str,
+                               f: fn(&mut SynthBuilder<'_>, ValueId, ValueId) -> ValueId|
+             -> extern "C" fn(
+                u64,
+                *const [u64; 4],
+                *const [u64; 4],
+                *mut [u64; 4],
+            ) -> u64 {
+                let (mut bcx, fid) = backend
+                    .build_function(
+                        name,
+                        Some(i64_ty),
+                        &[i64_ty, ptr_ty, ptr_ty, ptr_ty],
+                        &["sentinel", "pa", "pb", "po"],
+                        Linkage::Public,
+                    )
+                    .unwrap();
+                let sentinel = bcx.fn_param(0);
+                let pa = bcx.fn_param(1);
+                let pb = bcx.fn_param(2);
+                let po = bcx.fn_param(3);
+                let a = bcx.load(ty, pa, "a");
+                let b = bcx.load(ty, pb, "b");
+                let r = f(&mut bcx, a, b);
+                bcx.store(r, po);
+                bcx.ret(&[sentinel]);
+                backend.verify_module().unwrap();
+                backend.optimize_module().unwrap();
+                unsafe { std::mem::transmute(backend.jit_function(fid).unwrap()) }
+            };
+
+            let f_shl = build_binop(&mut backend, &format!("shl_{w}"), |b, x, y| b.ishl(x, y));
+            let f_ushr = build_binop(&mut backend, &format!("ushr_{w}"), |b, x, y| b.ushr(x, y));
+            let f_sshr = build_binop(&mut backend, &format!("sshr_{w}"), |b, x, y| b.sshr(x, y));
+            let f_udiv = build_binop(&mut backend, &format!("udiv_{w}"), |b, x, y| b.udiv(x, y));
+            let f_sdiv = build_binop(&mut backend, &format!("sdiv_{w}"), |b, x, y| b.sdiv(x, y));
+            let f_urem = build_binop(&mut backend, &format!("urem_{w}"), |b, x, y| b.urem(x, y));
+            let f_srem = build_binop(&mut backend, &format!("srem_{w}"), |b, x, y| b.srem(x, y));
+            let f_usat =
+                build_binop(&mut backend, &format!("usat_{w}"), |b, x, y| b.uadd_sat(x, y));
+            let f_imul = build_binop(&mut backend, &format!("imul_{w}"), |b, x, y| b.imul(x, y));
+
+            let sentinel = 0xDEAD_BEEF_CAFE_BABEu64;
+            let cases: &[(U256, U256)] = &[
+                (mask, U256::from(1u64)),
+                (mask, mask),
+                (mask, U256::from(3u64)),
+                (mask, U256::from(63u64)),
+                (mask, U256::from(64u64)),
+                (mask, U256::from(65u64)),
+                (mask, U256::from(w - 1)),
+                (mask, U256::from(w)),
+                (mask, U256::from(w + 1)),
+                (U256::from(1u64) << ((w - 1) as usize), U256::from(3u64)),
+                (U256::from(1u64) << ((w - 1) as usize), U256::from(67u64)),
+                (U256::from(1u64) << ((w - 1) as usize), U256::from(w - 1)),
+                (U256::from(1u64) << ((w - 1) as usize), U256::from(w)),
+                (
+                    U256::from_limbs([
+                        0x1234_5678_9abc_def0,
+                        0xfedc_ba98_7654_3210,
+                        0x5555_aaaa,
+                        0,
+                    ]) & mask,
+                    U256::from(7u64),
+                ),
+                (
+                    U256::from_limbs([
+                        0x1234_5678_9abc_def0,
+                        0xfedc_ba98_7654_3210,
+                        0x5555_aaaa,
+                        0,
+                    ]) & mask,
+                    U256::from(13u64),
+                ),
+            ];
+
+            let check =
+                |name: &str,
+                 f: extern "C" fn(u64, *const [u64; 4], *const [u64; 4], *mut [u64; 4]) -> u64,
+                 op: Op,
+                 a_u: U256,
+                 b_u: U256| {
+                    let a = semantics::Bv::new(w, a_u);
+                    let b = semantics::Bv::new(w, b_u);
+                    let Some(expected) = semantics::eval_ir_op(&op, ty, &[a, b]) else {
+                        return;
+                    };
+                    let al = *a.value.as_limbs();
+                    let bl = *b.value.as_limbs();
+                    let mut out = [0u64; 4];
+                    let got_sentinel = f(sentinel, &al, &bl, &mut out);
+                    assert_eq!(got_sentinel, sentinel, "{name} (w={w}) clobbered VReg(0)!");
+                    let got = semantics::Bv::new(w, U256::from_limbs(out));
+                    assert_eq!(
+                        got, expected,
+                        "{name} (w={w}) mismatch for a={:#x}, b={:#x}: expected {:#x}, got {:#x}",
+                        a.value, b.value, expected.value, got.value
+                    );
+                };
+
+            let dummy = ValueId(0);
+            for &(a, b) in cases {
+                check("ishl", f_shl, Op::Ishl(dummy, dummy), a, b);
+                check("ushr", f_ushr, Op::Ushr(dummy, dummy), a, b);
+                check("sshr", f_sshr, Op::Sshr(dummy, dummy), a, b);
+                check("udiv", f_udiv, Op::Udiv(dummy, dummy), a, b);
+                check("sdiv", f_sdiv, Op::Sdiv(dummy, dummy), a, b);
+                check("urem", f_urem, Op::Urem(dummy, dummy), a, b);
+                check("srem", f_srem, Op::Srem(dummy, dummy), a, b);
+                check("uadd_sat", f_usat, Op::UaddSat(dummy, dummy), a, b);
+                check("imul", f_imul, Op::Imul(dummy, dummy), a, b);
+                check("imul_rev", f_imul, Op::Imul(dummy, dummy), b, a);
+            }
+        }
+    }
+
+    #[test]
+    fn jit_seven_and_eight_integer_params() {
+        let mut backend = EvmSynthBackend::new(false).unwrap();
+        let i64_ty = backend.type_int(64);
+        let params = [i64_ty; 8];
+        let names = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+        let (mut bcx, fid) =
+            backend.build_function("sum8", Some(i64_ty), &params, &names, Linkage::Public).unwrap();
+        let mut acc = bcx.fn_param(0);
+        for i in 1..8 {
+            let p = bcx.fn_param(i);
+            acc = bcx.iadd(acc, p);
+        }
+        bcx.ret(&[acc]);
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let f: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(backend.jit_function(fid).unwrap()) };
+        assert_eq!(f(1, 2, 3, 4, 5, 6, 70, 800), 891);
+        assert_eq!(
+            f(0, 0, 0, 0, 0, 0, 0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+            0x6666_8888_aaaa_cccc
+        );
+    }
+
+    #[test]
+    fn jit_spill_slot_phi_swap_cycle() {
+        // Test parallel-copy cycle breaking directly on spill slots via symbolic checker
+        // AND end-to-end via a loop swapping two spilled phis.
+        let mut next_spill = 4u32;
+        let mut scratch_slot = None;
+        let mut insts = Vec::new();
+        let copies = [
+            (regalloc::Loc::Slot(0), regalloc::Loc::Slot(1)),
+            (regalloc::Loc::Slot(1), regalloc::Loc::Slot(0)),
+            (regalloc::Loc::Slot(2), regalloc::Loc::Slot(3)),
+            (regalloc::Loc::Slot(3), regalloc::Loc::Slot(2)),
+        ];
+        regalloc::emit_parallel_copies(&copies, &mut next_spill, &mut scratch_slot, &mut insts);
+        regalloc_checker::verify_parallel_copies(&copies, &insts).unwrap();
+
+        let mut backend = EvmSynthBackend::new(false).unwrap();
+        let i64_ty = backend.type_int(64);
+        let (mut bcx, fid) = backend
+            .build_function(
+                "phi_swap_loop",
+                Some(i64_ty),
+                &[i64_ty, i64_ty, i64_ty],
+                &["a", "b", "n"],
+                Linkage::Public,
+            )
+            .unwrap();
+        let entry = bcx.current_block().unwrap();
+        let a0 = bcx.fn_param(0);
+        let b0 = bcx.fn_param(1);
+        let n0 = bcx.fn_param(2);
+        let loop_bb = bcx.create_block("loop");
+        let exit_bb = bcx.create_block("exit");
+        bcx.br(loop_bb);
+
+        bcx.switch_to_block(loop_bb);
+        let pa = bcx.phi(i64_ty, &[(a0, entry)]);
+        let pb = bcx.phi(i64_ty, &[(b0, entry)]);
+        let pn = bcx.phi(i64_ty, &[(n0, entry)]);
+        let zero = bcx.iconst(i64_ty, 0);
+        let one = bcx.iconst(i64_ty, 1);
+        let done = bcx.icmp(IntCC::Equal, pn, zero);
+        let body_bb = bcx.create_block("body");
+        bcx.brif(done, exit_bb, body_bb);
+
+        bcx.switch_to_block(body_bb);
+        let next_n = bcx.isub(pn, one);
+        for (phi_v, incoming_v) in [(pa, pb), (pb, pa), (pn, next_n)] {
+            let def_id = bcx.func().value_def[phi_v.0 as usize];
+            if let Op::Phi(ref mut inc) = bcx.func_mut().insts[def_id.0 as usize].op {
+                inc.push((incoming_v, body_bb));
+            }
+        }
+        bcx.br(loop_bb);
+
+        bcx.switch_to_block(exit_bb);
+        let shift = bcx.iconst(i64_ty, 32);
+        let hi = bcx.ishl(pa, shift);
+        let packed = bcx.bitor(hi, pb);
+        bcx.ret(&[packed]);
+
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let f: extern "C" fn(u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(backend.jit_function(fid).unwrap()) };
+        assert_eq!(f(10, 20, 0), (10 << 32) | 20);
+        assert_eq!(f(10, 20, 1), (20 << 32) | 10);
+        assert_eq!(f(10, 20, 2), (10 << 32) | 20);
+        assert_eq!(f(10, 20, 7), (20 << 32) | 10);
+    }
+
+    #[test]
+    fn aegraph_escaped_slot_stackstore_and_non_rpo_order() {
+        // 1. Escaped stack slot: Store(1, addr); StackStore(slot, 2); Load(addr) MUST return 2.
+        let mut backend = EvmSynthBackend::new(false).unwrap();
+        let i64_ty = backend.type_int(64);
+        let (mut bcx, fid) = backend
+            .build_function("escaped_slot", Some(i64_ty), &[], &[], Linkage::Public)
+            .unwrap();
+        let slot = bcx.new_stack_slot_raw(i64_ty, "s");
+        let addr = bcx.stack_addr(i64_ty, slot);
+        let c1 = bcx.iconst(i64_ty, 1);
+        let c2 = bcx.iconst(i64_ty, 2);
+        bcx.store(c1, addr);
+        bcx.stack_store(c2, slot);
+        let v = bcx.load(i64_ty, addr, "v");
+        bcx.ret(&[v]);
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let f: extern "C" fn() -> u64 =
+            unsafe { std::mem::transmute(backend.jit_function(fid).unwrap()) };
+        assert_eq!(f(), 2);
+
+        // 2. Non-RPO block_order: block B appears before its dominator A in block_order, and A
+        //    aliases a value used by a non-Phi instruction in B.
+        let mut backend = EvmSynthBackend::new(false).unwrap();
+        let (mut bcx, fid) = backend
+            .build_function("non_rpo", Some(i64_ty), &[i64_ty], &["x"], Linkage::Public)
+            .unwrap();
+        let x = bcx.fn_param(0);
+        let bb_b = bcx.create_block("b_before_a");
+        let bb_a = bcx.create_block("a_dom");
+        bcx.br(bb_a);
+
+        bcx.switch_to_block(bb_a);
+        let zero = bcx.iconst(i64_ty, 0);
+        let aliased = bcx.iadd(x, zero); // aegraph rewrites aliased -> x and erases inst
+        bcx.br(bb_b);
+
+        bcx.switch_to_block(bb_b);
+        let one = bcx.iconst(i64_ty, 1);
+        let res = bcx.iadd(aliased, one);
+        bcx.ret(&[res]);
+
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let f: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(backend.jit_function(fid).unwrap()) };
+        assert_eq!(f(41), 42);
+    }
+
+    #[test]
+    fn jit_large_frame_emits_stack_probes_and_runs() {
+        let mut backend = EvmSynthBackend::new(false).unwrap();
+        let i64_ty = backend.type_int(64);
+        let (mut bcx, fid) = backend
+            .build_function("large_frame", Some(i64_ty), &[i64_ty], &["x"], Linkage::Public)
+            .unwrap();
+        bcx.add_function_attribute(
+            None,
+            Attribute::InlineStackProbes,
+            FunctionAttributeLocation::Function,
+        );
+        let arr_ty = bcx.type_array(i64_ty, 2560); // 20 KiB frame
+        let slot = bcx.new_stack_slot_raw(arr_ty, "big");
+        let base = bcx.stack_addr(arr_ty, slot);
+        let x = bcx.fn_param(0);
+        bcx.store(x, base);
+        let v = bcx.load(i64_ty, base, "v");
+        bcx.ret(&[v]);
+
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let f: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(backend.jit_function(fid).unwrap()) };
+        assert_eq!(f(0x1234_5678), 0x1234_5678);
+    }
+
+    #[test]
+    fn jit_switch_dense_jump_table_and_sparse_bst() {
+        // Dense 512-case switch -> must emit O(1) MachInst::JumpTable.
+        let mut backend = EvmSynthBackend::new(false).unwrap();
+        let i64_ty = backend.type_int(64);
+        let (mut bcx, fid) = backend
+            .build_function("dense_sw", Some(i64_ty), &[i64_ty], &["idx"], Linkage::Public)
+            .unwrap();
+        let idx = bcx.fn_param(0);
+        let def_bb = bcx.create_block("def");
+        let mut targets = Vec::new();
+        for i in 0..512u64 {
+            let bb = bcx.create_block(&format!("c{i}"));
+            targets.push((i, bb));
+        }
+        bcx.switch(idx, def_bb, &targets, false);
+        for &(i, bb) in &targets {
+            bcx.switch_to_block(bb);
+            let c = bcx.iconst(i64_ty, (i * 3 + 7) as i64);
+            bcx.ret(&[c]);
+        }
+        bcx.switch_to_block(def_bb);
+        let def_c = bcx.iconst(i64_ty, 99999);
+        bcx.ret(&[def_c]);
+
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let f: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(backend.jit_function(fid).unwrap()) };
+        assert_eq!(f(0), 7);
+        assert_eq!(f(255), 255 * 3 + 7);
+        assert_eq!(f(511), 511 * 3 + 7);
+        assert_eq!(f(512), 99999);
+        assert_eq!(f(u64::MAX), 99999);
+
+        // Sparse 32-case switch -> must emit O(log N) binary search tree.
+        let (mut bcx, fid_sp) = backend
+            .build_function("sparse_sw", Some(i64_ty), &[i64_ty], &["idx"], Linkage::Public)
+            .unwrap();
+        let idx = bcx.fn_param(0);
+        let def_bb = bcx.create_block("def");
+        let mut sp_targets = Vec::new();
+        for i in 0..32u64 {
+            let bb = bcx.create_block(&format!("s{i}"));
+            sp_targets.push((i * 100_000, bb));
+        }
+        bcx.switch(idx, def_bb, &sp_targets, false);
+        for &(v, bb) in &sp_targets {
+            bcx.switch_to_block(bb);
+            let c = bcx.iconst(i64_ty, (v + 1) as i64);
+            bcx.ret(&[c]);
+        }
+        bcx.switch_to_block(def_bb);
+        let def_c = bcx.iconst(i64_ty, 77777);
+        bcx.ret(&[def_c]);
+
+        backend.verify_module().unwrap();
+        backend.optimize_module().unwrap();
+        let f_sp: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(backend.jit_function(fid_sp).unwrap()) };
+        assert_eq!(f_sp(0), 1);
+        assert_eq!(f_sp(1_500_000), 1_500_001);
+        assert_eq!(f_sp(3_100_000), 3_100_001);
+        assert_eq!(f_sp(12345), 77777);
     }
 }
