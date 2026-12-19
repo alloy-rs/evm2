@@ -281,7 +281,8 @@ struct FiberFuture<'a, R> {
 // SAFETY: The future may move between polls, but the coroutine stack itself is heap allocated and
 // is only resumed through `poll` with a fresh task context. Only `on_fiber_result*` return this
 // future as `Send`, and they require a `Send` closure. Code running on the fiber must not keep
-// thread-bound values, such as thread-local borrows, live across a suspension point.
+// thread-bound values, such as thread-local borrows, live across a suspension point; the
+// public `*_async_send` entrypoints are `unsafe` for that reason.
 unsafe impl<R> Send for FiberFuture<'_, R> {}
 
 impl<'a, R> FiberFuture<'a, R> {
@@ -828,7 +829,7 @@ mod tests {
         evm.evm_is_send::<InMemoryDB, Precompiles<BaseEvmTypes>>();
         let tx = test_tx(41);
 
-        let result = poll_ready(assert_send(evm.transact_async_send(&tx))).unwrap();
+        let result = poll_ready(assert_send(unsafe { evm.transact_async_send(&tx) })).unwrap();
 
         assert_eq!(result.result().tx_gas_used(), 42);
     }
@@ -851,7 +852,7 @@ mod tests {
         evm.evm_is_send_with_inspector::<InMemoryDB, Precompiles<BaseEvmTypes>, SendInspector>();
         let tx = test_tx(41);
 
-        let result = poll_ready(assert_send(evm.transact_async_send(&tx))).unwrap();
+        let result = poll_ready(assert_send(unsafe { evm.transact_async_send(&tx) })).unwrap();
 
         assert_eq!(result.result().tx_gas_used(), 42);
     }
@@ -868,7 +869,7 @@ mod tests {
         );
         let tx = test_tx(41);
 
-        drop(evm.transact_async_send(&tx));
+        drop(unsafe { evm.transact_async_send(&tx) });
     }
 
     #[test]
@@ -891,7 +892,7 @@ mod tests {
         evm.set_inspector(NonSendInspector { marker });
         let tx = test_tx(41);
 
-        drop(evm.transact_async_send(&tx));
+        drop(unsafe { evm.transact_async_send(&tx) });
     }
 
     #[test]
@@ -909,7 +910,7 @@ mod tests {
         evm.state_mut().set_initial(Db::new(NonSendDb { marker }));
         let tx = test_tx(41);
 
-        drop(evm.transact_async_send(&tx));
+        drop(unsafe { evm.transact_async_send(&tx) });
     }
 
     #[test]
@@ -931,7 +932,7 @@ mod tests {
         evm.overlay_db_mut();
         let tx = test_tx(41);
 
-        let result = poll_ready(assert_send(evm.transact_async_send(&tx))).unwrap();
+        let result = poll_ready(assert_send(unsafe { evm.transact_async_send(&tx) })).unwrap();
 
         assert_eq!(result.result().tx_gas_used(), 42);
     }
@@ -1044,9 +1045,9 @@ mod tests {
         );
         evm.evm_is_send::<InMemoryDB, Precompiles<BaseEvmTypes>>();
 
-        let result = poll_ready(assert_send(
-            evm.system_call_async_send(SystemTx::new(contract, Bytes::new())),
-        ))
+        let result = poll_ready(assert_send(unsafe {
+            evm.system_call_async_send(SystemTx::new(contract, Bytes::new()))
+        }))
         .unwrap()
         .discard();
 
@@ -1069,7 +1070,7 @@ mod tests {
         evm.evm_is_send::<InMemoryDB, Precompiles<BaseEvmTypes>>();
         evm.overlay_db_mut().db = Box::new(Db::new(NonSendDb { marker }));
 
-        drop(evm.system_call_async_send(SystemTx::new(contract, Bytes::new())));
+        drop(unsafe { evm.system_call_async_send(SystemTx::new(contract, Bytes::new())) });
     }
 
     #[test]
