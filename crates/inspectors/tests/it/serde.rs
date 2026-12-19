@@ -44,6 +44,7 @@ fn call_trace_preserves_entry_reservoir() {
         assert_eq!(rmp_serde::from_slice::<CallTrace>(&bytes).unwrap(), trace);
     }
 }
+
 #[test]
 fn legacy_call_log_keeps_its_serialized_shape() {
     let log = CallLog::default();

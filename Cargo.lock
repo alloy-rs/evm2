@@ -51,8 +51,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-consensus"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -78,8 +78,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-consensus-any"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -151,9 +151,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-eip8141"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a572d235bdc2034d1d25d12116f6ce12210cbff7e9ab987763f0f3d2bfcbf82"
+checksum = "a659a9ecc3839986f494ecad30d657a2c772ca26e82119939cf5b842218acad3"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -165,8 +165,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-eips"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -257,8 +257,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-network-primitives"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -415,8 +415,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-eth"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -436,8 +436,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-trace"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -450,8 +450,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-serde"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -606,8 +606,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-tx-macros"
-version = "2.8.0"
-source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#da104906c66c7ea0a3f08c2dfbebcf5c2ea33419"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -6225,7 +6225,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.52.0",
