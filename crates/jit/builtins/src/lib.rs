@@ -115,7 +115,27 @@ pub unsafe fn __revmc_builtin_div<T: EvmTypesHost>(rev![a, b]: &mut [EvmWord; 2]
 
 #[inline]
 pub unsafe fn __revmc_builtin_sdiv<T: EvmTypesHost>(rev![a, b]: &mut [EvmWord; 2]) {
-    *b = i256::i256_div(a.to_u256(), b.to_u256()).into();
+    let lhs = a.to_u256();
+    let rhs = b.to_u256();
+    // i128::MIN / -1 is positive 2^127 in the EVM. Fall back on overflow or division by zero.
+    *b = if let Some(a) = as_i128(lhs)
+        && let Some(b) = as_i128(rhs)
+        && let Some(q) = a.checked_div(b)
+    {
+        let sign = (q >> 127) as u64;
+        U256::from_limbs([q as u64, (q >> 64) as u64, sign, sign])
+    } else {
+        i256::i256_div(lhs, rhs)
+    }
+    .into();
+}
+
+/// Returns the low 128 bits only if their sign extension reproduces the entire word.
+#[inline]
+fn as_i128(value: U256) -> Option<i128> {
+    let [_, hi, upper, top] = value.into_limbs();
+    let sign = ((hi as i64) >> 63) as u64;
+    (upper == sign && top == sign).then_some(value.wrapping_to::<u128>() as i128)
 }
 
 #[inline]
@@ -1558,6 +1578,38 @@ mod tests {
 
                 let inspector = host.clear_inspector_as::<MessageInspector>().unwrap();
                 assert!(inspector.creates.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn sdiv_matches_full_width_at_sign_boundaries() {
+        let sign = U256::ONE << 127usize;
+        let min = U256::ONE << 255;
+        let values = [
+            U256::ZERO,
+            U256::ONE,
+            U256::MAX,
+            U256::from(3),
+            U256::from(3).wrapping_neg(),
+            sign - U256::ONE,
+            sign,
+            sign + U256::ONE,
+            sign.wrapping_neg() - U256::ONE,
+            sign.wrapping_neg(),
+            sign.wrapping_neg() + U256::ONE,
+            U256::ONE << 128,
+            U256::ONE << 192,
+            min - U256::ONE,
+            min,
+            min + U256::ONE,
+        ];
+        for lhs in values {
+            for rhs in values {
+                let mut stack = [rhs.into(), lhs.into()];
+                // SAFETY: Both operands are present, with the dividend on top.
+                unsafe { __revmc_builtin_sdiv::<BaseEvmTypes>(&mut stack) };
+                assert_eq!(stack[0].to_u256(), i256::i256_div(lhs, rhs), "{lhs} / {rhs}");
             }
         }
     }
