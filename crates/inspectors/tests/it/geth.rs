@@ -1055,7 +1055,8 @@ fn test_geth_eip8037_fields_follow_fork() {
         }
 
         let value = serde_json::to_value(&frame).unwrap();
-        assert_eq!(value.get("executionGasUsed").is_some(), enabled);
+        assert_eq!(value.get("regularGasUsed").is_some(), enabled);
+        assert!(value.get("executionGasUsed").is_none());
         assert_eq!(value.get("stateGasUsed").is_some(), enabled);
         assert_eq!(value.get("gasRefund").is_some(), enabled);
         if enabled {
@@ -1083,6 +1084,7 @@ fn test_geth_eip8037_fields_follow_fork() {
         );
         assert_eq!(frame.state_gas_used, enabled.then_some(U256::ZERO));
         assert_eq!(frame.gas_refund, enabled.then(|| U256::from(call_gas.refunded)));
+        assert_eq!(frame.state_gas_reservoir, enabled.then_some(U256::ZERO));
 
         // Empty-code calls do not initialize an interpreter, so the fork must also be captured at
         // frame entry.
@@ -1118,6 +1120,167 @@ fn test_geth_eip8037_fields_follow_fork() {
             .iter()
             .all(|log| log.state_gas_cost.is_none() && log.state_gas_reservoir.is_none())
     );
+}
+
+#[test]
+fn call_tracer_reports_entry_reservoir() {
+    const ACCOUNT_STATE_GAS: u64 = 183_600;
+    const SLOT_STATE_GAS: u64 = 97_920;
+    let caller = address!("1000000000000000000000000000000000000001");
+    let contract = address!("1000000000000000000000000000000000000002");
+    // Two calls toggle a slot and forward their reservoir to identity before returning. Then
+    // send value to a new account, create a contract with empty init code and selfdestruct.
+    let code = bytes!(
+        "5f5f5f5f5f60dd5af1505f5f5f5f5f60dd5af1505f5f5f5f60045afa505f5f5f5f600160ee5af1505f5f5ff05060eeff"
+    );
+    for (spec, gas_limit) in [
+        (SpecId::OSAKA, 1_000_000u64),
+        (SpecId::AMSTERDAM, 1_000_000),
+        (SpecId::AMSTERDAM, 20_000_000),
+    ] {
+        let reservoir = (spec == SpecId::AMSTERDAM).then_some(gas_limit.saturating_sub(1 << 24));
+        for mux in [false, true] {
+            for only_top_call in [false, true] {
+                let config = json!({"onlyTopCall": only_top_call});
+                let options = if mux {
+                    json!({"tracer": "muxTracer", "tracerConfig": {"callTracer": config}})
+                } else {
+                    json!({"tracer": "callTracer", "tracerConfig": config})
+                };
+                let inspector =
+                    DebugInspector::new(serde_json::from_value(options).unwrap()).unwrap();
+                let mut db = InMemoryDB::default();
+                db.insert_account_info(
+                    &caller,
+                    AccountInfo { balance: U256::from(u64::MAX), ..Default::default() },
+                );
+                db.insert_account_info(
+                    &contract,
+                    AccountInfo {
+                        balance: U256::ONE,
+                        code: Some(Bytecode::new_raw(code.clone())),
+                        ..Default::default()
+                    },
+                );
+                db.insert_account_info(
+                    &Address::with_last_byte(0xdd),
+                    AccountInfo {
+                        code: Some(Bytecode::new_raw(bytes!("600054156000555f5f5f5f60045afa5000"))),
+                        ..Default::default()
+                    },
+                );
+                let mut evm = Context::mainnet()
+                    .with_db(db)
+                    .modify_cfg_chained(|cfg| cfg.spec = spec)
+                    .build_mainnet_with_inspector(inspector);
+                let tx =
+                    TxEnv { caller, kind: TxKind::Call(contract), gas_limit, ..Default::default() };
+                let result = evm.inspect_tx(tx.clone()).unwrap();
+                assert!(result.result.is_success());
+                let (ctx, inspector) = evm.ctx_inspector();
+                let block = *ctx.block();
+                let trace = inspector
+                    .get_result(None, &tx.envelope(), &block, &result.tx_result, ctx.db_mut())
+                    .unwrap();
+                let output = serde_json::to_value(trace).unwrap();
+                let root = if mux { &output["callTracer"] } else { &output };
+                assert_eq!(
+                    root.get("stateGasReservoir").cloned(),
+                    reservoir.map(|value| json!(format!("0x{value:x}")))
+                );
+                if only_top_call {
+                    assert!(root.get("calls").is_none());
+                    continue;
+                }
+                let calls = root["calls"].as_array().unwrap();
+                assert_eq!(calls.len(), 6);
+                for (frame, charge) in [(&calls[0], 0), (&calls[1], SLOT_STATE_GAS)] {
+                    assert_eq!(frame["type"], "CALL");
+                    assert_eq!(
+                        frame.get("stateGasReservoir").cloned(),
+                        reservoir
+                            .map(|value| json!(format!("0x{:x}", value.saturating_sub(charge))))
+                    );
+                    let identity = &frame["calls"][0];
+                    assert_eq!(identity["type"], "STATICCALL");
+                    assert_eq!(
+                        identity.get("stateGasReservoir").cloned(),
+                        reservoir.map(|value| {
+                            let forwarded = if charge == 0 {
+                                value.saturating_sub(SLOT_STATE_GAS)
+                            } else {
+                                value.max(SLOT_STATE_GAS)
+                            };
+                            json!(format!("0x{forwarded:x}"))
+                        })
+                    );
+                }
+                assert_eq!(calls[2]["type"], "STATICCALL");
+                assert_eq!(
+                    calls[2].get("stateGasReservoir").cloned(),
+                    reservoir.map(|value| json!(format!("0x{value:x}")))
+                );
+                assert_eq!(calls[3]["type"], "CALL");
+                assert_eq!(calls[4]["type"], "CREATE");
+                for (frame, charge) in
+                    [(&calls[3], ACCOUNT_STATE_GAS), (&calls[4], 2 * ACCOUNT_STATE_GAS)]
+                {
+                    assert_eq!(
+                        frame.get("stateGasReservoir").cloned(),
+                        reservoir
+                            .map(|value| json!(format!("0x{:x}", value.saturating_sub(charge))))
+                    );
+                }
+                assert_eq!(calls[5]["type"], "SELFDESTRUCT");
+                assert_eq!(
+                    calls[5].get("stateGasReservoir").cloned(),
+                    reservoir.map(|_| json!("0x0"))
+                );
+                for frame in calls {
+                    for field in ["regularGasUsed", "stateGasUsed", "gasRefund"] {
+                        assert!(frame.get(field).is_none());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flat_call_tracer_reports_no_state_gas() {
+    // Calls a child that creates a storage slot, which the empty reservoir funds from execution
+    // gas.
+    let (contract, mut db) = contract_with_code(&hex!("5f5f5f5f5f60435af100"));
+    db.insert_account_info(
+        &Address::with_last_byte(0x43),
+        AccountInfo::default().with_code(Bytecode::new_raw(hex!("602a5f5500").to_vec().into())),
+    );
+    let inspector =
+        DebugInspector::new(serde_json::from_value(json!({"tracer": "flatCallTracer"})).unwrap())
+            .unwrap();
+    let mut evm = Context::mainnet()
+        .with_db(db)
+        .modify_cfg_chained(|cfg| cfg.spec = SpecId::AMSTERDAM)
+        .build_mainnet_with_inspector(inspector);
+    let tx = TxEnv { kind: TxKind::Call(contract), gas_limit: 1_000_000, ..Default::default() };
+    let result = evm.inspect_tx(tx.clone()).unwrap();
+    assert!(result.result.is_success());
+    let (ctx, inspector) = evm.ctx_inspector();
+    let block = *ctx.block();
+    let trace = inspector
+        .get_result(None, &tx.envelope(), &block, &result.tx_result, ctx.db_mut())
+        .unwrap();
+    let flat = serde_json::to_value(trace).unwrap();
+    let flat = flat.as_array().unwrap();
+    assert_eq!(flat.len(), 2);
+
+    // The child's gas includes the state gas it drew from execution gas.
+    let child_gas_used = flat[1]["result"]["gasUsed"].as_str().unwrap();
+    assert!(u64::from_str_radix(child_gas_used.trim_start_matches("0x"), 16).unwrap() > 97_920);
+    for frame in flat {
+        assert!(frame["action"].get("stateGasReservoir").is_none());
+        assert!(frame["result"].get("stateGasUsed").is_none());
+    }
 }
 
 #[test]

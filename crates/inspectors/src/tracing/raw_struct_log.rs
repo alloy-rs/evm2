@@ -29,8 +29,6 @@ use evm2::{
 use serde_json::value::RawValue;
 
 #[cfg(feature = "serde")]
-use alloy_primitives::U64;
-#[cfg(feature = "serde")]
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 /// Records the struct logs of geth's default tracer as JSON, without retaining the steps.
@@ -180,14 +178,14 @@ impl RawStructLogInspector {
         logs.extend_from_slice(gas.as_slice());
         if self.features.contains(EvmFeatures::EIP8037) {
             for (key, value) in [
-                (br#","executionGasUsed":"#.as_slice(), result.execution_gas_spent()),
+                (br#","regularGasUsed":"#.as_slice(), result.execution_gas_spent()),
                 (br#","stateGasUsed":"#.as_slice(), result.state_gas_spent()),
                 (br#","gasRefund":"#.as_slice(), result.final_refunded()),
             ] {
                 logs.extend_from_slice(key);
-                let mut word = [0; WORD_JSON_LEN];
-                let len = write_word(&mut word, &U256::from(value));
-                logs.extend_from_slice(&word[..len]);
+                let mut digits = ArrayBuf::<20>::new();
+                digits.u64(value);
+                logs.extend_from_slice(digits.as_slice());
             }
         }
         logs.extend_from_slice(br#","returnValue":"0x"#);
@@ -796,7 +794,8 @@ pub struct RawDefaultFrame {
     pub failed: bool,
     /// The gas used by the transaction, as its receipt reports it.
     pub gas: u64,
-    /// The execution gas used by the transaction, reported once EIP-8037 is active.
+    /// The regular (execution) gas used by the transaction, serialized as `regularGasUsed` and
+    /// reported once EIP-8037 is active.
     pub execution_gas_used: Option<u64>,
     /// The state gas used by the transaction, reported once EIP-8037 is active.
     pub state_gas_used: Option<u64>,
@@ -812,7 +811,7 @@ pub struct RawDefaultFrame {
 impl Serialize for RawDefaultFrame {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let gas_fields = [
-            ("executionGasUsed", self.execution_gas_used),
+            ("regularGasUsed", self.execution_gas_used),
             ("stateGasUsed", self.state_gas_used),
             ("gasRefund", self.gas_refund),
         ];
@@ -822,7 +821,7 @@ impl Serialize for RawDefaultFrame {
         frame.serialize_field("gas", &self.gas)?;
         for (key, gas) in gas_fields {
             match gas {
-                Some(gas) => frame.serialize_field(key, &U64::from(gas))?,
+                Some(gas) => frame.serialize_field(key, &gas)?,
                 None => frame.skip_field(key)?,
             }
         }

@@ -17,7 +17,16 @@ fn append_data(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
 }
 
-fn append_u64(out: &mut Vec<u8>, mut n: u64) {
+fn append_u64(out: &mut Vec<u8>, n: u64) {
+    append_quantity(out, b"\"0x", n);
+}
+
+/// Appends a signed quantity, such as Parity's `stateGasUsed`: `"-0x5"` for -5.
+fn append_i64(out: &mut Vec<u8>, n: i64) {
+    append_quantity(out, if n < 0 { b"\"-0x" } else { b"\"0x" }, n.unsigned_abs());
+}
+
+fn append_quantity(out: &mut Vec<u8>, prefix: &[u8], mut n: u64) {
     const HEX: &[u8] = b"0123456789abcdef";
     let mut digits = [0; 16];
     let mut i = 16;
@@ -29,7 +38,7 @@ fn append_u64(out: &mut Vec<u8>, mut n: u64) {
             break;
         }
     }
-    out.extend_from_slice(b"\"0x");
+    out.extend_from_slice(prefix);
     out.extend_from_slice(&digits[i..]);
     out.push(b'"');
 }
@@ -96,6 +105,10 @@ fn parity_node(
     });
     out.extend_from_slice(br#"","gas":"#);
     append_u64(out, t.gas_limit);
+    if let Some(reservoir) = t.state_gas_reservoir {
+        out.extend_from_slice(br#","stateGasReservoir":"#);
+        append_u64(out, reservoir);
+    }
     out.extend_from_slice(br#","input":"#);
     append_data(out, &t.data);
     out.extend_from_slice(br#","to":"#);
@@ -103,7 +116,12 @@ fn parity_node(
     out.extend_from_slice(br#","value":"#);
     value(out, t.value);
     out.extend_from_slice(br#"},"result":{"gasUsed":"#);
-    append_u64(out, if idx == 0 { root_gas } else { t.gas_used });
+    // The root reports the transaction gas used, as the builder overrides it.
+    append_u64(out, if idx == 0 { root_gas } else { n.parity_gas_used() });
+    if let Some(state_gas_used) = n.parity_state_gas_used() {
+        out.extend_from_slice(br#","stateGasUsed":"#);
+        append_i64(out, state_gas_used);
+    }
     out.extend_from_slice(br#","output":"#);
     append_data(out, &t.output);
     out.extend_from_slice(br#"},"subtraces":"#);
