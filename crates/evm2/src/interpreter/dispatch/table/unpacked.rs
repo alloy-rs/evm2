@@ -83,7 +83,7 @@ extern_table! {
         mut stack: Stack<'_>,
         state: &mut InterpreterState<'_, '_, T>,
     ) -> InstrFnRet {
-        let (pc, ()) = super::dispatch_inner::<T, C, ()>(pc, stack.as_mut(), (), state, OP);
+        let (pc, ()) = super::dispatch_inner::<T, C, ()>(pc, stack.as_mut(), (), state, OP, false);
         Cursor::new(pc, stack.len)
     }
 }
