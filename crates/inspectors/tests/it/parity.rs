@@ -229,6 +229,7 @@ fn test_parity_call_selfdestruct() {
             from: caller,
             call_type: CallType::Call,
             gas: traces.trace[0].action.as_call().unwrap().gas,
+            state_gas_reservoir: None,
             input: input.into(),
             to,
             value: U256::ZERO,
@@ -1531,3 +1532,6 @@ mod oog_cost;
 
 #[path = "parity/state_gas_cost.rs"]
 mod state_gas_cost;
+
+#[path = "parity/state_gas_trace.rs"]
+mod state_gas_trace;

@@ -318,6 +318,7 @@ impl TracingInspector {
     pub fn set_transaction_gas_used(&mut self, gas_used: u64) {
         if let Some(node) = self.traces.arena.first_mut() {
             node.trace.gas_used = gas_used;
+            node.trace.state_gas_spilled = 0;
         }
     }
 
@@ -492,6 +493,7 @@ impl TracingInspector {
         kind: CallKind,
         caller: Address,
         gas_limit: u64,
+        state_gas_reservoir: Option<u64>,
         maybe_precompile: Option<bool>,
     ) {
         // find an empty steps vec or create a new one
@@ -512,6 +514,7 @@ impl TracingInspector {
                 caller,
                 maybe_precompile,
                 gas_limit,
+                state_gas_reservoir,
                 steps,
                 ..Default::default()
             },
@@ -536,6 +539,9 @@ impl TracingInspector {
         let trace = &mut node.trace;
 
         trace.gas_used = result.gas.spent();
+        // The executor settles the gas before this hook, so a failed frame has none left.
+        trace.state_gas_used = result.gas.state_gas_spent();
+        trace.state_gas_spilled = result.gas.state_gas_spilled();
         trace.gas_refund_counter = result.gas.refunded().max(0) as u64;
 
         trace.status = Some(result.stop);
@@ -833,7 +839,12 @@ impl TracingInspector {
         let gas_remaining_after = (step.is_call_like_op()
             || remaining != step.gas_remaining.saturating_sub(step.gas_cost))
         .then_some(remaining);
-        if gas_remaining_after.is_some()
+        // Likewise, the reservoir after the step is only recorded when the step changed it.
+        let state_gas_reservoir_after = step
+            .state_gas_reservoir
+            .map(|_| interp.gas().reservoir())
+            .filter(|after| step.state_gas_reservoir != Some(*after));
+        if (gas_remaining_after.is_some() || state_gas_reservoir_after.is_some())
             && node.trace.step_deltas.last().is_none_or(|delta| delta.step != step_idx)
         {
             node.trace.step_deltas.push(StepDelta { step: step_idx, ..Default::default() });
@@ -842,6 +853,7 @@ impl TracingInspector {
             node.trace.step_deltas.last_mut().filter(|delta| delta.step == step_idx)
         {
             delta.gas_remaining_after = gas_remaining_after;
+            delta.state_gas_reservoir_after = state_gas_reservoir_after;
             // Call results and returned memory are already available in evm2's `step_end`.
             if self.config.record_step_deltas {
                 if step.is_call_like_op()
@@ -973,6 +985,7 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
             message.kind.into(),
             from,
             message.gas_limit,
+            self.features.contains(EvmFeatures::EIP8037).then_some(message.reservoir),
             maybe_precompile,
         );
 
@@ -1016,6 +1029,7 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
             message.kind.into(),
             message.caller,
             message.gas_limit,
+            self.features.contains(EvmFeatures::EIP8037).then_some(message.reservoir),
             Some(false),
         );
         self.budget.halt(interp, false);
@@ -1241,6 +1255,7 @@ mod tests {
             CallKind::Call,
             Address::ZERO,
             0,
+            None,
             None,
         );
         let event = Log::default();

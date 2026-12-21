@@ -74,11 +74,13 @@ impl ParityTraceBuilder {
     ///
     /// The root trace's gasUsed should mirror the actual gas used by the transaction.
     ///
-    /// This allows setting it manually by consuming the execution result's gas for example.
+    /// This allows setting it manually by consuming the execution result's gas for example. The
+    /// root then reports `gas_used` as is, without leaving out state gas drawn from execution gas.
     #[inline]
     pub fn set_transaction_gas_used(&mut self, gas_used: u64) {
         if let Some(node) = self.nodes.first_mut() {
             node.trace.gas_used = gas_used;
+            node.trace.state_gas_spilled = 0;
         }
     }
 
@@ -336,6 +338,11 @@ impl ParityTraceBuilder {
             used: delta
                 .and_then(|delta| delta.gas_remaining_after)
                 .unwrap_or_else(|| step.gas_remaining.saturating_sub(step.gas_cost)),
+            // Like ethereum/execution-apis#895, an empty reservoir is omitted.
+            state_used: delta
+                .and_then(|delta| delta.state_gas_reservoir_after)
+                .or(step.state_gas_reservoir)
+                .filter(|reservoir| *reservoir != 0),
             push: step.push_stack.clone().unwrap_or_default().into(),
             mem: delta.and_then(|delta| delta.memory.clone()),
             store: delta.and_then(|delta| delta.store),
@@ -344,6 +351,8 @@ impl ParityTraceBuilder {
         VmInstruction {
             pc: step.pc as usize,
             cost: step.gas_cost,
+            // Only a nonzero charge is recorded, and a halted step reports no cost.
+            state_gas_cost: step.state_gas_cost().filter(|_| !halted),
             ex: maybe_execution,
             sub: maybe_sub_call,
             op: Some(step.op.to_string()),
@@ -454,17 +463,26 @@ pub(crate) fn flat_call_traces(
             .copied()
             .filter(move |&i| !filtering || !exclusion.excludes(&nodes[i]));
         let mut trace = node.parity_transaction_trace(address);
+        // The flat call tracer reports no EIP-8037 state gas, and a frame's `gasUsed` includes the
+        // state gas it drew from execution gas.
+        match &mut trace.action {
+            Action::Call(action) => action.state_gas_reservoir = None,
+            Action::Create(action) => action.state_gas_reservoir = None,
+            _ => {}
+        }
+        let used = if idx == 0 { gas_used } else { node.trace.gas_used };
+        match &mut trace.result {
+            Some(TraceOutput::Call(CallOutput { gas_used, state_gas_used, .. }))
+            | Some(TraceOutput::Create(CreateOutput { gas_used, state_gas_used, .. })) => {
+                *gas_used = used;
+                *state_gas_used = None;
+            }
+            None => {}
+        }
         let error = node.trace.as_error_msg(TraceStyle::Geth);
         trace.error = if convert { error.map(convert_flat_error) } else { error };
         if filtering {
             trace.subtraces = children.clone().count();
-        }
-        if idx == 0 {
-            match &mut trace.result {
-                Some(TraceOutput::Call(out)) => out.gas_used = gas_used,
-                Some(TraceOutput::Create(out)) => out.gas_used = gas_used,
-                None => {}
-            }
         }
         let last = selfdestruct_child(node, &mut trace);
         (trace, children, last)
