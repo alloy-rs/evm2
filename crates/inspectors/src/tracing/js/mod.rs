@@ -817,12 +817,6 @@ impl JsInspector {
             // struct logger counts it.
             pending.gas_before.saturating_sub(interp.gas().remaining_excluding_state_spill())
         };
-        // Initcode runs without calldata, the log reports the initcode itself as the input.
-        let input = if interp.message().kind.is_create() {
-            interp.original_bytecode_slice()
-        } else {
-            interp.input()
-        };
         let info = StepInfo {
             cost,
             refund: refund.max(0) as u64,
@@ -832,7 +826,7 @@ impl JsInspector {
             caller: interp.message().caller,
             contract: interp.message().destination,
             value: call.contract.value,
-            input,
+            input: interp.input(),
         };
         // Geth fills the log in its step hook, which a tracer without `step` never runs, so
         // `fault` sees an empty log with only the error set.
