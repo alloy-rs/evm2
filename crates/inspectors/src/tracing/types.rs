@@ -17,7 +17,7 @@ use alloy_rpc_types_trace::{
         TransactionTrace,
     },
 };
-use core::ops::Range;
+use core::{num::NonZeroU64, ops::Range};
 use evm2::{
     EvmFeatures, EvmTypesHost,
     interpreter::{
@@ -897,7 +897,7 @@ impl CallTraceStep {
     /// step cost leaves out.
     #[inline]
     pub fn gas_cost_with_forwarded(&self) -> Option<u64> {
-        self.extra.as_deref()?.gas_cost_with_forwarded
+        self.extra.as_deref()?.gas_cost_with_forwarded.map(NonZeroU64::get)
     }
 
     /// Returns the immediate bytes of the step.
@@ -939,7 +939,7 @@ pub struct CallTraceStepExtra {
     pub state_gas_cost: Option<i64>,
     /// Cost of a CREATE or CREATE2 with the gas it gave its child included, which the step cost
     /// leaves out.
-    pub gas_cost_with_forwarded: Option<u64>,
+    pub gas_cost_with_forwarded: Option<NonZeroU64>,
     /// Immediate bytes of the step
     pub immediate_bytes: Option<Bytes>,
     /// Optional complementary decoded step data.
@@ -1343,7 +1343,7 @@ mod step_serde {
                 extra: CallTraceStepExtra {
                     returndata: step.returndata,
                     state_gas_cost: step.state_gas_cost,
-                    gas_cost_with_forwarded: step.gas_cost_with_forwarded,
+                    gas_cost_with_forwarded: step.gas_cost_with_forwarded.and_then(NonZeroU64::new),
                     immediate_bytes: step.immediate_bytes,
                     decoded: step.decoded,
                 }

@@ -18,9 +18,11 @@ fn trace_json(selfdestruct: &str) -> String {
 /// The boxed step and selfdestruct data serialize as fields of the step and of the call trace.
 #[test]
 fn call_trace_serializes_as_flat_structs() {
-    for step in [FULL_STEP, EMPTY_STEP] {
+    let create_step =
+        EMPTY_STEP.replace(r#""gas_cost_with_forwarded":null"#, r#""gas_cost_with_forwarded":6"#);
+    for step in [FULL_STEP, EMPTY_STEP, &create_step] {
         let value = serde_json::from_str::<CallTraceStep>(step).unwrap();
-        assert_eq!(value.extra.is_some(), step == FULL_STEP);
+        assert_eq!(value.extra.is_some(), step != EMPTY_STEP);
         assert_eq!(serde_json::to_string(&value).unwrap(), step);
     }
 

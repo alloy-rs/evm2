@@ -343,7 +343,7 @@ impl ParityTraceBuilder {
 
         VmInstruction {
             pc: step.pc as usize,
-            // Parity counts the gas a creation gives its child in the step cost, as geth does not.
+            // Unlike geth, Parity counts the gas a creation gives its child in the step cost.
             cost: step.gas_cost_with_forwarded().unwrap_or(step.gas_cost),
             ex: maybe_execution,
             sub: maybe_sub_call,

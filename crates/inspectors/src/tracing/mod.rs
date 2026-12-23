@@ -13,7 +13,7 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use alloy_rpc_types_trace::{geth::FlatCallConfig, parity::StorageDelta};
-use core::{mem, ops::Range};
+use core::{mem, num::NonZeroU64, ops::Range};
 use evm2::{
     EvmFeatures, EvmTypes, Inspector, InspectorConfig, OpcodeSet, SpecId,
     evm::PrewarmSet,
@@ -756,8 +756,9 @@ impl TracingInspector {
                 && let Some(step) =
                     self.traces.arena[pending.trace_idx].trace.steps.get_mut(pending.step_idx)
             {
-                step.extra.get_or_insert_default().gas_cost_with_forwarded =
-                    Some(pending.gas_before.saturating_sub(gas.remaining_excluding_state_spill()));
+                step.extra.get_or_insert_default().gas_cost_with_forwarded = NonZeroU64::new(
+                    pending.gas_before.saturating_sub(gas.remaining_excluding_state_spill()),
+                );
             }
         }
     }
