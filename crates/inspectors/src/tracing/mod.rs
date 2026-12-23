@@ -601,14 +601,15 @@ impl TracingInspector {
         // number of steps even when they copy no memory, as with a parity `vmTrace` of a tight
         // loop.
         let within_limits = self.within_step_limits() && self.config.should_record_opcode(op);
-        let past_struct_logs =
-            self.config.struct_log_limit.is_some_and(|limit| self.struct_log_len > limit.get());
-        if within_limits && past_struct_logs {
-            // The step limit spans roots, so it also counts the steps no struct log needs.
-            self.recorded_steps += 1;
-        }
+        // The step limit spans roots, so it also counts the steps no struct log needs.
+        self.recorded_steps += u64::from(within_limits);
+        // Under a struct log limit, only the steps the struct logs can still show are needed.
+        let in_struct_logs = self.config.struct_log_limit.is_none_or(|limit| {
+            self.struct_log_len <= limit.get()
+                && self.trace_stack.last().is_some_and(|entry| entry.in_struct_logs)
+        });
         let record = within_limits
-            && !past_struct_logs
+            && in_struct_logs
             && self.budget.reserve(self.step_record_size(op, interp));
         if !record {
             // Push a sentinel so that the upcoming `step_end` stays paired with this step.
@@ -616,7 +617,6 @@ impl TracingInspector {
             return;
         }
 
-        self.recorded_steps += 1;
         let node = &mut self.traces.arena[trace_idx];
 
         // Reuse the memory from the previous step if:
@@ -649,9 +649,7 @@ impl TracingInspector {
         } else {
             None
         };
-        if self.config.struct_log_limit.is_some()
-            && self.trace_stack.last().is_some_and(|entry| entry.in_struct_logs)
-        {
+        if self.config.struct_log_limit.is_some() {
             let stack_len = stack.as_deref().map_or(0, struct_log_stack_len);
             let memory_len = memory
                 .as_ref()

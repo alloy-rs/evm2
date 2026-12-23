@@ -25,8 +25,9 @@ pub struct TracingInspectorConfig {
     /// Maximum number of opcode steps to capture across all calls in a transaction.
     /// `None` means unlimited. Execution continues after capture stops.
     pub step_limit: Option<NonZeroU64>,
-    /// Geth's `limit` on the bytes of struct log JSON. `None` means unlimited. Capture stops once
-    /// the recorded steps exceed it, assuming the struct logs are built with the same options.
+    /// Geth's `limit` on the bytes of struct log JSON. `None` means unlimited. Only the steps that
+    /// the struct logs within the limit can show are captured, assuming they are built with the
+    /// same options.
     pub struct_log_limit: Option<NonZeroU64>,
     /// Whether to record individual memory snapshots.
     pub record_memory_snapshots: bool,
