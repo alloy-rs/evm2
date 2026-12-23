@@ -2,7 +2,7 @@
 
 use crate::tracing::{
     TraceLimits,
-    builder::geth::{struct_log_header_len, struct_log_stack_len},
+    builder::geth::{struct_log_header_len, struct_log_memory_len, struct_log_stack_len},
     config::{TraceStyle, geth_step_limit},
     limits::TraceBudget,
     step_refund_counter, storage_change,
@@ -430,7 +430,7 @@ impl RawStructLogInspector {
             );
             len += self.tail.len;
             len += return_data.map_or(0, Tail::return_data_len);
-            len += memory.map_or(0, Tail::memory_len);
+            len += memory.map_or(0, struct_log_memory_len);
             if !self.budget.reserve(len) {
                 self.step = StepState::Skipped;
                 return;
@@ -1003,11 +1003,6 @@ impl Tail {
         self.push(b"\"");
     }
 
-    /// Returns the bytes [`Self::push_memory`] writes for `memory`, which must not be empty.
-    const fn memory_len(memory: &[u8]) -> usize {
-        MEMORY_KEY.len() + memory.len().div_ceil(32) * (WORD_JSON_LEN + 1)
-    }
-
     /// Writes `memory`, which must not be empty, as 32-byte chunks, the last one padded with
     /// zeros.
     fn push_memory(&mut self, memory: &[u8]) {
@@ -1404,7 +1399,7 @@ mod tests {
             let mut tail = Tail::default();
             tail.push_memory(&memory);
             assert_eq!(tail.as_slice(), format!(",\"memory\":{chunks}").as_bytes());
-            assert_eq!(tail.len, Tail::memory_len(&memory));
+            assert_eq!(tail.len, struct_log_memory_len(&memory));
 
             tail.clear();
             tail.push_return_data(&memory);

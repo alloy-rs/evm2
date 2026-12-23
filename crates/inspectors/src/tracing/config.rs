@@ -25,6 +25,9 @@ pub struct TracingInspectorConfig {
     /// Maximum number of opcode steps to capture across all calls in a transaction.
     /// `None` means unlimited. Execution continues after capture stops.
     pub step_limit: Option<NonZeroU64>,
+    /// Geth's `limit` on the bytes of struct log JSON. `None` means unlimited. Capture stops once
+    /// the recorded steps exceed it, assuming the struct logs are built with the same options.
+    pub struct_log_limit: Option<NonZeroU64>,
     /// Whether to record individual memory snapshots.
     pub record_memory_snapshots: bool,
     /// Whether to record individual stack snapshots.
@@ -59,6 +62,7 @@ impl TracingInspectorConfig {
             record_steps: true,
             record_bytecode: true,
             step_limit: None,
+            struct_log_limit: None,
             record_memory_snapshots: true,
             record_stack_snapshots: StackSnapshotType::All,
             record_state_diff: true,
@@ -78,6 +82,7 @@ impl TracingInspectorConfig {
             record_steps: false,
             record_bytecode: false,
             step_limit: None,
+            struct_log_limit: None,
             record_memory_snapshots: false,
             record_stack_snapshots: StackSnapshotType::None,
             record_state_diff: false,
@@ -99,6 +104,7 @@ impl TracingInspectorConfig {
             record_steps: false,
             record_bytecode: false,
             step_limit: None,
+            struct_log_limit: None,
             record_memory_snapshots: false,
             record_stack_snapshots: StackSnapshotType::None,
             record_state_diff: false,
@@ -142,6 +148,7 @@ impl TracingInspectorConfig {
             record_steps: true,
             record_bytecode: false,
             step_limit: None,
+            struct_log_limit: None,
             record_memory_snapshots: false,
             record_stack_snapshots: StackSnapshotType::Full,
             record_state_diff: true,
@@ -181,6 +188,7 @@ impl TracingInspectorConfig {
             // The limit counts bytes of JSON, and a struct log takes at least that many, so the
             // trace never needs more steps.
             step_limit: geth_step_limit(config),
+            struct_log_limit: config.limit.and_then(NonZeroU64::new),
             record_memory_snapshots: config.is_memory_enabled(),
             record_stack_snapshots: if config.disable_stack.unwrap_or_default() {
                 StackSnapshotType::None
@@ -229,6 +237,8 @@ impl TracingInspectorConfig {
             } else {
                 other.step_limit
             };
+            // The JSON size depends on what each consumer outputs, so two of them share no limit.
+            self.struct_log_limit = other.struct_log_limit.filter(|_| !self.record_steps);
         }
         self.record_inputs |= other.record_inputs;
         self.record_steps |= other.record_steps;
@@ -515,9 +525,12 @@ mod tests {
             let mut merged = limited;
             merged.merge(other);
             assert_eq!(merged.step_limit, expected);
+            let expected_len = limited.struct_log_limit.filter(|_| !other.record_steps);
+            assert_eq!(merged.struct_log_limit, expected_len);
             let mut reversed = other;
             reversed.merge(limited);
             assert_eq!(reversed.step_limit, expected);
+            assert_eq!(reversed.struct_log_limit, expected_len);
         }
     }
 
