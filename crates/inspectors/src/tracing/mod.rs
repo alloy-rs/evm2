@@ -13,7 +13,7 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use alloy_rpc_types_trace::{geth::FlatCallConfig, parity::StorageDelta};
-use core::{mem, ops::Range};
+use core::{mem, num::NonZeroU64, ops::Range};
 use evm2::{
     EvmFeatures, EvmTypes, Inspector, InspectorConfig, OpcodeSet, SpecId,
     evm::PrewarmSet,
@@ -719,11 +719,13 @@ impl TracingInspector {
         } else {
             0
         };
-        // The state gas cost is only known in `step_end`, so every EIP-8037 step may need it.
+        // The state gas cost is only known in `step_end`, so every EIP-8037 step may need it, and
+        // so may a creation, for the gas it forwards.
         let has_extra = (self.config.record_returndata_snapshots
             && !interp.return_data().is_empty())
             || (self.config.record_immediate_bytes && immediate_size(op.get()) != 0)
-            || interp.version().feature(EvmFeatures::EIP8037);
+            || interp.version().feature(EvmFeatures::EIP8037)
+            || matches!(op.get(), op::CREATE | op::CREATE2);
         let extra = if has_extra { size_of::<CallTraceStepExtra>() } else { 0 };
         let delta = if self.config.record_step_deltas { size_of::<StepDelta>() } else { 0 };
         size_of::<CallTraceStep>()
@@ -749,6 +751,15 @@ impl TracingInspector {
                 gas: gas.remaining_excluding_state_spill().saturating_add(forwarded),
                 state_gas_spent: gas.state_gas_spent(),
             });
+            // A create step's cost leaves out the gas it forwards, which Parity counts.
+            if forwarded != 0
+                && let Some(step) =
+                    self.traces.arena[pending.trace_idx].trace.steps.get_mut(pending.step_idx)
+            {
+                step.extra.get_or_insert_default().gas_cost_with_forwarded = NonZeroU64::new(
+                    pending.gas_before.saturating_sub(gas.remaining_excluding_state_spill()),
+                );
+            }
         }
     }
 

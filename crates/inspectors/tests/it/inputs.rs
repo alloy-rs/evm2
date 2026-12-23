@@ -231,6 +231,17 @@ fn byte_budget_covers_immediates_and_memory_deltas() {
 }
 
 #[test]
+fn byte_budget_counts_the_boxed_cost_of_a_creation() {
+    // A CREATE boxes its cost with the gas it forwards. Its empty initcode runs no steps.
+    let config = TracingInspectorConfig::none().steps();
+    let inspector = inspect(&hex!("5f5f5ff000"), config);
+    assert_eq!(
+        inspector.recorded_bytes(),
+        5 * step_record_bytes(config) + size_of::<CallTraceStepExtra>()
+    );
+}
+
+#[test]
 fn byte_budget_counts_steps_and_stack_snapshots() {
     let code = hex!("60015f5200");
     for config in [
