@@ -713,19 +713,26 @@ fn raw_struct_logs_follow_only_visible_frames_and_keep_stopped_steps() {
 #[test]
 fn typed_struct_logs_stop_copying_memory_at_the_limit() {
     // Expand the memory to 256 KiB, then keep writing to it.
-    let code = [hex!("5f6203ffe052").to_vec(), hex!("5f5f52").repeat(600)].concat();
-    let config = GethDefaultTracingOptions {
-        enable_memory: Some(true),
-        limit: Some(65_536),
-        ..Default::default()
-    };
-    let inspector = TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
-    let mut evm = Context::mainnet().with_db(db_with(code)).build_mainnet_with_inspector(inspector);
-    assert!(evm.inspect_tx(call_contract()).unwrap().result.is_success());
-    let (_, inspector) = evm.ctx_inspector();
-    let logs = inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs;
-    assert_eq!(logs.len(), 4);
-    assert_eq!(inspector.traces().nodes()[0].trace.steps.len(), logs.len());
+    let memory = [hex!("5f6203ffe052").to_vec(), hex!("5f5f52").repeat(600)].concat();
+    // Grow the stack without touching the memory.
+    let stack = vec![op::PUSH0; 80];
+    for (code, limit, expected_logs, expected_steps) in
+        [(memory, 65_536, 4, 4), (stack, 1_000, 11, 12)]
+    {
+        let config = GethDefaultTracingOptions {
+            enable_memory: Some(true),
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let inspector = TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
+        let mut evm =
+            Context::mainnet().with_db(db_with(code)).build_mainnet_with_inspector(inspector);
+        assert!(evm.inspect_tx(call_contract()).unwrap().result.is_success());
+        let (_, inspector) = evm.ctx_inspector();
+        let logs = inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs;
+        assert_eq!(logs.len(), expected_logs);
+        assert_eq!(inspector.traces().nodes()[0].trace.steps.len(), expected_steps);
+    }
 }
 
 #[test]
