@@ -237,9 +237,9 @@ impl TracingInspectorConfig {
             } else {
                 other.step_limit
             };
-            // The JSON size depends on what each consumer outputs, so two of them share no limit.
-            self.struct_log_limit = other.struct_log_limit.filter(|_| !self.record_steps);
         }
+        // The JSON size depends on what a single consumer outputs, so a merged config has no limit.
+        self.struct_log_limit = None;
         self.record_inputs |= other.record_inputs;
         self.record_steps |= other.record_steps;
         self.record_bytecode |= other.record_bytecode;
@@ -525,12 +525,11 @@ mod tests {
             let mut merged = limited;
             merged.merge(other);
             assert_eq!(merged.step_limit, expected);
-            let expected_len = limited.struct_log_limit.filter(|_| !other.record_steps);
-            assert_eq!(merged.struct_log_limit, expected_len);
+            assert_eq!(merged.struct_log_limit, None);
             let mut reversed = other;
             reversed.merge(limited);
             assert_eq!(reversed.step_limit, expected);
-            assert_eq!(reversed.struct_log_limit, expected_len);
+            assert_eq!(reversed.struct_log_limit, None);
         }
     }
 
