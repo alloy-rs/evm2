@@ -97,6 +97,13 @@ pub(crate) fn struct_log_stack_len(stack: &[U256]) -> usize {
     10 + words + stack.len().saturating_sub(1) + 1
 }
 
+/// Size of the memory field, including the key, quotes, hex prefixes and separators. The memory
+/// must not be empty.
+pub(crate) const fn struct_log_memory_len(memory: &[u8]) -> usize {
+    // Each chunk of 32 bytes takes a quoted `0x`-prefixed word and a separator or the bracket.
+    11 + memory.len().div_ceil(32) * (2 + 2 + 64 + 1)
+}
+
 const fn digits(value: u64) -> usize {
     match value.checked_ilog10() {
         Some(log) => log as usize + 1,

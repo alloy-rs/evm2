@@ -30,6 +30,7 @@ impl TopCall<'_> {
         tracer.trace_stack.push(TraceStackEntry {
             trace_idx: TraceStackEntry::HIDDEN,
             log_count: tracer.log_count,
+            in_struct_logs: false,
         });
         tracer.budget.halt(interp, false);
         true

@@ -711,6 +711,100 @@ fn raw_struct_logs_follow_only_visible_frames_and_keep_stopped_steps() {
 }
 
 #[test]
+fn typed_struct_logs_stop_copying_memory_at_the_limit() {
+    // Expand the memory to 256 KiB, then keep writing to it.
+    let memory = [hex!("5f6203ffe052").to_vec(), hex!("5f5f52").repeat(600)].concat();
+    // Grow the stack without touching the memory.
+    let stack = vec![op::PUSH0; 80];
+    for (code, limit, expected_logs, expected_steps) in
+        [(memory, 65_536, 4, 4), (stack, 1_000, 11, 12)]
+    {
+        let config = GethDefaultTracingOptions {
+            enable_memory: Some(true),
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let inspector = TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
+        let mut evm =
+            Context::mainnet().with_db(db_with(code)).build_mainnet_with_inspector(inspector);
+        assert!(evm.inspect_tx(call_contract()).unwrap().result.is_success());
+        let (_, inspector) = evm.ctx_inspector();
+        let logs = inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs;
+        assert_eq!(logs.len(), expected_logs);
+        assert_eq!(inspector.traces().nodes()[0].trace.steps.len(), expected_steps);
+    }
+}
+
+#[test]
+fn typed_struct_logs_skip_hidden_frames_under_a_limit() {
+    // Expand the memory to 256 KiB, then keep writing to it.
+    let code = [hex!("5f6203ffe052").to_vec(), hex!("5f5f52").repeat(600)].concat();
+    let spec = SpecId::CANCUN;
+    for (limit, expected_steps) in [(Some(65_536), 0), (None, 1_804)] {
+        let config =
+            GethDefaultTracingOptions { enable_memory: Some(true), limit, ..Default::default() };
+        let mut inspector =
+            TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            Default::default(),
+            ethereum_tx_registry(spec),
+            db_with(Vec::new()),
+            Precompiles::base(spec),
+        );
+        evm.set_inspector(&mut inspector);
+        // A top-level message above depth zero, as in a batch transaction, has no struct logs.
+        let mut message = MessageExt {
+            depth: 1,
+            destination: CONTRACT,
+            code: Bytecode::new_raw(code.clone().into()),
+            gas_limit: 2_000_000,
+            ..Default::default()
+        };
+        assert!(evm.execute_message(&mut message).unwrap().is_success());
+        drop(evm);
+        let logs = inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs;
+        assert!(logs.is_empty());
+        assert_eq!(inspector.traces().nodes()[1].trace.steps.len(), expected_steps);
+    }
+}
+
+#[test]
+fn a_limit_keeps_the_steps_of_a_message_attached_to_the_root() {
+    // The root ends with a call that fails before it enters a child, so the struct logs show the
+    // next message above depth zero, which the arena attaches to the root, as that child.
+    let run = |limit| {
+        let spec = SpecId::CANCUN;
+        let config = GethDefaultTracingOptions { limit, ..Default::default() };
+        let mut inspector =
+            TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            Default::default(),
+            ethereum_tx_registry(spec),
+            db_with(Vec::new()),
+            Precompiles::base(spec),
+        );
+        evm.set_inspector(&mut inspector);
+        for (depth, code) in [(0, vec![op::CALL]), (1, vec![op::PUSH0, op::STOP])] {
+            let mut message = MessageExt {
+                depth,
+                destination: CONTRACT,
+                code: Bytecode::new_raw(code.into()),
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            evm.execute_message(&mut message).unwrap();
+        }
+        drop(evm);
+        inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs
+    };
+    let expected = run(None);
+    assert_eq!(expected.iter().map(|log| &*log.op).collect::<Vec<_>>(), ["CALL", "PUSH0", "STOP"]);
+    assert_eq!(run(Some(10_000)), expected);
+}
+
+#[test]
 fn raw_frame_serializes_its_actual_field_count() {
     for mask in 0..8 {
         let frame = RawDefaultFrame {
@@ -732,8 +826,7 @@ fn a_second_root_replaces_the_first_roots_steps_and_storage() {
     let first = [call(op::CALL, WRITER, ALL_GAS), hex!("600260015500").to_vec()].concat();
     let second = [call(op::CALL, RETURNER, ALL_GAS), hex!("60075400").to_vec()].concat();
     let run = |mode, limit, include_first: bool| {
-        let config =
-            GethDefaultTracingOptions { limit, disable_stack: Some(true), ..Default::default() };
+        let config = GethDefaultTracingOptions { limit, ..Default::default() };
         let mut tracer = DebugInspector::new_with_struct_log_mode(
             GethDebugTracingOptions { config, ..Default::default() },
             mode,
@@ -777,10 +870,11 @@ fn a_second_root_replaces_the_first_roots_steps_and_storage() {
     for mode in [StructLogMode::Typed, StructLogMode::Raw] {
         assert_eq!(run(mode, None, true), expected);
     }
-    for limit in [48, 1_050, 4_000] {
+    for limit in (48..4_000).step_by(50) {
         assert_eq!(
             run(StructLogMode::Raw, Some(limit), true),
-            run(StructLogMode::Typed, Some(limit), true)
+            run(StructLogMode::Typed, Some(limit), true),
+            "{limit}"
         );
     }
 }
