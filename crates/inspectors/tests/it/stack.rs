@@ -53,3 +53,22 @@ fn test_top_stack_snapshots_match_the_top_of_full_snapshots() {
         assert_eq!(top.as_deref(), Some(full_top));
     }
 }
+
+#[test]
+fn test_failed_push_records_no_push_stack() {
+    let mut insp = TracingInspector::new(
+        TracingInspectorConfig::none().steps().set_stack_snapshots(StackSnapshotType::Pushes),
+    );
+    let mut evm =
+        Context::mainnet().with_db(InMemoryDB::default()).build_mainnet().with_inspector(&mut insp);
+
+    // The 1025th `PUSH0` overflows the stack.
+    let code = vec![0x5f; 1025];
+    let res = inspect_deploy_contract(&mut evm, code.into(), Address::ZERO, SpecId::CANCUN);
+    assert!(!res.result.is_success());
+
+    let steps = &insp.traces().nodes()[0].trace.steps;
+    assert_eq!(steps.len(), 1025);
+    assert_eq!(steps[1023].push_stack.as_deref(), Some(&[U256::ZERO][..]));
+    assert_eq!(steps[1024].push_stack.as_deref(), Some(&[][..]));
+}

@@ -1,14 +1,16 @@
 //! EVM configuration.
 
 use crate::{
-    Evm, OpcodeConfig, OpcodeView, SpecId,
+    Evm, EvmFeatures, ExecutionError, OpcodeConfig, OpcodeView, SpecId,
     ethereum::TxEnvelope,
+    evm::StateCheckpoint,
     interpreter::{
-        Host,
+        Host, InstrStop, Message, MessageResult,
         dispatch::{ConfigInstrTables, InstrTable, SelectorInstrTables},
     },
     version::Version,
 };
+use alloy_primitives::{Address, Bytes};
 use core::fmt::Debug;
 use derive_where::derive_where;
 
@@ -62,6 +64,120 @@ pub trait EvmTypesHost: Sized + 'static {
     #[cfg(dispatch_match)]
     #[doc(hidden)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
+
+    /// Enables [`Self::before_message`], [`Self::message_start`] and [`Self::message_end`].
+    const MESSAGE_HOOKS: bool = false;
+
+    /// Checks a dispatched message after inspector edits, before frame setup.
+    /// Opcode-level checks, such as EIP-8037 create prechecks, run first.
+    ///
+    /// Halted messages and inspector replacements skip this hook. Returning `Some(data)`
+    /// reverts with that data and all forwarded gas, skipping setup and both start/end hooks.
+    /// The inspector still sees the revert. An execution error aborts the transaction.
+    ///
+    /// This runs outside the message checkpoint. Accesses belong to the caller; do not write
+    /// state here expecting it to roll back with the message.
+    #[inline(always)]
+    fn before_message(
+        _host: &mut Self::Host<'_>,
+        _message: &Message<Self>,
+    ) -> Result<Option<Bytes>, ExecutionError> {
+        Ok(None)
+    }
+
+    /// Called once a message's value transfer or account creation is done, right before its code
+    /// or precompile runs. Journal entries before `checkpoint` belong to the caller.
+    ///
+    /// Returning `Some(stop)` fails the message without running it and rolls its state back to
+    /// `checkpoint`; [`Self::message_end`] still runs. `stop` must be a revert or a halt other
+    /// than [`InstrStop::FatalExternalError`]; return an [`ExecutionError`] to abort instead.
+    ///
+    /// Called by [`Evm`] only, when [`Self::MESSAGE_HOOKS`] is set. Not called for a message that
+    /// fails before or during setup, is replaced by a halted result, or is replaced by an
+    /// inspector's `call` or `create`.
+    #[inline(always)]
+    fn message_start(
+        _host: &mut Self::Host<'_>,
+        _message: &Message<Self>,
+        _checkpoint: &StateCheckpoint,
+    ) -> Result<Option<InstrStop>, ExecutionError> {
+        Ok(None)
+    }
+
+    /// Called with the final result of a message that ran [`Self::message_start`], before the
+    /// inspector's `call_end` or `create_end`. Not called if executing the message, or
+    /// [`Self::message_start`], returns an [`ExecutionError`].
+    ///
+    /// Returning `Some(stop)` fails a successful message, rolling its state back to `checkpoint`
+    /// and clearing its output. `stop` follows the rules of [`Self::message_start`]. Must return
+    /// `None` for a message that already failed. State changes made by either hook are rolled back
+    /// via [`State::rollback`](crate::evm::State::rollback) when the message fails (before any
+    /// inspector override in `call_end` or `create_end`).
+    #[inline(always)]
+    fn message_end(
+        _host: &mut Self::Host<'_>,
+        _message: &Message<Self>,
+        _checkpoint: &StateCheckpoint,
+        _result: &MessageResult<Self>,
+    ) -> Result<Option<InstrStop>, ExecutionError> {
+        Ok(None)
+    }
+
+    /// Tells whether an EIP-7702 delegation to `target` resolves to empty code.
+    ///
+    /// The EVM calls this wherever it replaces a delegated account's code with the code of its
+    /// delegation target: the transaction's top-level call and the `CALL`, `CALLCODE`,
+    /// `DELEGATECALL` and `STATICCALL` opcodes, only while [`EvmFeatures::EIP7702`] is active.
+    /// `true` makes the frame run empty code instead of the code of `target`. The access of
+    /// `target`, with its warm or cold gas, is charged either way, and opcodes that read the raw
+    /// code of the delegated account, such as `EXTCODESIZE`, are unaffected.
+    ///
+    /// The default returns `false`: the frame runs the code of `target`. A chain overrides this
+    /// when delegating to some addresses, such as its precompiles, must not run their code.
+    #[inline]
+    fn delegation_resolves_to_empty_code(_evm: &Evm<'_, Self>, _target: &Address) -> bool {
+        false
+    }
+
+    /// Validates the code that a create message returns, before the EVM deploys it.
+    ///
+    /// The EVM calls this for each create message whose initcode returns successfully, after the
+    /// code size check of [`EvmFeatures::CODE_SIZE_CHECK`] and before charging the code deposit.
+    /// `Ok(())` lets the creation go on. `Err(stop)` fails it with `stop`: the creation reverts its
+    /// state changes and deploys nothing, and as for every exceptional halt, a halting `stop`
+    /// consumes the message's gas. A fatal `stop`, such as [`InstrStop::FatalExternalError`], is
+    /// not a failed creation: it ends the create message with that stop, and a create opcode
+    /// propagates it to its own frame instead of pushing 0, as for a fatal stop from an
+    /// instruction.
+    ///
+    /// The default implements EIP-3541: while [`EvmFeatures::EIP3541`] is active, code starting
+    /// with `0xEF` fails with [`InstrStop::CreateContractStartingWithEF`]. A chain that deploys
+    /// other `0xEF` code, such as the programs of another VM, overrides this; an override that
+    /// keeps rejecting the rest must check [`EvmFeatures::EIP3541`] itself.
+    #[inline]
+    fn validate_deployed_code(evm: &Evm<'_, Self>, code: &[u8]) -> Result<(), InstrStop> {
+        if evm.features.contains(EvmFeatures::EIP3541) && code.first() == Some(&0xef) {
+            return Err(InstrStop::CreateContractStartingWithEF);
+        }
+        Ok(())
+    }
+
+    /// Tells whether `SELFDESTRUCT` reverts in a frame acting for `contract`.
+    ///
+    /// The EVM calls this from `SELFDESTRUCT` after the opcode is charged, including its cold
+    /// access and new account gas. `true` reverts the frame without return data, keeping its gas
+    /// left, so the self-destruction and the balance transfer are undone. An error fails the
+    /// execution.
+    ///
+    /// The default returns `false`: the opcode self-destructs. A chain overrides this when some
+    /// accounts, such as the programs of another VM, must not self-destruct.
+    #[inline]
+    fn selfdestruct_reverts(
+        _evm: &mut Evm<'_, Self>,
+        _contract: &Address,
+    ) -> Result<bool, crate::DatabaseError> {
+        Ok(false)
+    }
 }
 
 /// Runtime EVM type family whose host is [`Evm`] for every stored-object lifetime.
@@ -146,6 +262,7 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     opcode_config: &'static OpcodeConfig<T>,
     #[derive_where(skip)]
     pub(crate) instructions: &'static InstrTable<T>,
+    #[cfg(tco)]
     #[derive_where(skip)]
     pub(crate) inspect_instructions: &'static InstrTable<T>,
     #[cfg(dispatch_match)]
@@ -199,9 +316,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             base_spec_id,
             version: Version::new(base_spec_id),
             opcode_config: SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i],
-            instructions: &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
-            inspect_instructions:
-                &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
+            instructions: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
+            #[cfg(tco)]
+            inspect_instructions: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS
+                [i],
             #[cfg(dispatch_match)]
             match_loop,
         }
@@ -216,6 +334,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             version: Version::new(base_spec_id),
             opcode_config: C::OPCODE_CONFIG,
             instructions: ConfigInstrTables::<T, C>::INSTRUCTIONS,
+            #[cfg(tco)]
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
             #[cfg(dispatch_match)]
             match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,

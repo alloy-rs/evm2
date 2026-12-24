@@ -44,9 +44,9 @@ impl GasSection {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StackSection {
     /// The stack height required to execute the section.
-    pub(crate) inputs: u16,
+    pub(crate) inputs: u32,
     /// The maximum stack height growth relative to the stack height at section start.
-    pub(crate) max_growth: i16,
+    pub(crate) max_growth: i32,
 }
 
 impl fmt::Debug for StackSection {
@@ -202,8 +202,8 @@ impl StackSectionAnalysis {
     /// Returns the current stack section.
     pub(crate) fn section(&self) -> StackSection {
         StackSection {
-            inputs: self.inputs.try_into().unwrap_or(u16::MAX),
-            max_growth: self.max_growth.try_into().unwrap_or(i16::MAX),
+            inputs: self.inputs.try_into().unwrap_or(u32::MAX),
+            max_growth: self.max_growth,
         }
     }
 }
@@ -277,7 +277,7 @@ impl SectionsAnalysis {
         let mut section = self.stack.section();
         if self.continues {
             let low = self.chain_offset - section.inputs as i32;
-            let high = self.chain_offset + section.max_growth as i32;
+            let high = self.chain_offset + section.max_growth;
             if low >= self.checked.start {
                 section.inputs = 0;
             }
@@ -287,7 +287,7 @@ impl SectionsAnalysis {
             self.checked = self.checked.start.min(low)..self.checked.end.max(high);
         } else {
             self.chain_offset = 0;
-            self.checked = -(section.inputs as i32)..section.max_growth as i32;
+            self.checked = -(section.inputs as i32)..section.max_growth;
         }
         self.stack.save_to(bytecode, section, self.continues);
     }

@@ -106,6 +106,9 @@ impl Default for InspectorConfig {
 }
 
 /// EVM execution inspector.
+///
+/// Messages that a hook sends through its host run uninspected: the hook holds the inspector, so
+/// their hooks cannot run on it.
 #[auto_impl(&mut, Box)]
 pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
     /// Called after a frame interpreter has been initialized.
@@ -162,6 +165,14 @@ pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         let _ = log;
         let _ = host;
+    }
+
+    /// Called after a transaction handler returns successfully, including a transaction whose
+    /// execution reverted. `count` is the surviving transaction log count after handler-level
+    /// rollbacks, even when receipt log collection is disabled.
+    #[inline]
+    fn logs_end(&mut self, count: usize) {
+        let _ = count;
     }
 
     /// Called before a call message executes.
@@ -313,6 +324,12 @@ impl<T: EvmTypesHost, L: Inspector<T>, R: Inspector<T>> Inspector<T> for (L, R) 
     }
 
     #[inline]
+    fn logs_end(&mut self, count: usize) {
+        self.0.logs_end(count);
+        self.1.logs_end(count);
+    }
+
+    #[inline]
     fn call(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
@@ -413,6 +430,13 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for Option<I> {
     }
 
     #[inline]
+    fn logs_end(&mut self, count: usize) {
+        if let Some(inspector) = self {
+            inspector.logs_end(count);
+        }
+    }
+
+    #[inline]
     fn call(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
@@ -494,10 +518,11 @@ mod tests {
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnvExt,
         ethereum::{TxEnvelope, ethereum_tx_registry},
-        evm::{AccountInfo, EmptyDB, InMemoryDB, SYSTEM_ADDRESS, State, StateCheckpoint},
+        evm::{AccountInfo, EmptyDB, InMemoryDB, SStore, SYSTEM_ADDRESS, State, StateCheckpoint},
         interpreter::{
-            GasTracker, Host, InstrStop, Interpreter, Message, MessageExt, MessageInput,
-            MessageKind, MessageResult, MessageResultExt, Word, instructions as instr, op,
+            Gas, GasInstructionCx, GasTracker, Hookable, Hooked, Hooks, Host, InstrStop,
+            Interpreter, InterpreterState, Message, MessageExt, MessageInput, MessageKind,
+            MessageResult, MessageResultExt, Word, instructions as instr, op, private::Instruction,
         },
         registry::TxRegistry,
         test_utils::{
@@ -509,7 +534,7 @@ mod tests {
     use alloc::{boxed::Box, vec, vec::Vec};
     use alloy_consensus::{TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, Bytes, Log, TxKind, U256};
-    use core::assert_matches;
+    use core::{assert_matches, marker::PhantomData};
     use evm2_macros::instruction;
 
     #[derive(Default)]
@@ -820,8 +845,8 @@ mod tests {
         /// The pc, opcode and stack that the call and create hooks of child messages see.
         views: Vec<(usize, u8, Vec<Word>)>,
         logs: Vec<Log>,
-        /// Stops the parent frame when a child message ends.
-        stop_after_child: bool,
+        /// Stops the parent frame with this stop when a child message ends.
+        stop_after_child: Option<InstrStop>,
         /// Stops the frame in `step_end` of this opcode.
         stop_in_step_end: Option<u8>,
         /// Stops every frame before it runs.
@@ -908,8 +933,10 @@ mod tests {
             message: &Message<BaseEvmTypes>,
             _result: &mut MessageResult<BaseEvmTypes>,
         ) {
-            if self.stop_after_child && message.depth > 0 {
-                interp.set_stop(InstrStop::Revert);
+            if let Some(stop) = self.stop_after_child
+                && message.depth > 0
+            {
+                interp.set_stop(stop);
             }
         }
 
@@ -1019,8 +1046,10 @@ mod tests {
     fn message_hook_can_stop_the_parent_without_steps() {
         let (db, code) = config_test_code();
         let run = |steps| {
-            let inspector =
-                ConfigInspector { stop_after_child: true, ..ConfigInspector::new(steps) };
+            let inspector = ConfigInspector {
+                stop_after_child: Some(InstrStop::Revert),
+                ..ConfigInspector::new(steps)
+            };
             run_evm_with_inspector_db(
                 db.clone(),
                 code.clone(),
@@ -1039,7 +1068,7 @@ mod tests {
         }
         // The stop wins over a reload for the changed steps.
         let inspector = ConfigInspector {
-            stop_after_child: true,
+            stop_after_child: Some(InstrStop::Revert),
             ..ConfigInspector::new(OpcodeSet::EMPTY).switching_to(OpcodeSet::ALL)
         };
         let (result, inspector, _) = run_evm_with_inspector_db(
@@ -1145,17 +1174,10 @@ mod tests {
         };
     }
 
-    /// A hooked call that pushes a word after `call_with`.
+    /// A hooked call that pushes a word after running `CALL`.
     #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
     fn call_then_push(cx: _) -> Result {
-        instr::call_with(
-            stack.reborrow(),
-            cx.gas,
-            cx.state,
-            MessageKind::Call,
-            |_, _, _| Ok(()),
-            |_, _, _, _| Ok(()),
-        )?;
+        instr::call::<BaseEvmTypes>::execute(cx.pc, stack.reborrow(), cx.state)?;
         stack.push_u64(0x77)?;
         Ok(())
     }
@@ -1173,7 +1195,7 @@ mod tests {
         };
     }
 
-    /// A hooked call that runs its child message through the host instead of `call_with`.
+    /// A hooked call that runs its child message through the host instead of `CALL`.
     #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
     fn host_call(cx: _) -> Result {
         let [_, to, _, _, _, _, _] = stack.popn::<7>()?;
@@ -1207,23 +1229,24 @@ mod tests {
         };
     }
 
-    /// A call whose `before` hook overwrites the caller's memory.
-    #[instruction(no_stack_preamble, hooked, EvmTypes = BaseEvmTypes)]
-    fn overwriting_call(cx: _) -> Result {
-        instr::call_with(
-            stack,
-            cx.gas,
-            cx.state,
-            MessageKind::Call,
-            |_, state, _| {
-                state.memory().set(0, &[0xbb; 32]);
-                Ok(())
-            },
-            |_, _, _, _| Ok(()),
-        )
+    /// Hooks that overwrite the caller's memory before the child message.
+    struct OverwriteMemory;
+
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for OverwriteMemory {
+        fn before_message(
+            _: &mut Gas,
+            state: &mut InterpreterState<'_, '_, BaseEvmTypes>,
+            _: &mut Message<BaseEvmTypes>,
+        ) -> crate::interpreter::Result {
+            state.memory().set(0, &[0xbb; 32]);
+            Ok(())
+        }
     }
 
-    /// The base config with [`overwriting_call`] installed at [`CUSTOM_CALL`].
+    /// A call whose `before_message` hook overwrites the caller's memory.
+    type OverwritingCall = Hooked<instr::call<BaseEvmTypes>, OverwriteMemory>;
+
+    /// The base config with [`OverwritingCall`] installed at [`CUSTOM_CALL`].
     struct OverwritingCallConfig;
 
     impl EvmConfig<BaseEvmTypes> for OverwritingCallConfig {
@@ -1231,7 +1254,7 @@ mod tests {
         const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
             let mut config =
                 OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
-            config.set_instruction::<overwriting_call>(CUSTOM_CALL, 100);
+            config.set_instruction::<OverwritingCall>(CUSTOM_CALL, 100);
             config
         };
     }
@@ -1247,6 +1270,14 @@ mod tests {
         code.push(message_op);
         code.extend(immediates);
         code.extend([op::GAS, op::POP, op::STOP]);
+        run_config_code::<C>(inspector, code)
+    }
+
+    /// Runs `code` with the opcodes of `C` and `inspector`.
+    fn run_config_code<C: EvmConfig<BaseEvmTypes>>(
+        inspector: ConfigInspector,
+        code: Vec<u8>,
+    ) -> (MessageResult<BaseEvmTypes>, ConfigInspector) {
         let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
             ExecutionConfig::for_config::<C>(),
             SpecId::OSAKA,
@@ -1299,6 +1330,50 @@ mod tests {
         assert_eq!(run(Some(ConfigInspector::new(OpcodeSet::ALL))), plain);
     }
 
+    /// `OSAKA` without `BLOBBASEFEE`.
+    struct NoBlobBaseFeeConfig;
+
+    impl EvmConfig<BaseEvmTypes> for NoBlobBaseFeeConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.remove_instruction(op::BLOBBASEFEE);
+            config
+        };
+    }
+
+    #[test]
+    fn removed_instruction_halts_with_and_without_an_inspector() {
+        let run = |config: ExecutionConfig<BaseEvmTypes>, inspector: Option<ConfigInspector>| {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                config,
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            if let Some(inspector) = inspector {
+                evm.set_inspector(inspector);
+            }
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode([op::BLOBBASEFEE, op::POP, op::STOP]),
+                ..Default::default()
+            };
+            Host::execute_message(&mut evm, &mut message).unwrap()
+        };
+
+        let base = ExecutionConfig::for_config::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+        assert!(run(base, None).is_success());
+        for inspector in [None, Some(ConfigInspector::new(OpcodeSet::ALL))] {
+            let result = run(ExecutionConfig::for_config::<NoBlobBaseFeeConfig>(), inspector);
+            assert_eq!(result.stop, InstrStop::NotActivated);
+            assert_eq!(result.gas.remaining(), 0);
+        }
+    }
+
     /// Asserts that the frame steps the set that the child message of [`CUSTOM_CALL`] switches to,
     /// from the opcode after it.
     fn assert_custom_call_rereads_the_steps<C: EvmConfig<BaseEvmTypes>>() {
@@ -1324,6 +1399,157 @@ mod tests {
     #[test]
     fn hooked_opcode_that_runs_a_message_through_the_host_rereads_the_steps() {
         assert_custom_call_rereads_the_steps::<HostCallConfig>();
+    }
+
+    /// Hooks that run a child message through the host before the instruction.
+    struct ChildCallFirst;
+
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for ChildCallFirst {
+        const HOOKED: bool = true;
+
+        fn before(
+            cx: &mut GasInstructionCx<'_, '_, '_, BaseEvmTypes>,
+            _: &mut I::Inputs,
+        ) -> crate::interpreter::Result {
+            run_child(cx.state)
+        }
+    }
+
+    /// Runs a child message through the host.
+    fn run_child(state: &mut InterpreterState<'_, '_, BaseEvmTypes>) -> crate::interpreter::Result {
+        let to = Address::repeat_byte(0x66);
+        let current = state.message();
+        let mut message = MessageExt {
+            kind: MessageKind::Call,
+            depth: current.depth + 1,
+            gas_limit: 10_000,
+            destination: to,
+            call_target: to,
+            caller: current.destination,
+            code_address: to,
+            ..Default::default()
+        };
+        state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
+        Ok(())
+    }
+
+    /// Hooks that run a child message after the `SSTORE` write, and spend the rest of the gas so
+    /// that the instruction then runs out of gas.
+    struct ChildCallInSstore;
+
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for ChildCallInSstore {
+        const HOOKED: bool = true;
+
+        fn after_sstore_write(
+            gas: &mut Gas,
+            state: &mut InterpreterState<'_, '_, BaseEvmTypes>,
+            _: &Address,
+            _: &SStore,
+        ) -> crate::interpreter::Result {
+            run_child(state)?;
+            gas.spend(gas.remaining())
+        }
+    }
+
+    /// Hooks that run [`ChildCallFirst`] and the instruction, and turn any failure into
+    /// [`InstrStop::OutOfGas`].
+    struct ChildCallFirstOutOfGas;
+
+    impl<I: Hookable<BaseEvmTypes>> Hooks<BaseEvmTypes, I> for ChildCallFirstOutOfGas {
+        const HOOKED: bool = true;
+
+        fn around<'state, 'host>(
+            cx: &mut GasInstructionCx<'_, 'state, 'host, BaseEvmTypes>,
+            mut inputs: I::Inputs,
+            run: impl FnOnce(
+                &mut GasInstructionCx<'_, 'state, 'host, BaseEvmTypes>,
+                I::Inputs,
+            ) -> crate::interpreter::Result<I::Outputs>,
+        ) -> crate::interpreter::Result<I::Outputs> {
+            <ChildCallFirst as Hooks<BaseEvmTypes, I>>::before(cx, &mut inputs)?;
+            run(cx, inputs).map_err(|_| InstrStop::OutOfGas)
+        }
+    }
+
+    /// The base config with hooks `H` around the instruction of opcode `OP`, one of `POP`, `STOP`,
+    /// `RETURN` and `SSTORE`, installed at [`CUSTOM_CALL`].
+    struct ChildCallFirstConfig<const OP: u8, H = ChildCallFirst>(PhantomData<H>);
+
+    impl<
+        const OP: u8,
+        H: Hooks<BaseEvmTypes, instr::pop<BaseEvmTypes>>
+            + Hooks<BaseEvmTypes, instr::stop<BaseEvmTypes>>
+            + Hooks<BaseEvmTypes, instr::r#return<BaseEvmTypes>>
+            + Hooks<BaseEvmTypes, instr::sstore<BaseEvmTypes>>
+            + 'static,
+    > EvmConfig<BaseEvmTypes> for ChildCallFirstConfig<OP, H>
+    {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            match OP {
+                op::POP => {
+                    config.set_instruction::<Hooked<instr::pop<BaseEvmTypes>, H>>(CUSTOM_CALL, 100)
+                }
+                op::STOP => {
+                    config.set_instruction::<Hooked<instr::stop<BaseEvmTypes>, H>>(CUSTOM_CALL, 0)
+                }
+                op::RETURN => config
+                    .set_instruction::<Hooked<instr::r#return<BaseEvmTypes>, H>>(CUSTOM_CALL, 0),
+                op::SSTORE => {
+                    config.set_instruction::<Hooked<instr::sstore<BaseEvmTypes>, H>>(CUSTOM_CALL, 0)
+                }
+                _ => panic!("unsupported opcode"),
+            }
+            config
+        };
+    }
+
+    #[test]
+    fn hook_that_runs_a_message_keeps_the_stop_an_inspector_set() {
+        let inspector = || ConfigInspector {
+            stop_after_child: Some(InstrStop::Revert),
+            ..ConfigInspector::new(OpcodeSet::EMPTY)
+        };
+        let (result, _) =
+            run_custom_call::<ChildCallFirstConfig<{ op::POP }>>(inspector(), CUSTOM_CALL, &[]);
+        assert_eq!(result.stop, InstrStop::Revert);
+        let (result, _) =
+            run_custom_call::<ChildCallFirstConfig<{ op::STOP }>>(inspector(), CUSTOM_CALL, &[]);
+        assert_eq!(result.stop, InstrStop::Revert);
+        // `RETURN` does not run, so its output does not become the revert data.
+        let code =
+            vec![op::PUSH1, 0xaa, op::PUSH0, op::MSTORE8, op::PUSH1, 1, op::PUSH0, CUSTOM_CALL];
+        let (result, _) =
+            run_config_code::<ChildCallFirstConfig<{ op::RETURN }>>(inspector(), code);
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.output, Bytes::new());
+        // The stop, successful or not, wins over the failure the hooks return in its place.
+        for stop in [InstrStop::Revert, InstrStop::Stop] {
+            let inspector = || ConfigInspector {
+                stop_after_child: Some(stop),
+                ..ConfigInspector::new(OpcodeSet::EMPTY)
+            };
+            let (result, _) = run_custom_call::<
+                ChildCallFirstConfig<{ op::POP }, ChildCallFirstOutOfGas>,
+            >(inspector(), CUSTOM_CALL, &[]);
+            assert_eq!(result.stop, stop);
+            let (result, _) = run_custom_call::<
+                ChildCallFirstConfig<{ op::STOP }, ChildCallFirstOutOfGas>,
+            >(inspector(), CUSTOM_CALL, &[]);
+            assert_eq!(result.stop, stop);
+        }
+        // A failure of the body wins over the stop, as the body may leave the state half updated.
+        let inspector = ConfigInspector {
+            stop_after_child: Some(InstrStop::Stop),
+            ..ConfigInspector::new(OpcodeSet::EMPTY)
+        };
+        let code = vec![op::PUSH1, 1, op::PUSH0, CUSTOM_CALL, op::STOP];
+        let (result, _) = run_config_code::<ChildCallFirstConfig<{ op::SSTORE }, ChildCallInSstore>>(
+            inspector, code,
+        );
+        assert_eq!(result.stop, InstrStop::OutOfGas);
     }
 
     #[test]
@@ -1444,14 +1670,14 @@ mod tests {
     }
 
     #[test]
-    fn code_after_call_with_runs_when_the_steps_change() {
+    fn code_after_call_runs_when_the_steps_change() {
         let (expected, full) = run_custom_call::<CallThenPushConfig>(
             ConfigInspector::new(OpcodeSet::ALL),
             CUSTOM_CALL,
             &[],
         );
         let gas = full.steps.iter().find(|record| record.0 == op::GAS).unwrap();
-        // The instruction pushes a word after `call_with`, below the one that `GAS` pushes.
+        // The instruction pushes a word after `CALL`, below the one that `GAS` pushes.
         assert_eq!(gas.2, [Word::ONE, Word::from(0x77)]);
 
         let (result, inspector) = run_custom_call::<CallThenPushConfig>(
@@ -1943,6 +2169,38 @@ mod tests {
     }
 
     #[test]
+    fn step_hook_clearing_memory_zeroes_paid_memory_on_the_next_access() {
+        struct ClearMemory;
+
+        impl Inspector<BaseEvmTypes> for ClearMemory {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                if interp.opcode() == op::MLOAD {
+                    interp.memory_mut().clear();
+                }
+            }
+        }
+
+        let code = vec![
+            op::PUSH1,
+            0xaa,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH0,
+            op::MLOAD,
+            op::PUSH0,
+            op::MSTORE,
+            op::MSIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        let (result, _, _) =
+            run_evm_with_inspector(code, &MessageExt::default(), 100_000, ClearMemory);
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(result.output[..], [0; 32]);
+    }
+
+    #[test]
     fn call_hook_overwriting_caller_memory_changes_child_input() {
         struct OverwriteCallerMemory;
 
@@ -2121,7 +2379,7 @@ mod tests {
     }
 
     #[test]
-    fn call_with_hook_overwriting_caller_memory_changes_child_input() {
+    fn before_message_hook_overwriting_caller_memory_changes_child_input() {
         let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
             ExecutionConfig::for_config::<OverwritingCallConfig>(),
             SpecId::OSAKA,
@@ -2360,6 +2618,159 @@ mod tests {
         assert_eq!(result.stop, InstrStop::InvalidFEOpcode);
         assert_eq!(inspector.steps, 1);
         assert_eq!(inspector.step_ends, 1);
+    }
+
+    #[derive(Default)]
+    struct FailingPcInspector {
+        steps: OpcodeSet,
+        step_ends: Vec<(usize, u8, usize)>,
+    }
+
+    impl Inspector<BaseEvmTypes> for FailingPcInspector {
+        fn inspector_config(&self) -> InspectorConfig {
+            InspectorConfig::new().with_steps(self.steps)
+        }
+
+        fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.step_ends.push((interp.pc(), interp.opcode(), interp.stack().len()));
+        }
+    }
+
+    #[test]
+    fn step_end_sees_the_pc_and_stack_of_the_failing_opcode() {
+        // The last step of each program fails: an invalid jump after the jump moved nothing, a
+        // stack underflow after a push, an invalid opcode, and out of gas on the second push.
+        for (code, gas_limit, stop, failed) in [
+            (vec![op::PUSH1, 0xff, op::JUMP], 10_000, InstrStop::InvalidJump, (2, op::JUMP, 0)),
+            (vec![op::PUSH1, 1, op::ADD], 10_000, InstrStop::StackUnderflow, (2, op::ADD, 1)),
+            (
+                vec![op::JUMPDEST, op::INVALID],
+                10_000,
+                InstrStop::InvalidFEOpcode,
+                (1, op::INVALID, 0),
+            ),
+            (vec![op::PUSH1, 1, op::PUSH1, 2], 5, InstrStop::OutOfGas, (2, op::PUSH1, 1)),
+        ] {
+            let opcode = failed.1;
+            for steps in [OpcodeSet::ALL, opcode_set([opcode]), opcode_set([op::PUSH1, opcode])] {
+                let (result, inspector, _) = run_evm_with_inspector(
+                    code.clone(),
+                    &MessageExt::default(),
+                    gas_limit,
+                    FailingPcInspector { steps, ..Default::default() },
+                );
+                assert_eq!(result.stop, stop, "{code:?} {steps:?}");
+                assert_eq!(inspector.step_ends.last(), Some(&failed), "{code:?} {steps:?}");
+            }
+        }
+    }
+
+    /// Moves the pc past itself and fails.
+    #[instruction(EvmTypes = BaseEvmTypes)]
+    fn move_pc_then_fail(cx: _) -> Result {
+        unsafe { cx.pc.advance_unchecked(1) };
+        Err(InstrStop::InvalidFEOpcode)
+    }
+
+    /// The base config with [`move_pc_then_fail`] installed at [`CUSTOM_CALL`].
+    struct MovePcThenFailConfig;
+
+    impl EvmConfig<BaseEvmTypes> for MovePcThenFailConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<move_pc_then_fail>(CUSTOM_CALL, 0);
+            config
+        };
+    }
+
+    #[test]
+    fn step_end_sees_the_pc_an_opcode_left_when_it_fails() {
+        for steps in [OpcodeSet::ALL, opcode_set([CUSTOM_CALL])] {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                ExecutionConfig::for_config::<MovePcThenFailConfig>(),
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            evm.set_inspector(FailingPcInspector { steps, ..Default::default() });
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode(vec![op::JUMPDEST, CUSTOM_CALL]),
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            let inspector = evm.clear_inspector_as::<FailingPcInspector>().unwrap();
+            assert_eq!(result.stop, InstrStop::InvalidFEOpcode, "{steps:?}");
+            assert_eq!(inspector.step_ends.last(), Some(&(2, op::STOP, 0)), "{steps:?}");
+        }
+    }
+
+    #[derive(Default)]
+    struct StackInspector {
+        steps: OpcodeSet,
+        step_ends: Vec<(u8, Vec<Word>)>,
+    }
+
+    impl Inspector<BaseEvmTypes> for StackInspector {
+        fn inspector_config(&self) -> InspectorConfig {
+            InspectorConfig::new().with_steps(self.steps)
+        }
+
+        fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.step_ends.push((interp.opcode(), interp.stack().to_vec()));
+        }
+    }
+
+    /// Pushes a word, but fails before it writes the output slot.
+    #[instruction(EvmTypes = BaseEvmTypes)]
+    fn fail_before_push() -> Result<out> {
+        let _ = out;
+        Err::<(), _>(InstrStop::InvalidFEOpcode)?;
+    }
+
+    /// The base config with [`fail_before_push`] installed at [`CUSTOM_CALL`].
+    struct FailBeforePushConfig;
+
+    impl EvmConfig<BaseEvmTypes> for FailBeforePushConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+        const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+            let mut config =
+                OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+            config.set_instruction::<fail_before_push>(CUSTOM_CALL, 0);
+            config
+        };
+    }
+
+    #[test]
+    fn step_end_sees_the_stack_unchanged_when_a_push_fails() {
+        for steps in [OpcodeSet::ALL, opcode_set([CUSTOM_CALL])] {
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                ExecutionConfig::for_config::<FailBeforePushConfig>(),
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                TxRegistry::new(),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::OSAKA),
+            );
+            evm.set_inspector(StackInspector { steps, ..Default::default() });
+            let mut message = MessageExt {
+                gas_limit: 100_000,
+                code: legacy_bytecode(vec![op::PUSH1, 7, CUSTOM_CALL]),
+                ..Default::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            let inspector = evm.clear_inspector_as::<StackInspector>().unwrap();
+            assert_eq!(result.stop, InstrStop::InvalidFEOpcode, "{steps:?}");
+            assert_eq!(
+                inspector.step_ends.last(),
+                Some(&(CUSTOM_CALL, vec![Word::from(7)])),
+                "{steps:?}"
+            );
+        }
     }
 
     #[derive(Default)]

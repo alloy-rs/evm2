@@ -1,11 +1,11 @@
 //! Bounded reuse of empty transaction slot maps. No transaction state is retained.
 
 use super::{StorageOverlay, StorageSlot};
+use crate::utils::MAX_REUSED_MAP_CAPACITY;
 use alloc::vec::Vec;
 use alloy_primitives::map::U256Map;
 
 const MAX_MAPS: usize = 32;
-const MAX_MAP_CAPACITY: usize = 4_096;
 const MAX_TOTAL_CAPACITY: usize = 16_384;
 
 /// Retains only empty allocations. Active transaction maps and the accepted cache are separate.
@@ -32,7 +32,7 @@ impl StoragePool {
         overlay.wiped = false;
         let capacity = slots.capacity();
         if capacity == 0
-            || capacity > MAX_MAP_CAPACITY
+            || capacity > MAX_REUSED_MAP_CAPACITY
             || self.maps.len() == MAX_MAPS
             || capacity > MAX_TOTAL_CAPACITY - self.capacity
         {
@@ -40,7 +40,7 @@ impl StoragePool {
         }
         slots.clear();
         let capacity = slots.capacity();
-        if capacity > MAX_MAP_CAPACITY || capacity > MAX_TOTAL_CAPACITY - self.capacity {
+        if capacity > MAX_REUSED_MAP_CAPACITY || capacity > MAX_TOTAL_CAPACITY - self.capacity {
             return;
         }
         self.capacity += capacity;

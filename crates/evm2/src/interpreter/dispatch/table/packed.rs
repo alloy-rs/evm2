@@ -93,7 +93,6 @@ extern_table! {
     pub(in crate::interpreter::dispatch) fn dispatch<
         T: EvmTypesHost,
         C: EvmConfig<T>,
-        M: super::InspectMode<T>,
         const OP: u8,
     >(
         packed: PackedPc,
@@ -104,7 +103,7 @@ extern_table! {
         let (pc, stack_len) = (packed.pc(), packed.stack_len());
         let mut stack = Stack::new(stack, stack_len);
         let (next_pc, remaining_gas) =
-            super::dispatch_inner::<T, C, M, RemainingGas>(
+            super::dispatch_inner::<T, C, RemainingGas>(
                 pc,
                 stack.as_mut(),
                 remaining_gas,

@@ -17,7 +17,10 @@
 //! warm from the start, but they are tracked per account by [`crate::evm::State`] instead — as is
 //! all runtime warmth introduced while executing EVM code.
 
-use crate::{interpreter::Word, utils::BitArray};
+use crate::{
+    interpreter::Word,
+    utils::{BitArray, clear_bounded},
+};
 use alloy_primitives::{
     Address,
     map::{AddressMap, U256Set},
@@ -186,7 +189,7 @@ impl PrewarmSet {
         self.short_addresses.clear();
         self.inline = [Address::ZERO; INLINE_CAP];
         self.inline_len = 0;
-        self.access_list.clear();
+        clear_bounded(&mut self.access_list);
         self.has_storage = false;
     }
 
@@ -225,6 +228,7 @@ impl PrewarmSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::{MAX_REUSED_MAP_CAPACITY, u64_to_address};
     use alloy_primitives::address;
 
     #[test]
@@ -371,5 +375,15 @@ mod tests {
         assert!(prewarm_set.is_warm(&addr));
         assert!(prewarm_set.is_storage_warm(&addr, &key));
         assert!(!prewarm_set.is_storage_warm(&addr, &Word::from(8)));
+    }
+
+    #[test]
+    fn clear_bounds_retained_access_list_capacity() {
+        let mut prewarm_set = PrewarmSet::new();
+        for i in 0..10_000 {
+            prewarm_set.warm(&u64_to_address(1 << 32 | i));
+        }
+        prewarm_set.clear();
+        assert!(prewarm_set.access_list.capacity() <= MAX_REUSED_MAP_CAPACITY);
     }
 }

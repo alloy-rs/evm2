@@ -7,8 +7,8 @@ use crate::tracing::{
 use alloc::{borrow::Cow, format, rc::Rc, vec::Vec};
 use alloy_primitives::{Address, B256, FixedBytes, U256, hex};
 use boa_engine::{
-    Context, JsArgs, JsBigInt, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction,
-    Source,
+    Context, JsArgs, JsBigInt, JsData, JsError, JsNativeError, JsObject, JsResult, JsString,
+    JsValue, NativeFunction, Source,
     builtins::{
         array_buffer::ArrayBuffer,
         typed_array::{TypedArray, TypedArrayKind},
@@ -17,54 +17,118 @@ use boa_engine::{
     object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
     property::Attribute,
 };
-use boa_gc::{Finalize, Trace, empty_trace};
+use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
 use core::{borrow::Borrow, cell::RefCell};
 use evm2::evm::PrewarmSet;
 
+/// Maximum nesting depth of a tracer result converted to JSON: the deepest nesting `serde_json`
+/// parses.
+const MAX_RESULT_DEPTH: usize = 127;
+
+/// The `JSON` builtins that the result conversion calls, captured by [`register_builtins`] before
+/// tracer code can replace them.
+#[derive(Clone, Trace, Finalize, JsData)]
+struct JsonBuiltins {
+    stringify: JsObject,
+    is_raw_json: JsObject,
+}
+
 /// Converts the given `JsValue` to a `serde_json::Value`.
 ///
-/// This first attempts to use the built-in `JSON.stringify` function to convert the value to a JSON
-///
-/// If that fails it uses boa's to_json function to convert the value to a JSON object
+/// This uses the built-in `JSON.stringify` function, with nesting bounded to [`MAX_RESULT_DEPTH`].
 ///
 /// We use `JSON.stringify` so that `toJSON` properties are used when converting the value to JSON,
 /// this ensures the `bigint` is serialized properly.
 pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_json::Value> {
-    if let Ok(json) = json_stringify(val.clone(), ctx) {
-        let json = json.to_std_string().map_err(|err| {
-            JsError::from_native(
-                JsNativeError::error()
-                    .with_message(format!("failed to convert JSON to string: {err}")),
-            )
-        })?;
-        serde_json::from_str(&json).map_err(|err| {
-            JsError::from_native(
-                JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
-            )
-        })
-    } else {
-        val.to_json(ctx)?.ok_or_else(|| {
-            JsError::from_native(
-                JsNativeError::error().with_message("failed to convert JsValue to JSON"),
-            )
-        })
-    }
+    // `JSON.stringify` recurses natively, so bound the depth with a replacer that tracks the
+    // current path of holders (serialization is depth-first).
+    let path = Gc::new(GcRefCell::new(Vec::<JsObject>::new()));
+    let (stringify, is_raw_json) = json_builtins(ctx)?;
+    let replacer =
+        NativeFunction::from_copy_closure_with_captures(depth_replacer, (path, is_raw_json))
+            .to_js_function(ctx.realm());
+    let json =
+        stringify.call(&JsValue::undefined(), &[val, replacer.into()], ctx)?.to_string(ctx)?;
+    let json = json.to_std_string().map_err(|err| {
+        JsError::from_native(
+            JsNativeError::error().with_message(format!("failed to convert JSON to string: {err}")),
+        )
+    })?;
+    serde_json::from_str(&json).map_err(|err| {
+        JsError::from_native(
+            JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
+        )
+    })
 }
 
-/// Attempts to use the global `JSON` object to stringify the given value.
-pub(crate) fn json_stringify(val: JsValue, ctx: &mut Context) -> JsResult<JsString> {
+/// The replacer that bounds the nesting depth of the JSON that [`to_serde_value`] stringifies.
+fn depth_replacer(
+    this: &JsValue,
+    args: &[JsValue],
+    (path, is_raw_json): &(Gc<GcRefCell<Vec<JsObject>>>, JsObject),
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let value = args.get_or_undefined(1).clone();
+    // Only objects serialized as arrays or objects are a level; boxed primitives and functions are
+    // leaves.
+    if let Some(obj) = value.as_object()
+        && !obj.is_callable()
+        && !obj.is::<f64>()
+        && !obj.is::<JsString>()
+        && !obj.is::<bool>()
+        && !obj.is::<JsBigInt>()
+    {
+        if let Some(holder) = this.as_object() {
+            let mut path = path.borrow_mut();
+            while path.last().is_some_and(|top| !JsObject::equals(top, &holder)) {
+                path.pop();
+            }
+        }
+        // `JSON.rawJSON` values are leaves too; its marker slot is private to Boa, so only ask
+        // `JSON.isRawJSON` at the limit.
+        if GcRefCell::borrow(path).len() >= MAX_RESULT_DEPTH
+            && !call_predicate(is_raw_json, &value, ctx)?
+        {
+            return Err(JsNativeError::range()
+                .with_message(format!("result exceeds maximum depth of {MAX_RESULT_DEPTH}"))
+                .into());
+        }
+        path.borrow_mut().push(obj);
+    }
+    Ok(value)
+}
+
+/// Calls the captured predicate, such as `JSON.isRawJSON`, on the value.
+fn call_predicate(predicate: &JsObject, val: &JsValue, ctx: &mut Context) -> JsResult<bool> {
+    Ok(predicate.call(&JsValue::undefined(), core::slice::from_ref(val), ctx)?.to_boolean())
+}
+
+/// Returns `JSON.stringify` and `JSON.isRawJSON` as captured by [`register_builtins`].
+fn json_builtins(ctx: &Context) -> JsResult<(JsObject, JsObject)> {
+    let host_defined = ctx.realm().host_defined();
+    let builtins = host_defined.get::<JsonBuiltins>().ok_or_else(|| {
+        JsError::from(JsNativeError::typ().with_message("JSON builtins are not registered"))
+    })?;
+    Ok((builtins.stringify.clone(), builtins.is_raw_json.clone()))
+}
+
+/// Captures `JSON.stringify` and `JSON.isRawJSON` for the result conversion.
+fn capture_json_builtins(ctx: &mut Context) -> JsResult<()> {
     let json = ctx.global_object().get(js_string!("JSON"), ctx)?;
-    let json_obj = json.as_object().ok_or_else(|| {
-        JsError::from_native(JsNativeError::typ().with_message("JSON is not an object"))
-    })?;
-
-    let stringify = json_obj.get(js_string!("stringify"), ctx)?;
-
-    let stringify = stringify.as_callable().ok_or_else(|| {
-        JsError::from_native(JsNativeError::typ().with_message("JSON.stringify is not callable"))
-    })?;
-    let res = stringify.call(&json, &[val], ctx)?;
-    res.to_string(ctx)
+    let json = json
+        .as_object()
+        .ok_or_else(|| JsError::from(JsNativeError::typ().with_message("JSON is not an object")))?;
+    let mut capture = |name| {
+        json.get(name, ctx)?.as_callable().ok_or_else(|| {
+            JsError::from(JsNativeError::typ().with_message("JSON builtin is not callable"))
+        })
+    };
+    let builtins = JsonBuiltins {
+        stringify: capture(js_string!("stringify"))?,
+        is_raw_json: capture(js_string!("isRawJSON"))?,
+    };
+    ctx.realm().host_defined_mut().insert(builtins);
+    Ok(())
 }
 
 /// Registers all the builtin functions.
@@ -72,6 +136,7 @@ pub(crate) fn json_stringify(val: JsValue, ctx: &mut Context) -> JsResult<JsStri
 /// Note: this does not register the `isPrecompiled` builtin, as this requires the precompile
 /// list, see [PrecompileList::register_callable].
 pub(crate) fn register_builtins(ctx: &mut Context) -> JsResult<()> {
+    capture_json_builtins(ctx)?;
     let big_int = ctx.global_object().get(js_string!("BigInt"), ctx)?;
     // Add toJSON method and geth-compatible polyfill shims to BigInt prototype.
     //
@@ -422,18 +487,18 @@ pub(crate) fn slice(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let val = args.get_or_undefined(0).clone();
 
     let buf = bytes_from_value(val, ctx)?;
-    let start = args.get_or_undefined(1).to_numeric_number(ctx)? as usize;
-    let end = args.get_or_undefined(2).to_numeric_number(ctx)? as usize;
+    let start = to_int64(args.get_or_undefined(1), ctx)?;
+    let end = to_int64(args.get_or_undefined(2), ctx)?;
 
-    if start > end || end > buf.len() {
+    if start < 0 || start > end || end > buf.len() as i64 {
         Err(JsError::from_native(JsNativeError::error().with_message(format!(
-            "Tracer accessed out of bound memory: available {}, start {}, end {}",
+            "Tracer accessed out of bound memory: available {}, offset {}, size {}",
             buf.len(),
             start,
-            end
+            end.wrapping_sub(start)
         ))))
     } else {
-        to_uint8_array_value(buf[start..end].iter().copied(), ctx)
+        to_uint8_array_value(buf[start as usize..end as usize].iter().copied(), ctx)
     }
 }
 
@@ -860,5 +925,100 @@ mod tests {
 
         let result = ctx.eval(Source::from_bytes(b"var ret = bigInt(0); !ret.equals(0)")).unwrap();
         assert!(!result.as_boolean().unwrap());
+    }
+
+    #[test]
+    fn test_to_serde_value_depth_limit() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut ctx = Context::default();
+                register_builtins(&mut ctx).unwrap();
+                let val = ctx
+                    .eval(Source::from_bytes(
+                        b"let o = {}; for (let i = 0; i < 10000; i++) { o = {a: o}; } o",
+                    ))
+                    .unwrap();
+                let err = to_serde_value(val, &mut ctx).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "RangeError: result exceeds maximum depth of 127 (native)"
+                );
+
+                // A failing `toJSON` must not fall back to an unbounded conversion.
+                let val =
+                    ctx.eval(Source::from_bytes(b"({x: {toJSON() { throw 1; }}, y: o})")).unwrap();
+                assert!(to_serde_value(val, &mut ctx).is_err());
+
+                let val = ctx
+                    .eval(Source::from_bytes(
+                        b"let p = [1n, new Number(2), () => 0, JSON.rawJSON(\"3\")]; for (let i = 1; i < 127; i++) { p = {a: p, b: [i]}; } p",
+                    ))
+                    .unwrap();
+                let mut expected = serde_json::json!(["1", 2, null, 3]);
+                for i in 1..127 {
+                    expected = serde_json::json!({"a": expected, "b": [i]});
+                }
+                assert_eq!(to_serde_value(val, &mut ctx).unwrap(), expected);
+
+                // One level deeper is rejected by the depth limit, not by the JSON parser, even
+                // when the deepest container is empty or holds only primitives.
+                for code in [
+                    "[p]",
+                    "let q = []; for (let i = 0; i < 127; i++) { q = [q]; } q",
+                    "let r = {a: 1}; for (let i = 0; i < 127; i++) { r = [r]; } r",
+                ] {
+                    let val = ctx.eval(Source::from_bytes(code)).unwrap();
+                    let err = to_serde_value(val, &mut ctx).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        "RangeError: result exceeds maximum depth of 127 (native)"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_slice_bounds_follow_geth() {
+        let mut ctx = Context::default();
+        register_builtins(&mut ctx).unwrap();
+
+        // Bounds go through Go's float to `int64` conversion: fractions truncate, NaN is 0.
+        for (script, expected) in [
+            ("toHex(slice([1, 2, 3, 4], 1, 3))", "0x0203"),
+            ("toHex(slice([1, 2, 3, 4], 1.9, 3.9))", "0x0203"),
+            ("toHex(slice([1, 2, 3, 4], 1n, 3n))", "0x0203"),
+            ("toHex(slice([1, 2, 3, 4], NaN, 2))", "0x0102"),
+            ("toHex(slice([1, 2, 3, 4], Infinity, Infinity))", "0x"),
+            ("toHex(slice([1, 2, 3, 4], 2, 4))", "0x0304"),
+        ] {
+            let result = ctx.eval(Source::from_bytes(script)).unwrap();
+            let result = result.to_string(&mut ctx).unwrap().to_std_string().unwrap();
+            assert_eq!(result, expected, "{script}");
+        }
+
+        // Geth rejects a negative start or end, as it does any other bad bound.
+        for (script, expected) in [
+            ("slice([1, 2, 3, 4], -1, 2)", "available 4, offset -1, size 3"),
+            ("slice([1, 2, 3, 4], -2, -1)", "available 4, offset -2, size 1"),
+            ("slice([1, 2, 3, 4], 3, 2)", "available 4, offset 3, size -1"),
+            ("slice([1, 2, 3, 4], 0, 5)", "available 4, offset 0, size 5"),
+            ("slice([1, 2, 3, 4], 1, NaN)", "available 4, offset 1, size -1"),
+            ("slice([1, 2, 3, 4], 0, 1e30)", "available 4, offset 0, size -9223372036854775808"),
+            (
+                "slice([1, 2, 3, 4], -1e30, 2)",
+                "available 4, offset -9223372036854775808, size -9223372036854775806",
+            ),
+        ] {
+            let err = ctx.eval(Source::from_bytes(script)).unwrap_err();
+            assert_eq!(
+                err.as_native().unwrap().message(),
+                format!("Tracer accessed out of bound memory: {expected}"),
+                "{script}"
+            );
+        }
     }
 }

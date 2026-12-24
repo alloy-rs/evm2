@@ -5,7 +5,8 @@
 //!
 //! Like geth, it records an operation that goes on to fail. [`MEMORY_PAD_LIMIT`] bounds the work
 //! per operation, and the [`TraceLimits`] of the inspector bound the bytes it retains, which geth
-//! does not.
+//! does not. The limits also count the zero padding of every operation, retained or not, because
+//! an operation that runs out of gas does not pay for it.
 //!
 //! See also <https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers>
 
@@ -59,7 +60,7 @@ impl Keccak256PreimageInspector {
         Self { inner: HashMap::default(), budget: TraceBudget { limits, ..Default::default() } }
     }
 
-    /// Returns whether a preimage was omitted after reaching the byte limit.
+    /// Returns whether the byte limit was reached, which may have omitted a preimage.
     pub const fn limit_exceeded(&self) -> bool {
         self.budget.exceeded()
     }
@@ -103,9 +104,11 @@ impl<T: EvmTypes> Inspector<T> for Keccak256PreimageInspector {
         // The operands are truncated to 64 bits.
         let (offset, length) = (offset.wrapping_to::<u64>(), length.wrapping_to::<u64>());
         let memory = interp.memory().as_slice();
-        if let Some(preimage) = memory_copy_padded(memory, offset, length) {
+        if let Some((preimage, copied)) =
+            memory_copy_padded(&mut self.budget, memory, offset, length)
+        {
             let hash = keccak256(&preimage);
-            if !self.inner.contains_key(&hash) && self.budget.reserve(preimage.len()) {
+            if !self.inner.contains_key(&hash) && self.budget.reserve(copied) {
                 self.inner.insert(hash, preimage.into_owned().into());
             }
         }
@@ -113,19 +116,32 @@ impl<T: EvmTypes> Inspector<T> for Keccak256PreimageInspector {
     }
 }
 
-/// Returns the `size` bytes of `memory` at `offset`, zero padded past its end.
+/// Returns the `size` bytes of `memory` at `offset`, zero padded past its end, and the number of
+/// them that come from `memory`.
 ///
-/// Returns `None` if the range reaches more than [`MEMORY_PAD_LIMIT`] past the end of memory.
-pub(crate) fn memory_copy_padded(memory: &[u8], offset: u64, size: u64) -> Option<Cow<'_, [u8]>> {
+/// Returns `None` if the range reaches more than [`MEMORY_PAD_LIMIT`] past the end of memory, or if
+/// `budget` cannot take the zero padding. The padding is charged before it is built, on every call:
+/// a `KECCAK256` that runs out of gas does not pay for it, so without the charge each such
+/// operation could make the tracer build and hash 1 MiB again for a few hundred gas.
+pub(crate) fn memory_copy_padded<'a>(
+    budget: &mut TraceBudget,
+    memory: &'a [u8],
+    offset: u64,
+    size: u64,
+) -> Option<(Cow<'a, [u8]>, usize)> {
     let end = offset.saturating_add(size);
     if end.saturating_sub(memory.len() as u64) > MEMORY_PAD_LIMIT {
         return None;
     }
     if let Some(preimage) = memory.get(offset as usize..end as usize) {
-        return Some(Cow::Borrowed(preimage));
+        return Some((Cow::Borrowed(preimage), preimage.len()));
+    }
+    let copied = memory.get(offset as usize..).unwrap_or_default();
+    if !budget.reserve(size as usize - copied.len()) {
+        return None;
     }
     let mut preimage = Vec::with_capacity(size as usize);
-    preimage.extend_from_slice(memory.get(offset as usize..).unwrap_or_default());
+    preimage.extend_from_slice(copied);
     preimage.resize(size as usize, 0);
-    Some(Cow::Owned(preimage))
+    Some((Cow::Owned(preimage), copied.len()))
 }

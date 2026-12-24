@@ -191,6 +191,11 @@ impl JitBackend {
             config.host.is_default() || (!config.aot && config.store.is_none()),
             "custom hosts require JIT without an artifact store"
         );
+        eyre::ensure!(config.tuning.channel_capacity != 0, "channel_capacity must be non-zero");
+        eyre::ensure!(
+            config.tuning.max_events_per_drain != 0,
+            "max_events_per_drain must be non-zero"
+        );
         let enabled = config.enabled;
         let (tx, rx) = chan::bounded::<Command>(config.tuning.channel_capacity);
         let events = ArrayQueue::new(config.tuning.channel_capacity);
@@ -295,7 +300,16 @@ impl JitBackend {
     /// a miss triggers synchronous JIT compilation and the call blocks until it completes.
     #[inline]
     pub fn lookup(&self, req: LookupRequest<'_>) -> LookupDecision {
-        let LookupRequest { key, code } = req;
+        self.lookup_with_key(req.code, || req.key)
+    }
+
+    /// Constructs the cache key only after checking that lookup is enabled and code is eligible.
+    #[inline]
+    pub(crate) fn lookup_with_key(
+        &self,
+        code: LookupCode<'_>,
+        make_key: impl FnOnce() -> RuntimeCacheKey,
+    ) -> LookupDecision {
         let inner = &*self.inner;
         let shared = &*inner.shared;
 
@@ -305,12 +319,13 @@ impl JitBackend {
         }
         if inner.blocking {
             cold_path();
-            return self.lookup_blocking(req);
+            return self.lookup_blocking_with_key(code, make_key);
         }
         if !inner.tuning.should_compile(code.as_slice()) {
             cold_path();
             return LookupDecision::Unavailable(LookupMissReason::Ineligible);
         }
+        let key = make_key();
 
         // An empty bytecode marks a hit for the backend.
         let mut event = LookupEvent { key, code: Bytes::new() };
@@ -361,17 +376,30 @@ impl JitBackend {
     /// resident program. Each such miss is counted in
     /// [`interpreter_fallbacks`](RuntimeStatsSnapshot::interpreter_fallbacks).
     pub fn lookup_blocking(&self, req: LookupRequest<'_>) -> LookupDecision {
-        let decision = self.lookup_blocking_inner(req);
+        self.lookup_blocking_with_key(req.code, || req.key)
+    }
+
+    fn lookup_blocking_with_key(
+        &self,
+        code: LookupCode<'_>,
+        make_key: impl FnOnce() -> RuntimeCacheKey,
+    ) -> LookupDecision {
+        let decision = self.lookup_blocking_inner(code, make_key);
         if let LookupDecision::Unavailable(_) = decision {
             self.count_interpreter_fallback();
         }
         decision
     }
 
-    fn lookup_blocking_inner(&self, req: LookupRequest<'_>) -> LookupDecision {
-        if !self.inner.tuning.should_compile(req.code.as_slice()) {
+    fn lookup_blocking_inner(
+        &self,
+        code: LookupCode<'_>,
+        make_key: impl FnOnce() -> RuntimeCacheKey,
+    ) -> LookupDecision {
+        if !self.inner.tuning.should_compile(code.as_slice()) {
             return LookupDecision::Unavailable(LookupMissReason::Ineligible);
         }
+        let req = LookupRequest { key: make_key(), code };
         let code_hash = req.key.code_hash;
         let spec_id = req.key.spec_id;
         if let Some(program) = self.get_compiled_tracked(code_hash, spec_id) {

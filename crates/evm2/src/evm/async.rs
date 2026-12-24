@@ -55,6 +55,23 @@ thread_local! {
     static CURRENT: Cell<Option<NonNull<CurrentFiber>>> = const { Cell::new(None) };
 }
 
+// Keep TLS accesses out of functions that can suspend across OS threads so LLVM cannot cache a
+// thread-local address in a register across `Yielder::suspend`.
+#[inline(never)]
+fn current_get() -> Option<NonNull<CurrentFiber>> {
+    CURRENT.get()
+}
+
+#[inline(never)]
+fn current_set(current: Option<NonNull<CurrentFiber>>) {
+    CURRENT.set(current);
+}
+
+#[inline(never)]
+fn current_replace(current: Option<NonNull<CurrentFiber>>) -> Option<NonNull<CurrentFiber>> {
+    CURRENT.replace(current)
+}
+
 /// Result type used by async EVM execution helpers.
 pub type AsyncResult<T, E = core::convert::Infallible> = Result<T, AsyncError<E>>;
 
@@ -90,7 +107,6 @@ impl AsyncError {
 struct CurrentFiber {
     suspend: NonNull<Yielder<Resume, Yield>>,
     future_cx: NonNull<Context<'static>>,
-    previous: Option<NonNull<Self>>,
     cancelled: bool,
 }
 
@@ -102,16 +118,12 @@ impl CurrentFiber {
 
     #[inline]
     fn suspend(&mut self) -> AsyncResult<()> {
-        let current = NonNull::from(&mut *self);
-        CURRENT.set(self.previous);
         match unsafe { self.suspend.as_ref() }.suspend(()) {
             Ok(cx) => {
-                CURRENT.set(Some(current));
                 self.future_cx = cx;
                 Ok(())
             }
             Err(error) => {
-                CURRENT.set(Some(current));
                 self.cancelled = true;
                 Err(error)
             }
@@ -130,7 +142,7 @@ impl CurrentFiber {
 /// operations without blocking the executor thread.
 #[cfg(test)]
 pub(crate) fn on_fiber_result<'a, R, E>(
-    func: impl FnOnce() -> Result<R, E> + 'a,
+    func: impl FnOnce() -> Result<R, E> + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R, E>> + Send + 'a
 where
     R: 'a,
@@ -164,7 +176,7 @@ where
 /// must not be accessed by anything else until the returned future is dropped.
 pub(crate) unsafe fn on_fiber_result_with_stack<'a, R, E>(
     stack: NonNull<FiberStack>,
-    func: impl FnOnce() -> Result<R, E> + 'a,
+    func: impl FnOnce() -> Result<R, E> + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R, E>> + Send + 'a
 where
     R: 'a,
@@ -175,7 +187,7 @@ where
 
 #[cfg(test)]
 pub(crate) fn on_fiber<'a, R>(
-    func: impl FnOnce() -> R + 'a,
+    func: impl FnOnce() -> R + Send + 'a,
 ) -> impl Future<Output = AsyncResult<R>> + Send + 'a
 where
     R: 'a,
@@ -261,13 +273,16 @@ impl<R, E> Future for OnFiber<'_, R, E> {
 
 struct FiberFuture<'a, R> {
     fiber: Option<EvmFiber<R>>,
+    current: Option<NonNull<CurrentFiber>>,
     stack: Option<NonNull<FiberStack>>,
     _marker: PhantomData<&'a ()>,
 }
 
 // SAFETY: The future may move between polls, but the coroutine stack itself is heap allocated and
-// is only resumed through `poll` with a fresh task context. Values that can remain on the coroutine
-// stack across suspension are required to be `Send` by the blocking boundary.
+// is only resumed through `poll` with a fresh task context. Only `on_fiber_result*` return this
+// future as `Send`, and they require a `Send` closure. Code running on the fiber must not keep
+// thread-bound values, such as thread-local borrows, live across a suspension point; the
+// public `*_async_send` entrypoints are `unsafe` for that reason.
 unsafe impl<R> Send for FiberFuture<'_, R> {}
 
 impl<'a, R> FiberFuture<'a, R> {
@@ -281,25 +296,32 @@ impl<'a, R> FiberFuture<'a, R> {
         };
         let body = move |suspend: &Yielder<Resume, Yield>, resume| {
             let future_cx = resume?;
-            let previous = CURRENT.get();
-            let mut current = CurrentFiber {
-                suspend: NonNull::from(suspend),
-                future_cx,
-                previous,
-                cancelled: false,
-            };
-            let current = NonNull::from(&mut current);
-            CURRENT.set(Some(current));
-            let _reset = core::mem::DropGuard::new(previous, |previous| CURRENT.set(previous));
+            let mut current =
+                CurrentFiber { suspend: NonNull::from(suspend), future_cx, cancelled: false };
+            current_set(Some(NonNull::from(&mut current)));
             Ok(func())
         };
         // SAFETY: The coroutine is stored inside `FiberFuture<'a, R>`, which is tied to the
         // borrowed state lifetime and dropped before those borrows can expire.
         let fiber = unsafe { Coroutine::with_stack_unchecked(fiber_stack, body) };
-        Ok(Self { fiber: Some(fiber), stack, _marker: PhantomData })
+        Ok(Self { fiber: Some(fiber), current: None, stack, _marker: PhantomData })
+    }
+
+    #[inline]
+    fn resume(&mut self, input: Resume) -> CoroutineResult<Yield, Complete<R>> {
+        let fiber = self.fiber.as_mut().expect("async EVM fiber polled after completion");
+        let previous = current_replace(self.current);
+        let _reset = core::mem::DropGuard::new(previous, current_set);
+        let result = fiber.resume(input);
+        self.current = match result {
+            CoroutineResult::Yield(()) => current_get(),
+            CoroutineResult::Return(_) => None,
+        };
+        result
     }
 
     fn recycle_stack(&mut self) {
+        self.current = None;
         let Some(fiber) = self.fiber.take() else { return };
         debug_assert!(fiber.done());
         let stack = fiber.into_stack();
@@ -315,8 +337,7 @@ impl<R> Future for FiberFuture<'_, R> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let cx = NonNull::from(unsafe { change_context_lifetime(cx) });
-        let fiber = this.fiber.as_mut().expect("async EVM fiber polled after completion");
-        match fiber.resume(Ok(cx)) {
+        match this.resume(Ok(cx)) {
             CoroutineResult::Return(result) => {
                 this.recycle_stack();
                 Poll::Ready(result)
@@ -328,15 +349,18 @@ impl<R> Future for FiberFuture<'_, R> {
 
 impl<R> Drop for FiberFuture<'_, R> {
     fn drop(&mut self) {
-        let Some(fiber) = self.fiber.as_mut() else {
+        let Some(fiber) = self.fiber.as_ref() else {
             return;
         };
         if fiber.done() {
             self.recycle_stack();
-        } else if matches!(fiber.resume(Err(AsyncError::Cancelled)), CoroutineResult::Yield(())) {
+        } else if matches!(self.resume(Err(AsyncError::Cancelled)), CoroutineResult::Yield(())) {
             // SAFETY: Cancellation already gave the coroutine a chance to return normally. If it
             // yields again, the stack is no longer useful to this future.
-            unsafe { fiber.force_reset() };
+            self.current = None;
+            if let Some(fiber) = self.fiber.as_mut() {
+                unsafe { fiber.force_reset() };
+            }
         } else {
             self.recycle_stack();
         }
@@ -383,7 +407,7 @@ where
 }
 
 fn with_current<R>(f: impl FnOnce(&mut CurrentFiber) -> AsyncResult<R>) -> AsyncResult<R> {
-    let mut current = CURRENT.get().ok_or(AsyncError::NotOnFiber)?;
+    let mut current = current_get().ok_or(AsyncError::NotOnFiber)?;
     f(unsafe { current.as_mut() })
 }
 
@@ -548,7 +572,9 @@ mod tests {
     use std::{
         error::Error,
         rc::Rc,
+        sync::mpsc,
         task::{Context, Waker},
+        thread,
     };
 
     #[test]
@@ -580,6 +606,110 @@ mod tests {
 
         assert_matches!(future.as_mut().poll(&mut cx), Poll::Pending);
         assert_matches!(block_on_current(core::future::ready(())), Err(AsyncError::NotOnFiber));
+    }
+
+    #[test]
+    fn nested_fiber_after_outer_drops_does_not_restore_stale_tls() {
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (mut inner_for_complete, inner_for_drop) = poll_ready(on_fiber(|| {
+            let mut inner_cx = Context::from_waker(Waker::noop());
+
+            let mut f1 =
+                Box::pin(on_fiber(|| block_on_current(PendingOnce { pending: true }).unwrap()));
+            assert_matches!(f1.as_mut().poll(&mut inner_cx), Poll::Pending);
+
+            let mut f2 = Box::pin(on_fiber(|| {
+                let _ = block_on_current(PendingForever);
+            }));
+            assert_matches!(f2.as_mut().poll(&mut inner_cx), Poll::Pending);
+
+            assert_eq!(block_on_current(core::future::ready(1)).unwrap(), 1);
+            (f1, f2)
+        }))
+        .unwrap();
+
+        // Outer fiber has completed and been dropped; resuming or dropping either nested fiber
+        // must restore the current thread's `None` TLS rather than the stale outer pointer.
+        assert_matches!(inner_for_complete.as_mut().poll(&mut cx), Poll::Ready(Ok(2)));
+        assert!(CURRENT.get().is_none());
+        assert_matches!(block_on_current(core::future::ready(())), Err(AsyncError::NotOnFiber));
+
+        drop(inner_for_drop);
+        assert!(CURRENT.get().is_none());
+        assert_matches!(block_on_current(core::future::ready(())), Err(AsyncError::NotOnFiber));
+    }
+
+    #[test]
+    fn nested_fiber_migrated_to_another_thread_does_not_leak_outer_tls() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let (tx, rx) = mpsc::channel();
+
+        let mut outer = core::pin::pin!(on_fiber(move || {
+            let mut inner_cx = Context::from_waker(Waker::noop());
+            let mut inner =
+                Box::pin(on_fiber(|| block_on_current(PendingOnce { pending: true }).unwrap()));
+            assert_matches!(inner.as_mut().poll(&mut inner_cx), Poll::Pending);
+            tx.send(inner).unwrap();
+
+            let res = block_on_current(PendingOnce { pending: true });
+            res.unwrap_or(-1)
+        }));
+
+        assert_matches!(outer.as_mut().poll(&mut cx), Poll::Pending);
+        let mut inner = rx.recv().unwrap();
+
+        let handle = thread::spawn(move || {
+            let mut thread_cx = Context::from_waker(Waker::noop());
+            assert_matches!(inner.as_mut().poll(&mut thread_cx), Poll::Ready(Ok(2)));
+            assert!(CURRENT.get().is_none());
+            assert_matches!(block_on_current(core::future::ready(())), Err(AsyncError::NotOnFiber));
+        });
+        handle.join().unwrap();
+
+        assert_matches!(outer.as_mut().poll(&mut cx), Poll::Ready(Ok(2)));
+        assert!(CURRENT.get().is_none());
+    }
+
+    #[test]
+    fn standalone_fiber_migrated_to_another_thread_resumes_cleanly() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fiber = Box::pin(on_fiber(|| {
+            let first = block_on_current(PendingOnce { pending: true }).unwrap();
+            let second = block_on_current(PendingOnce { pending: true }).unwrap();
+            first + second
+        }));
+        assert_matches!(fiber.as_mut().poll(&mut cx), Poll::Pending);
+
+        let handle = thread::spawn(move || {
+            let mut thread_cx = Context::from_waker(Waker::noop());
+            assert_matches!(fiber.as_mut().poll(&mut thread_cx), Poll::Pending);
+            assert!(CURRENT.get().is_none());
+            assert_matches!(fiber.as_mut().poll(&mut thread_cx), Poll::Ready(Ok(4)));
+            assert!(CURRENT.get().is_none());
+        });
+        handle.join().unwrap();
+        assert!(CURRENT.get().is_none());
+    }
+
+    #[test]
+    fn migrated_fiber_polled_inside_other_fiber_preserves_outer_tls() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut standalone =
+            Box::pin(on_fiber(|| block_on_current(PendingOnce { pending: true }).unwrap()));
+        assert_matches!(standalone.as_mut().poll(&mut cx), Poll::Pending);
+
+        let handle = thread::spawn(move || {
+            let mut thread_cx = Context::from_waker(Waker::noop());
+            let mut outer = core::pin::pin!(on_fiber(move || {
+                let mut inner_cx = Context::from_waker(Waker::noop());
+                assert_matches!(standalone.as_mut().poll(&mut inner_cx), Poll::Ready(Ok(2)));
+                block_on_current(core::future::ready(7)).unwrap()
+            }));
+            assert_matches!(outer.as_mut().poll(&mut thread_cx), Poll::Ready(Ok(7)));
+            assert!(CURRENT.get().is_none());
+        });
+        handle.join().unwrap();
     }
 
     #[test]
@@ -699,7 +829,7 @@ mod tests {
         evm.evm_is_send::<InMemoryDB, Precompiles<BaseEvmTypes>>();
         let tx = test_tx(41);
 
-        let result = poll_ready(assert_send(evm.transact_async_send(&tx))).unwrap();
+        let result = poll_ready(assert_send(unsafe { evm.transact_async_send(&tx) })).unwrap();
 
         assert_eq!(result.result().tx_gas_used(), 42);
     }
@@ -722,7 +852,7 @@ mod tests {
         evm.evm_is_send_with_inspector::<InMemoryDB, Precompiles<BaseEvmTypes>, SendInspector>();
         let tx = test_tx(41);
 
-        let result = poll_ready(assert_send(evm.transact_async_send(&tx))).unwrap();
+        let result = poll_ready(assert_send(unsafe { evm.transact_async_send(&tx) })).unwrap();
 
         assert_eq!(result.result().tx_gas_used(), 42);
     }
@@ -739,7 +869,7 @@ mod tests {
         );
         let tx = test_tx(41);
 
-        drop(evm.transact_async_send(&tx));
+        drop(unsafe { evm.transact_async_send(&tx) });
     }
 
     #[test]
@@ -762,7 +892,7 @@ mod tests {
         evm.set_inspector(NonSendInspector { marker });
         let tx = test_tx(41);
 
-        drop(evm.transact_async_send(&tx));
+        drop(unsafe { evm.transact_async_send(&tx) });
     }
 
     #[test]
@@ -780,7 +910,7 @@ mod tests {
         evm.state_mut().set_initial(Db::new(NonSendDb { marker }));
         let tx = test_tx(41);
 
-        drop(evm.transact_async_send(&tx));
+        drop(unsafe { evm.transact_async_send(&tx) });
     }
 
     #[test]
@@ -802,7 +932,7 @@ mod tests {
         evm.overlay_db_mut();
         let tx = test_tx(41);
 
-        let result = poll_ready(assert_send(evm.transact_async_send(&tx))).unwrap();
+        let result = poll_ready(assert_send(unsafe { evm.transact_async_send(&tx) })).unwrap();
 
         assert_eq!(result.result().tx_gas_used(), 42);
     }
@@ -915,9 +1045,9 @@ mod tests {
         );
         evm.evm_is_send::<InMemoryDB, Precompiles<BaseEvmTypes>>();
 
-        let result = poll_ready(assert_send(
-            evm.system_call_async_send(SystemTx::new(contract, Bytes::new())),
-        ))
+        let result = poll_ready(assert_send(unsafe {
+            evm.system_call_async_send(SystemTx::new(contract, Bytes::new()))
+        }))
         .unwrap()
         .discard();
 
@@ -940,7 +1070,7 @@ mod tests {
         evm.evm_is_send::<InMemoryDB, Precompiles<BaseEvmTypes>>();
         evm.overlay_db_mut().db = Box::new(Db::new(NonSendDb { marker }));
 
-        drop(evm.system_call_async_send(SystemTx::new(contract, Bytes::new())));
+        drop(unsafe { evm.system_call_async_send(SystemTx::new(contract, Bytes::new())) });
     }
 
     #[test]
@@ -1110,6 +1240,49 @@ mod tests {
     }
 
     const TEST_TX_TYPE: u8 = 0x00;
+
+    #[derive(Clone, Copy, Debug)]
+    enum AsyncDispatch {
+        Transact,
+        SystemCall,
+    }
+
+    #[rstest::rstest]
+    #[case(AsyncDispatch::Transact)]
+    #[case(AsyncDispatch::SystemCall)]
+    #[should_panic = "transactions cannot be dispatched during EVM execution"]
+    fn async_dispatch_during_async_transaction_panics(#[case] dispatch: AsyncDispatch) {
+        let registry = TxRegistry::new().with_handler(
+            TEST_TX_TYPE,
+            crate::ethereum::TxEnvelope::as_legacy,
+            handler(
+                |_| Ok(()),
+                move |req: crate::registry::TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
+                    let tx = test_tx(1);
+                    let system_tx = SystemTx::new(Address::ZERO, Bytes::new());
+                    let _ = match dispatch {
+                        AsyncDispatch::Transact => {
+                            poll_ready(req.host.transact_async(&tx)).map(drop)
+                        }
+                        AsyncDispatch::SystemCall => {
+                            poll_ready(req.host.system_call_async(system_tx)).map(drop)
+                        }
+                    };
+                    handle_test_tx(req)
+                },
+            ),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            registry,
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let tx = test_tx(0);
+
+        let _ = poll_ready(evm.transact_async(&tx));
+    }
 
     fn poll_ready<F: Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);

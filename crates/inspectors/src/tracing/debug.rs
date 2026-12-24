@@ -313,7 +313,8 @@ impl DebugInspector {
     /// `out of gas`; fork-specific fields remain omitted when the EVM features were not recorded.
     ///
     /// The default struct logger moves the recorded stack snapshots into the result, so calling
-    /// this again before [`Self::fuse`] returns struct logs without stacks.
+    /// this again before [`Self::fuse`] returns struct logs without stacks. Under a `limit`, they
+    /// still end at the last step captured for the first result, although more would fit.
     ///
     /// Use [`Self::get_trace`] for raw output.
     pub fn get_result<T: EvmTypesHost<Tx: Transaction>>(
@@ -468,6 +469,10 @@ impl<T: EvmTypes> Inspector<T> for DebugInspector {
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         delegate!(self => inspector.log(log, host))
+    }
+
+    fn logs_end(&mut self, count: usize) {
+        delegate!(self => inspector.logs_end(count))
     }
 
     fn call(

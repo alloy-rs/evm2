@@ -12,13 +12,19 @@ pub struct StateCheckpoint {
     pub(crate) journal_len: usize,
     /// Emitted log count at the checkpoint.
     pub(crate) logs_len: usize,
+    /// Inspector-only logs, counted separately from the retained receipt logs. `usize::MAX` if
+    /// the checkpoint did not record them.
+    pub(crate) uncollected_logs: usize,
 }
 
 impl StateCheckpoint {
     /// Creates a checkpoint from journal and log cursors.
+    ///
+    /// The checkpoint does not record the logs that an inspector observed while receipt log
+    /// collection was disabled, so a rollback to it keeps their count.
     #[inline]
     pub const fn new(journal_len: usize, logs_len: usize) -> Self {
-        Self { journal_len, logs_len }
+        Self { journal_len, logs_len, uncollected_logs: usize::MAX }
     }
 
     /// Returns the revert-journal cursor captured by this checkpoint.
@@ -125,8 +131,19 @@ mod tests {
                 )
             ]
         );
-        state.rollback(checkpoint, Version::base(SpecId::FRONTIER).features);
+        let features = Version::base(SpecId::FRONTIER).features;
+        state.rollback(checkpoint, features);
         assert_eq!(state.logs(), &[kept]);
+
+        // Inspector-only logs follow the same checkpoints. A checkpoint built from the public
+        // cursors cannot know their count, so a rollback to it keeps them.
+        state.count_uncollected_log();
+        let checkpoint = state.checkpoint();
+        state.count_uncollected_log();
+        state.rollback(checkpoint, features);
+        assert_eq!(state.observed_log_count(), 2);
+        state.rollback(StateCheckpoint::new(state.journal().len(), state.logs().len()), features);
+        assert_eq!(state.observed_log_count(), 2);
     }
 
     #[rstest::rstest]

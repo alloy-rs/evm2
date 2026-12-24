@@ -371,6 +371,26 @@ fn aot_out_of_process_is_rejected() {
     assert_eq!(error.to_string(), "AOT mode does not support out-of-process compilation");
 }
 
+#[test]
+fn zero_channel_capacity_is_rejected() {
+    let config = RuntimeConfig {
+        tuning: RuntimeTuning { channel_capacity: 0, ..Default::default() },
+        ..Default::default()
+    };
+    let error = JitBackend::new(config).unwrap_err();
+    assert_eq!(error.to_string(), "channel_capacity must be non-zero");
+}
+
+#[test]
+fn zero_max_events_per_drain_is_rejected() {
+    let config = RuntimeConfig {
+        tuning: RuntimeTuning { max_events_per_drain: 0, ..Default::default() },
+        ..Default::default()
+    };
+    let error = JitBackend::new(config).unwrap_err();
+    assert_eq!(error.to_string(), "max_events_per_drain must be non-zero");
+}
+
 // ===========================================================================
 // Tests: lookup behavior.
 // ===========================================================================
@@ -2093,4 +2113,52 @@ fn shutdown_propagates_worker_error() {
     let error = backend.inner.shutdown().unwrap_err();
     assert!(error.to_string().contains("controlled compile worker failure"));
     assert!(backend.inner.thread.lock().unwrap().is_none());
+}
+
+#[test]
+fn disabled_lookup_does_not_build_key() {
+    let backend = JitBackend::disabled();
+    let decision = backend.lookup_with_key(BYTECODE_RET42.into(), || {
+        panic!("disabled lookup must not build a cache key")
+    });
+    assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Disabled)));
+}
+
+#[test]
+fn ineligible_lookup_does_not_build_key() {
+    for (blocking, code) in [(false, &[][..]), (false, &[0; 5][..]), (true, &[][..])] {
+        let tb = TestBackend::new(RuntimeConfig {
+            enabled: true,
+            blocking,
+            tuning: RuntimeTuning { jit_max_bytecode_len: 4, ..Default::default() },
+            ..Default::default()
+        });
+        let decision = tb.lookup_with_key(code.into(), || {
+            panic!("ineligible lookup must not build a cache key")
+        });
+        assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::Ineligible)));
+        assert_eq!(tb.stats().interpreter_fallbacks, u64::from(blocking));
+        assert_eq!(tb.stats().lookup_hits, 0);
+        assert_eq!(tb.stats().lookup_misses, 0);
+        assert_eq!(tb.stats().events_queued, 0);
+    }
+}
+
+#[test]
+fn eligible_lookup_builds_key_once() {
+    for (limit, code) in [(4, &[0; 4][..]), (0, &[0; 5][..])] {
+        let tb = TestBackend::with_tuning(RuntimeTuning {
+            jit_max_bytecode_len: limit,
+            ..Default::default()
+        });
+        let req = TestBackend::req_cancun(code);
+        let mut key_calls = 0;
+        let decision = tb.lookup_with_key(req.code, || {
+            key_calls += 1;
+            req.key
+        });
+        assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::NotReady)));
+        assert_eq!(key_calls, 1);
+        assert_eq!(tb.stats().interpreter_fallbacks, 0);
+    }
 }

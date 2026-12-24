@@ -1931,7 +1931,7 @@ fn init_() -> Result<()> {
     args.extend(extra.iter().map(|s| s.as_ptr()));
     unsafe { LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) }
     // TODO: https://github.com/llvm/llvm-project/issues/235937
-    unsafe { cpp::evm2_jit_llvm_expand_ir_insts_after_lsr() };
+    unsafe { cpp::evm2_jit_llvm_configure_codegen_passes() };
 
     Target::initialize_native().map_err(|e| eyre::eyre!(e))?;
 

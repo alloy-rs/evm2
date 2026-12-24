@@ -223,8 +223,8 @@ pub fn commit_detached_transaction<T: EvmTypes>(
 ) -> TxResult<T> {
     let TxResultWithState { result, pending_state, .. } = output;
     accumulate_pending_state(block_state, stream_state, on_state_update, &pending_state);
-    // Reattach the finalized transaction so evm2 retains its account capacity and recycles
-    // storage maps for the next transaction instead of dropping the detached allocations.
+    // Reattach the finalized transaction so evm2 retains its account capacity, up to a bound, and
+    // recycles storage maps for the next transaction instead of dropping the detached allocations.
     evm.state_mut().set_pending_state(pending_state);
     evm.state_mut().commit_transaction();
     result
@@ -417,6 +417,14 @@ pub fn post_execution_system_call_state_changes<T: EvmTypes>(
     );
 
     if spec_id.enables(SpecId::AMSTERDAM) {
+        // EIP-8282 requires both contracts even when the block produces no builder requests.
+        for address in [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS] {
+            let account = evm.read_account_info(&address).map_err(map_database_error)?;
+            if account.is_none_or(|info| info.is_empty_code_hash()) {
+                return Err(BlockValidationError::SystemContractEmpty { address }.into());
+            }
+        }
+
         let builder_deposit_requests = execute_system_call(
             evm,
             block_state,

@@ -2,7 +2,7 @@
 
 use crate::interpreter::{InstrStop, Result, Word};
 use alloc::{borrow::Cow, vec};
-use alloy_primitives::{Address, B256, Bytes, FixedBytes};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, map::HashMap};
 use core::hint::cold_path;
 
 /// Returns the number of EVM words needed for `len` bytes.
@@ -341,6 +341,24 @@ impl<const WORDS: usize> BitArray<WORDS> {
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.0.fill(0);
+    }
+}
+
+/// Largest capacity a reused transaction-scoped map keeps after it is cleared.
+///
+/// Later transactions walk the whole table of maps such as the account overlay, so one large
+/// transaction must not leave its peak capacity behind. A map within this bound still spans up to
+/// 4,096 buckets.
+pub(crate) const MAX_REUSED_MAP_CAPACITY: usize = 4_096;
+
+/// Clears a reused map, dropping its allocation when its capacity exceeds
+/// [`MAX_REUSED_MAP_CAPACITY`].
+#[inline]
+pub(crate) fn clear_bounded<K, V, S: Default>(map: &mut HashMap<K, V, S>) {
+    // Removals can leave tombstones that hide capacity until the map is cleared.
+    map.clear();
+    if map.capacity() > MAX_REUSED_MAP_CAPACITY {
+        *map = HashMap::default();
     }
 }
 

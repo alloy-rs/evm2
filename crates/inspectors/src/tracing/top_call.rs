@@ -30,6 +30,7 @@ impl TopCall<'_> {
         tracer.trace_stack.push(TraceStackEntry {
             trace_idx: TraceStackEntry::HIDDEN,
             log_count: tracer.log_count,
+            in_struct_logs: false,
         });
         tracer.budget.halt(interp, false);
         true
@@ -96,10 +97,14 @@ impl<T: EvmTypes> Inspector<T> for TopCall<'_> {
     }
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
-        if self.0.trace_stack.last().is_some_and(|entry| entry.trace_idx == 0) {
+        if self.0.trace_stack.last().is_none_or(|entry| entry.trace_idx == 0) {
             Inspector::<T>::log(self.0, log, host);
         } else if self.0.config.record_logs {
-            self.0.log_count += 1;
+            self.0.next_log_index(host);
         }
+    }
+
+    fn logs_end(&mut self, count: usize) {
+        Inspector::<T>::logs_end(self.0, count);
     }
 }

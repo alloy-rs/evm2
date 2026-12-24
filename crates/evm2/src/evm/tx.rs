@@ -24,6 +24,10 @@ pub type TxResult<T = crate::BaseEvmTypes> = TxResultExt<<T as EvmTypesHost>::Tx
 pub struct TxResultExt<E = ()> {
     /// Whether execution succeeded.
     pub status: bool,
+    /// Intrinsic gas required by transaction validation, including upfront state gas before
+    /// any is returned. Excludes the calldata floor and does not affect gas accounting.
+    /// Zero for results without an intrinsic gas requirement.
+    pub intrinsic_gas_required: u64,
     /// Total gas spent (execution + state) before refund. The receipt gas-used value is
     /// [`Self::tx_gas_used`].
     pub total_gas_spent: u64,
@@ -63,6 +67,7 @@ impl<E> TxResultExt<E> {
     pub fn map_ext<F>(self, f: impl FnOnce(E) -> F) -> TxResultExt<F> {
         let Self {
             status,
+            intrinsic_gas_required,
             total_gas_spent,
             state_gas_spent,
             refunded,
@@ -76,6 +81,7 @@ impl<E> TxResultExt<E> {
         } = self;
         TxResultExt {
             status,
+            intrinsic_gas_required,
             total_gas_spent,
             state_gas_spent,
             refunded,
@@ -315,8 +321,14 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
 
     /// Discards the transaction state and returns the result.
     ///
-    /// Discarding does not mutate the accepted overlay and does not detach the transaction
-    /// overlay. This is the intended path for result-only execution such as `eth_call`.
+    /// Discarding does not apply the transaction's writes to the accepted overlay and does not
+    /// detach the transaction overlay. This is the intended path for result-only execution such as
+    /// `eth_call`.
+    ///
+    /// Database reads made during execution stay cached in the accepted overlay until
+    /// [`Evm::set_database`] or the EVM is dropped. To release them on a long-lived EVM, reset
+    /// [`Evm::overlay_db_mut`]'s [`cache`](super::CacheDB::cache) or call
+    /// [`Evm::set_database`]; both also drop accepted writes.
     pub fn discard(mut self) -> TxResult<T> {
         self.clear_pending_state();
         self.take_result()
@@ -324,9 +336,9 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
 
     /// Streams transaction changes into `sink`, then discards the transaction state.
     ///
-    /// This observes the same pending writes as [`Self::commit_with`], but does not mutate the
-    /// accepted overlay. If the sink returns an error, the executed handle is dropped, which
-    /// discards the transaction scratch.
+    /// This observes the same pending writes as [`Self::commit_with`], but does not apply them to
+    /// the accepted overlay. Reads stay cached there, as with [`Self::discard`]. If the sink
+    /// returns an error, the executed handle is dropped, which discards the transaction scratch.
     pub fn discard_with<S: StateChangeSink>(
         mut self,
         sink: &mut S,

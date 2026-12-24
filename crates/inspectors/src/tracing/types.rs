@@ -17,7 +17,7 @@ use alloy_rpc_types_trace::{
         TransactionTrace,
     },
 };
-use core::ops::Range;
+use core::{num::NonZeroU64, ops::Range};
 use evm2::{
     EvmFeatures, EvmTypesHost,
     interpreter::{
@@ -237,6 +237,26 @@ pub struct DecodedCallLog {
     pub params: Option<Vec<(String, String)>>,
 }
 
+/// How an observed log participates in the transaction's call trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CallLogKind {
+    /// Emitted by a call and subject to its outcome.
+    #[default]
+    Call,
+    /// Emitted by the transaction handler outside a call.
+    Transaction,
+    /// Discarded by a journal rollback outside the recorded call tree.
+    Reverted,
+}
+
+impl CallLogKind {
+    #[cfg(feature = "serde")]
+    const fn is_call(&self) -> bool {
+        matches!(self, Self::Call)
+    }
+}
+
 /// A log with optional decoded data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -251,12 +271,22 @@ pub struct CallLog {
     pub position: u64,
     /// The position of the log relative to subcalls within the same trace.
     pub index: u64,
+    /// Whether this log belongs to a call or the surrounding transaction.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "CallLogKind::is_call"))]
+    pub kind: CallLogKind,
 }
 
 impl From<Log> for CallLog {
     /// Converts a [`Log`] into a [`CallLog`].
     fn from(log: Log) -> Self {
-        Self { address: log.address, raw_log: log.data, decoded: None, position: 0, index: 0 }
+        Self {
+            address: log.address,
+            raw_log: log.data,
+            decoded: None,
+            position: 0,
+            index: 0,
+            kind: CallLogKind::Call,
+        }
     }
 }
 
@@ -499,6 +529,15 @@ impl CallTraceNode {
 
     /// Converts this call trace into an _empty_ geth [CallFrame]
     pub fn geth_empty_call_frame(&self, include_logs: bool) -> CallFrame {
+        self.geth_call_frame_with_logs(include_logs, true, false)
+    }
+
+    pub(crate) fn geth_call_frame_with_logs(
+        &self,
+        include_logs: bool,
+        call_logs_visible: bool,
+        selfdestruct_child: bool,
+    ) -> CallFrame {
         let mut call_frame = CallFrame {
             typ: self.trace.kind.to_str().into(),
             from: self.trace.caller,
@@ -533,14 +572,25 @@ impl CallTraceNode {
         }
 
         if include_logs && !self.logs.is_empty() {
+            // A handler emits its logs outside a call, so on a root that self-destructed they
+            // follow the SELFDESTRUCT child that the caller appends.
+            let after_child = u64::from(selfdestruct_child && self.is_selfdestruct());
             call_frame.logs = self
                 .logs
                 .iter()
+                .filter(|log| match log.kind {
+                    CallLogKind::Call => call_logs_visible,
+                    CallLogKind::Transaction => true,
+                    CallLogKind::Reverted => false,
+                })
                 .map(|log| CallLogFrame {
                     address: Some(log.address),
                     topics: Some(log.raw_log.topics().to_vec()),
                     data: Some(log.raw_log.data.clone()),
-                    position: Some(log.position),
+                    position: Some(
+                        log.position
+                            + if log.kind == CallLogKind::Transaction { after_child } else { 0 },
+                    ),
                     index: Some(log.index),
                 })
                 .collect();
@@ -825,7 +875,9 @@ impl CallTraceStep {
     /// Returns the error message if it is an erroneous result.
     #[inline]
     pub(crate) fn as_error(&self) -> Option<String> {
-        self.is_error().then(|| format!("{:?}", self.status))
+        self.status
+            .filter(|status| status.is_halt())
+            .and_then(|status| utils::fmt_error_msg(status, TraceStyle::Geth))
     }
 
     /// Returns the returndata before step execution, empty if it was not recorded.
@@ -839,6 +891,13 @@ impl CallTraceStep {
     #[inline]
     pub fn state_gas_cost(&self) -> Option<i64> {
         self.extra.as_deref()?.state_gas_cost
+    }
+
+    /// Returns the cost of a CREATE or CREATE2 with the gas it gave its child included, which the
+    /// step cost leaves out.
+    #[inline]
+    pub fn gas_cost_with_forwarded(&self) -> Option<u64> {
+        self.extra.as_deref()?.gas_cost_with_forwarded.map(NonZeroU64::get)
     }
 
     /// Returns the immediate bytes of the step.
@@ -878,6 +937,9 @@ pub struct CallTraceStepExtra {
     pub returndata: Bytes,
     /// Net state-gas change caused by this step.
     pub state_gas_cost: Option<i64>,
+    /// Cost of a CREATE or CREATE2 with the gas it gave its child included, which the step cost
+    /// leaves out.
+    pub gas_cost_with_forwarded: Option<NonZeroU64>,
     /// Immediate bytes of the step
     pub immediate_bytes: Option<Bytes>,
     /// Optional complementary decoded step data.
@@ -890,6 +952,7 @@ impl CallTraceStepExtra {
     pub fn boxed(self) -> Option<Box<Self>> {
         let empty = self.returndata.is_empty()
             && self.state_gas_cost.is_none()
+            && self.gas_cost_with_forwarded.is_none()
             && self.immediate_bytes.is_none()
             && self.decoded.is_none();
         (!empty).then(|| Box::new(self))
@@ -1206,6 +1269,7 @@ mod step_serde {
         storage_change: &'a Option<Box<StorageChange>>,
         gas_cost: u64,
         state_gas_cost: Option<i64>,
+        gas_cost_with_forwarded: Option<u64>,
         state_gas_reservoir: Option<u64>,
         status: Option<InstrStop>,
         immediate_bytes: Option<&'a Bytes>,
@@ -1228,6 +1292,7 @@ mod step_serde {
         storage_change: Option<Box<StorageChange>>,
         gas_cost: u64,
         state_gas_cost: Option<i64>,
+        gas_cost_with_forwarded: Option<u64>,
         state_gas_reservoir: Option<u64>,
         status: Option<InstrStop>,
         immediate_bytes: Option<Bytes>,
@@ -1249,6 +1314,7 @@ mod step_serde {
                 storage_change: &self.storage_change,
                 gas_cost: self.gas_cost,
                 state_gas_cost: self.state_gas_cost(),
+                gas_cost_with_forwarded: self.gas_cost_with_forwarded(),
                 state_gas_reservoir: self.state_gas_reservoir,
                 status: self.status,
                 immediate_bytes: self.immediate_bytes(),
@@ -1277,6 +1343,7 @@ mod step_serde {
                 extra: CallTraceStepExtra {
                     returndata: step.returndata,
                     state_gas_cost: step.state_gas_cost,
+                    gas_cost_with_forwarded: step.gas_cost_with_forwarded.and_then(NonZeroU64::new),
                     immediate_bytes: step.immediate_bytes,
                     decoded: step.decoded,
                 }

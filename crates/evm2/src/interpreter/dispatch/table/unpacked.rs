@@ -77,14 +77,13 @@ extern_table! {
     pub(in crate::interpreter::dispatch) fn dispatch<
         T: EvmTypesHost,
         C: EvmConfig<T>,
-        M: super::InspectMode<T>,
         const OP: u8,
     >(
         pc: Pc,
         mut stack: Stack<'_>,
         state: &mut InterpreterState<'_, '_, T>,
     ) -> InstrFnRet {
-        let (pc, ()) = super::dispatch_inner::<T, C, M, ()>(pc, stack.as_mut(), (), state, OP);
+        let (pc, ()) = super::dispatch_inner::<T, C, ()>(pc, stack.as_mut(), (), state, OP);
         Cursor::new(pc, stack.len)
     }
 }

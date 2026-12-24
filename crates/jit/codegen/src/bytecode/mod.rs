@@ -2,6 +2,7 @@
 
 use crate::FxHashMap;
 use alloy_primitives::U256;
+use bitvec::vec::BitVec;
 use evm2::{
     OpcodeView, SpecId,
     bytecode::{JumpTable, analyze_legacy},
@@ -542,55 +543,88 @@ impl<'a> Bytecode<'a> {
     /// unreachable code that we generate, but this is trivial for us to do and significantly speeds
     /// up code generation.
     ///
-    /// We can simply mark all instructions that are between diverging instructions and
-    /// `JUMPDEST`s.
+    /// Walks the control flow from the first instruction once. A resolved jump reaches its
+    /// targets, and the first reached unresolved jump reaches every `JUMPDEST`. Dedup redirects
+    /// are followed, and an instruction that is already dead stops the walk. Everything the walk
+    /// does not reach is dead.
     #[instrument(name = "dce", level = "debug", skip_all)]
     #[inline(never)]
     fn mark_dead_code(&mut self) {
-        loop {
-            if !self.mark_dead_code_once() {
-                break;
+        // Only the first instruction of a block that dedup merged is redirected, and it is dead.
+        let resolve = |mut inst: Inst| {
+            while self.insts[inst].is_dead_code()
+                && let Some(&next) = self.redirects.get(&inst)
+            {
+                inst = next;
             }
+            inst
+        };
+
+        let mut reached = BitVec::<usize>::repeat(false, self.insts.len());
+        let mut worklist = vec![resolve(Inst::new(0))];
+        reached.set(worklist[0].index(), true);
+        let mut reached_dynamic_jump = false;
+        let mut targets = SmallVec::<[Inst; 4]>::new();
+        while let Some(mut inst) = worklist.pop() {
+            loop {
+                let data = &self.insts[inst];
+                if data.is_dead_code() {
+                    break;
+                }
+
+                if data.is_jump() && !data.flags.contains(InstFlags::INVALID_JUMP) {
+                    if !data.is_static_jump() {
+                        if !reached_dynamic_jump {
+                            reached_dynamic_jump = true;
+                            targets.extend(
+                                self.insts
+                                    .iter_enumerated()
+                                    .filter(|(_, data)| data.is_jumpdest())
+                                    .map(|(i, _)| i),
+                            );
+                        }
+                    } else if data.flags.contains(InstFlags::MULTI_JUMP) {
+                        if let Some(multi_targets) = self.multi_jump_targets.get(&inst) {
+                            targets.extend(multi_targets.iter().map(|&t| resolve(t)));
+                        }
+                    } else {
+                        targets.push(resolve(data.static_jump_target()));
+                    }
+                    for target in targets.drain(..) {
+                        if !reached.replace(target.index(), true) {
+                            worklist.push(target);
+                        }
+                    }
+                }
+
+                if !data.can_fall_through() || inst.index() + 1 == self.insts.len() {
+                    break;
+                }
+                let next = resolve(inst + 1);
+                if reached.replace(next.index(), true) {
+                    break;
+                }
+                inst = next;
+            }
+        }
+
+        let mut marked = 0usize;
+        let mut marked_jump = false;
+        for (data, reached) in self.insts.raw.iter_mut().zip(reached) {
+            if !reached && !data.is_dead_code() {
+                data.flags |= InstFlags::DEAD_CODE;
+                marked += 1;
+                marked_jump |= data.is_jump();
+            }
+        }
+        if marked > 0 {
+            debug!(marked, "found dead code");
+        }
+        // Dead jumps no longer count as dynamic jumps or keep their targets reachable.
+        if marked_jump {
             self.recompute_has_dynamic_jumps();
             self.recompute_reachable_jumpdests();
         }
-    }
-
-    fn mark_dead_code_once(&mut self) -> bool {
-        let mut iter = self.insts.iter_mut_enumerated();
-        let mut marked_jump_dead = false;
-        while let Some((i, data)) = iter.next() {
-            if !data.can_fall_through() {
-                let static_target = data
-                    .is_static_jump()
-                    .then(|| data.static_jump_target())
-                    .filter(|&target| target > i);
-                if static_target == Some(i + 1) {
-                    continue;
-                }
-                let mut end = i;
-                let mut any_new = false;
-                for (j, data) in &mut iter {
-                    end = j;
-                    if static_target == Some(j) {
-                        break;
-                    }
-                    if data.is_reachable_jumpdest(self.has_dynamic_jumps) {
-                        break;
-                    }
-                    if !data.is_dead_code() {
-                        any_new = true;
-                        marked_jump_dead |= data.is_jump();
-                    }
-                    data.flags |= InstFlags::DEAD_CODE;
-                }
-                let start = i + 1;
-                if any_new && end > start {
-                    debug!("found dead code: {start}..{end}");
-                }
-            }
-        }
-        marked_jump_dead
     }
 
     /// Constructs the sections in the bytecode.
@@ -1410,5 +1444,135 @@ mod tests {
         assert!(bc.inst(live_target).is_jumpdest_reachable());
         assert!(!bc.inst(stale_target).is_jumpdest_reachable());
         assert!(bc.inst(stale_target).is_dead_code());
+    }
+
+    /// Sets the static target of each `(jump, target)` pair and marks the target reachable, as
+    /// block analysis does.
+    fn resolve_jumps(bc: &mut Bytecode<'_>, jumps: &[(usize, usize)]) {
+        for &(jump, target) in jumps {
+            bc.inst_mut(Inst::new(jump)).flags |= InstFlags::STATIC_JUMP;
+            bc.inst_mut(Inst::new(jump)).set_static_jump_target(Inst::new(target));
+            bc.inst_mut(Inst::new(target)).set_jumpdest_reachable();
+        }
+    }
+
+    fn dead_insts(bc: &Bytecode<'_>) -> Vec<usize> {
+        bc.insts
+            .iter_enumerated()
+            .filter(|(_, data)| data.is_dead_code())
+            .map(|(i, _)| i.index())
+            .collect()
+    }
+
+    #[test]
+    fn unreachable_jump_chain_is_dead() {
+        // STOP, then a chain of blocks that each jump to the next one.
+        let mut code = vec![op::STOP];
+        let mut jumps = Vec::new();
+        for block in 0..100 {
+            code.extend([op::JUMPDEST, op::PUSH1, 0, op::JUMP]);
+            jumps.push((block * 3 + 3, block * 3 + 4));
+        }
+        code.extend([op::JUMPDEST, op::STOP]);
+        let mut bc = Bytecode::test(&code);
+        resolve_jumps(&mut bc, &jumps);
+
+        bc.mark_dead_code();
+
+        assert_eq!(dead_insts(&bc), (1..bc.insts.len()).collect::<Vec<_>>());
+        assert!(bc.insts.iter().all(|data| !data.is_jumpdest() || !data.is_jumpdest_reachable()));
+    }
+
+    #[test]
+    fn unreachable_jump_cycle_is_dead() {
+        // STOP, then two blocks that jump to each other.
+        let mut bc = Bytecode::test(&[
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            5,
+            op::JUMP,
+            op::JUMPDEST,
+            op::PUSH1,
+            1,
+            op::JUMP,
+        ]);
+        resolve_jumps(&mut bc, &[(3, 4), (6, 1)]);
+
+        bc.mark_dead_code();
+
+        assert_eq!(dead_insts(&bc), [1, 2, 3, 4, 5, 6]);
+        assert!(!bc.inst(Inst::new(1)).is_jumpdest_reachable());
+        assert!(!bc.inst(Inst::new(4)).is_jumpdest_reachable());
+    }
+
+    #[test]
+    fn unreachable_dynamic_jump_does_not_keep_jumpdests_reachable() {
+        let mut bc = Bytecode::test(&[
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH0,
+            op::CALLDATALOAD,
+            op::JUMP,
+            op::JUMPDEST,
+            op::STOP,
+        ]);
+        bc.has_dynamic_jumps = true;
+
+        bc.mark_dead_code();
+
+        assert_eq!(dead_insts(&bc), [1, 2, 3, 4, 5, 6]);
+        assert!(!bc.has_dynamic_jumps);
+    }
+
+    #[test]
+    fn reachable_dynamic_jump_reaches_every_jumpdest() {
+        let mut bc = Bytecode::test(&[
+            op::PUSH0,
+            op::CALLDATALOAD,
+            op::JUMP,
+            op::JUMPDEST,
+            op::STOP,
+            op::INVALID,
+            op::JUMPDEST,
+            op::STOP,
+        ]);
+        bc.has_dynamic_jumps = true;
+
+        bc.mark_dead_code();
+
+        assert_eq!(dead_insts(&bc), [5]);
+        assert!(bc.has_dynamic_jumps);
+    }
+
+    #[test]
+    fn fall_through_follows_dedup_redirect() {
+        // The JUMPI falls through into a duplicate block that is redirected to the block after the
+        // first STOP, which nothing else reaches. Dedup keeps the first copy, so it never makes
+        // this order, but the walk must not depend on that.
+        let mut bc = Bytecode::test(&[
+            op::PUSH0,
+            op::CALLDATALOAD,
+            op::PUSH1,
+            12,
+            op::JUMPI,
+            op::CALLER,
+            op::STOP,
+            op::CALLER,
+            op::POP,
+            op::STOP,
+            op::INVALID,
+            op::JUMPDEST,
+            op::STOP,
+        ]);
+        resolve_jumps(&mut bc, &[(3, 10)]);
+        let duplicate = Inst::new(4);
+        bc.inst_mut(duplicate).flags |= InstFlags::DEAD_CODE;
+        bc.inst_mut(duplicate + 1).flags |= InstFlags::DEAD_CODE;
+        bc.redirects.insert(duplicate, Inst::new(6));
+
+        bc.mark_dead_code();
+
+        assert_eq!(dead_insts(&bc), [4, 5, 9]);
     }
 }

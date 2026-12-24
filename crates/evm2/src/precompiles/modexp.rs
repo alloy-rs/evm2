@@ -51,8 +51,11 @@ fn fermat_inverse(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Option<Vec<u8
 /// GMP-based modular exponentiation implementation
 #[cfg(feature = "gmp")]
 fn modexp_big(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Vec<u8> {
-    use core::{ffi::c_void, mem::MaybeUninit};
+    use core::{mem::MaybeUninit, slice};
     use gmp_mpfr_sys::gmp;
+
+    const LIMB_BYTES: usize = size_of::<gmp::limb_t>();
+    const { assert!(gmp::NAIL_BITS == 0) };
 
     struct Mpz(gmp::mpz_t);
 
@@ -74,45 +77,48 @@ fn modexp_big(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Vec<u8> {
         }
 
         fn set_from_be_bytes(&mut self, bytes: &[u8]) {
+            // Fill the limbs directly: `mpz_import` with 1-byte words always takes GMP's slow
+            // byte-by-byte path.
+            let (head, chunks) = bytes.as_rchunks::<LIMB_BYTES>();
+            let len = chunks.len() + usize::from(!head.is_empty());
             unsafe {
-                if bytes.is_empty() {
+                if len == 0 {
                     gmp::mpz_set_ui(self.as_mut_ptr(), 0);
                     return;
                 }
 
-                gmp::mpz_import(
-                    self.as_mut_ptr(),
-                    bytes.len(),
-                    1,
-                    1,
-                    1,
-                    0,
-                    bytes.as_ptr() as *const c_void,
+                let limbs = slice::from_raw_parts_mut(
+                    gmp::mpz_limbs_write(self.as_mut_ptr(), len as _).cast::<MaybeUninit<_>>(),
+                    len,
                 );
+                for (limb, chunk) in limbs.iter_mut().zip(chunks.iter().rev()) {
+                    limb.write(gmp::limb_t::from_be_bytes(*chunk));
+                }
+                if !head.is_empty() {
+                    let mut chunk = [0; LIMB_BYTES];
+                    chunk[LIMB_BYTES - head.len()..].copy_from_slice(head);
+                    limbs[len - 1].write(gmp::limb_t::from_be_bytes(chunk));
+                }
+                gmp::mpz_limbs_finish(self.as_mut_ptr(), len as _);
             }
         }
 
-        fn to_be_bytes(&self) -> Vec<u8> {
+        /// Returns the big-endian bytes, left-padded with zeros to `len` bytes.
+        ///
+        /// `self` must be non-negative and fit in `len` bytes.
+        fn to_be_bytes_padded(&self, len: usize) -> Vec<u8> {
+            let mut output = vec![0; len];
             unsafe {
-                if gmp::mpz_sgn(self.as_ptr()) == 0 {
-                    return Vec::new();
-                }
-
-                let bits = gmp::mpz_sizeinbase(self.as_ptr(), 2);
-                let mut output = vec![0u8; bits.div_ceil(8)];
-                let mut count: usize = 0;
-                gmp::mpz_export(
-                    output.as_mut_ptr() as *mut c_void,
-                    &mut count,
-                    1,
-                    1,
-                    1,
-                    0,
-                    self.as_ptr(),
+                let limbs = slice::from_raw_parts(
+                    gmp::mpz_limbs_read(self.as_ptr()),
+                    gmp::mpz_size(self.as_ptr()),
                 );
-                output.truncate(count);
-                output
+                for (chunk, limb) in output.rchunks_mut(LIMB_BYTES).zip(limbs) {
+                    let bytes = limb.to_be_bytes();
+                    chunk.copy_from_slice(&bytes[LIMB_BYTES - chunk.len()..]);
+                }
             }
+            output
         }
     }
 
@@ -141,7 +147,7 @@ fn modexp_big(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Vec<u8> {
         gmp::mpz_powm(result.as_mut_ptr(), base_int.as_ptr(), exp_int.as_ptr(), mod_int.as_ptr());
     }
 
-    result.to_be_bytes()
+    result.to_be_bytes_padded(modulus.len())
 }
 
 #[cfg(not(feature = "gmp"))]
@@ -254,7 +260,12 @@ fn run_inner(
     // Call the modexp.
     let output = crate::precompiles::crypto().modexp(base, exponent, modulus)?;
     // Ensure the output is exactly modulus length, as required by the spec.
-    Ok(PrecompileOutput::new(left_pad_vec_be(&output, mod_len).into_owned().into()))
+    let output = if output.len() == mod_len {
+        output
+    } else {
+        left_pad_vec_be(&output, mod_len).into_owned()
+    };
+    Ok(PrecompileOutput::new(output.into()))
 }
 
 /// Calculate the gas cost for the modexp precompile with BYZANTIUM gas rules.
@@ -1048,6 +1059,56 @@ mod tests {
             let composite = p + U256::ONE;
             let exponent = (composite - U256::from(2)).to_be_bytes::<32>();
             assert_eq!(fermat_inverse(&[7], &exponent, &composite.to_be_bytes::<32>()), None);
+        }
+    }
+
+    #[cfg(feature = "gmp")]
+    #[test]
+    fn gmp_matches_aurora() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut cases = Vec::new();
+        // Zero-length operands, zero and one moduli, leading zeros and lengths that are not a
+        // multiple of the limb size.
+        let edge =
+            [&[][..], &[0], &[1], &[0, 0, 0], &[0, 1], &[2], &[0xff; 3], &[0xff; 9], &[0; 17]];
+        for &base in &edge {
+            for &exponent in &edge {
+                for &modulus in &edge {
+                    cases.push((base.to_vec(), exponent.to_vec(), modulus.to_vec()));
+                }
+            }
+        }
+        let bytes = |rng: &mut StdRng, len: usize| {
+            let mut v = vec![0; len];
+            rng.fill(&mut v[..]);
+            v
+        };
+        for _ in 0..2000 {
+            let [base_len, exp_len, mod_len] = [(); 3].map(|()| rng.random_range(0..=40usize));
+            let [mut base, exponent, mut modulus] =
+                [bytes(&mut rng, base_len), bytes(&mut rng, exp_len), bytes(&mut rng, mod_len)];
+            // Leading zeros in the operands, and results shorter than the modulus.
+            if rng.random_bool(0.3) {
+                base[..rng.random_range(0..=base_len.min(10))].fill(0);
+                modulus[..rng.random_range(0..=mod_len.min(10))].fill(0);
+            }
+            cases.push((base, exponent, modulus));
+        }
+        for _ in 0..20 {
+            let [base_len, mod_len] = [(); 2].map(|()| rng.random_range(100..=1024usize));
+            cases.push((bytes(&mut rng, base_len), bytes(&mut rng, 64), bytes(&mut rng, mod_len)));
+        }
+
+        for (base, exponent, modulus) in cases {
+            let actual = modexp(&base, &exponent, &modulus);
+            // Only a zero modulus gives an empty result; otherwise it is already `modulus.len()`.
+            assert!(actual.len() == modulus.len() || actual.is_empty());
+            let expected = aurora_engine_modexp::modexp(&base, &exponent, &modulus);
+            assert_eq!(
+                left_pad_vec_be(&actual, modulus.len()),
+                left_pad_vec_be(&expected, modulus.len()),
+                "{base:x?} {exponent:x?} {modulus:x?}"
+            );
         }
     }
 }

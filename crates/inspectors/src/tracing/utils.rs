@@ -38,7 +38,7 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
         }
         .to_string(),
         InstrStop::MemoryOOG => {
-            if kind.is_parity() { "Out of gas" } else { "out of gas: out of memory" }.to_string()
+            if kind.is_parity() { "Out of gas" } else { "out of gas" }.to_string()
         }
         InstrStop::MemoryLimitOOG => {
             if kind.is_parity() { "Out of gas" } else { "out of gas: reach memory limit" }
@@ -58,7 +58,10 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
         InstrStop::StackUnderflow => {
             if kind.is_parity() { "Stack underflow" } else { "stack underflow" }.to_string()
         }
-        InstrStop::StackOverflow => "Out of stack".to_string(),
+        InstrStop::StackOverflow => {
+            if kind.is_parity() { "Out of stack" } else { "stack limit reached 1024 (1023)" }
+                .to_string()
+        }
         InstrStop::StateChangeDuringStaticCall | InstrStop::CallNotAllowedInsideStatic => {
             if kind.is_parity() { "Mutable Call In Static Context" } else { "write protection" }
                 .to_string()
@@ -105,6 +108,9 @@ pub(crate) fn fmt_error_msg(res: InstrStop, kind: TraceStyle) -> Option<String> 
         InstrStop::FatalExternalError => {
             if kind.is_parity() { "Fatal external error" } else { "fatal external error" }
                 .to_string()
+        }
+        InstrStop::Reload => {
+            if kind.is_parity() { "Reload" } else { "reload requested" }.to_string()
         }
         status => format!("{status:?}"),
     };
@@ -159,11 +165,7 @@ pub(crate) fn maybe_revert_reason(output: &[u8]) -> Option<String> {
                 err => err.to_string(),
             };
 
-            if reason.is_empty() || reason.trim_matches('\0').is_empty() {
-                None
-            } else {
-                Some(reason)
-            }
+            if reason.is_empty() { None } else { Some(reason) }
         }
         _ => None,
     }
@@ -218,6 +220,17 @@ mod tests {
     }
 
     #[test]
+    fn memory_and_stack_errors() {
+        for (stop, geth, parity) in [
+            (InstrStop::MemoryOOG, "out of gas", "Out of gas"),
+            (InstrStop::StackOverflow, "stack limit reached 1024 (1023)", "Out of stack"),
+        ] {
+            assert_eq!(fmt_error_msg(stop, TraceStyle::Geth).as_deref(), Some(geth));
+            assert_eq!(fmt_error_msg(stop, TraceStyle::Parity).as_deref(), Some(parity));
+        }
+    }
+
+    #[test]
     fn decode_revert_reason() {
         let err = GenericContractError::Revert("my revert".into());
         let encoded = err.abi_encode();
@@ -244,7 +257,7 @@ mod tests {
         let null_bytes_err =
             GenericContractError::Revert(String::from_utf8(vec![0u8; 32]).unwrap().into());
         let encoded = null_bytes_err.abi_encode();
-        assert!(maybe_revert_reason(&encoded).is_none());
+        assert_eq!(maybe_revert_reason(&encoded), Some("\0".repeat(32)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! evm2 JIT interpreter dispatch helpers.
 
-use crate::runtime::{JitBackend, LookupDecision, LookupRequest, RuntimeCacheKey};
+use crate::runtime::{JitBackend, LookupDecision, RuntimeCacheKey};
 use evm2::{
     EvmTypesHost, ExecutionConfig, InterpreterRunner,
     interpreter::{Host, InstrStop, Interpreter},
@@ -88,12 +88,11 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
         backend.count_interpreter_fallback();
         return None;
     }
-    let key = RuntimeCacheKey {
-        code_hash: interpreter.original_bytecode_hash(),
-        spec_id: host.execution_config().base_spec_id(),
-    };
     let decision =
-        backend.lookup(LookupRequest { key, code: interpreter.active_bytecode().into() });
+        backend.lookup_with_key(interpreter.active_bytecode().into(), || RuntimeCacheKey {
+            code_hash: interpreter.original_bytecode_hash(),
+            spec_id: host.execution_config().base_spec_id(),
+        });
 
     let program = match decision {
         LookupDecision::Compiled(program) => program,
@@ -107,6 +106,7 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::RuntimeConfig;
     use alloy_primitives::Bytes;
     use evm2::{
         BaseEvmTypes, Evm, Precompiles, SpecId,
@@ -114,11 +114,11 @@ mod tests {
         env::BlockEnvExt,
         ethereum::ethereum_tx_registry,
         evm::EmptyDB,
-        interpreter::{MessageExt, op},
+        interpreter::{MessageExt, MessageKind, op},
     };
 
     #[cfg(feature = "llvm")]
-    use crate::runtime::RuntimeConfig;
+    use crate::runtime::LookupRequest;
     #[cfg(feature = "llvm")]
     use alloy_primitives::{Address, hex};
     #[cfg(feature = "llvm")]
@@ -127,7 +127,7 @@ mod tests {
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnv,
         evm::{AccountInfo, InMemoryDB, JournalEntry},
-        interpreter::{Host, MessageKind, Word},
+        interpreter::{Host, Word},
         utils::address_to_word,
         version::GasId,
     };
@@ -283,6 +283,38 @@ mod tests {
             op::SSTORE,
             op::STOP,
         ]
+    }
+
+    #[test]
+    fn ineligible_initcode_falls_back_without_hashing() {
+        let backend =
+            JitBackend::new(RuntimeConfig { enabled: true, ..Default::default() }).unwrap();
+        let runner = JitInterpreterRunner::new(backend);
+        let mut host = Evm::<BaseEvmTypes>::new(
+            SpecId::LONDON,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::LONDON),
+            EmptyDB::default(),
+            Precompiles::base(SpecId::LONDON),
+        );
+        for kind in [MessageKind::Create, MessageKind::Create2] {
+            let message = MessageExt {
+                kind,
+                gas_limit: 1_000_000,
+                code: Bytecode::new_legacy(Bytes::from(vec![op::STOP; 24 * 1024 + 1])),
+                ..Default::default()
+            };
+            // Debug exposes the hash cache without initializing it.
+            let before = format!("{:?}", message.code);
+            let mut interpreter = Interpreter::<BaseEvmTypes>::new(&message);
+            assert_eq!(
+                InterpreterRunner::<BaseEvmTypes>::run(&runner, &mut interpreter, &mut host),
+                None
+            );
+            assert!(before == format!("{:?}", message.code), "ineligible initcode was hashed");
+            assert_eq!(interpreter.run(&mut host).unwrap(), InstrStop::Stop);
+            assert_eq!(interpreter.gas().spent(), 0);
+        }
     }
 
     #[test]
@@ -959,8 +991,11 @@ mod custom_host_tests {
         bytecode::Bytecode,
         config::BaseEvmConfigSelector,
         env::BlockEnvExt,
-        evm::{EmptyDB, precompile::NoPrecompiles},
-        interpreter::{MessageExt, MessageResult, Word, instructions::sstore_with, op},
+        evm::{EmptyDB, SStore, precompile::NoPrecompiles},
+        interpreter::{
+            Gas, Hooked, Hooks, InterpreterState, MessageExt, MessageResult, Word,
+            instructions::sstore, op,
+        },
         registry::TxRegistry,
     };
     use evm2_macros::instruction;
@@ -1067,14 +1102,23 @@ mod custom_host_tests {
     }
 
     const SSTORE_SURCHARGE: u64 = 1_000;
+    const NUMBER_SURCHARGE: u64 = 5;
     const ADDED_OPCODE: u8 = 0x0c;
 
-    #[instruction(EvmTypes = TableTypes, dynamic_gas)]
-    fn surcharged_sstore(cx: _, [key, value]: [Word]) -> Result {
-        sstore_with(cx.gas, cx.state, key, value, |gas, _state, _address, sstore| {
+    struct SstoreSurcharge;
+
+    impl Hooks<TableTypes, sstore<TableTypes>> for SstoreSurcharge {
+        fn after_sstore_write(
+            gas: &mut Gas,
+            _state: &mut InterpreterState<'_, '_, TableTypes>,
+            _address: &Address,
+            sstore: &SStore,
+        ) -> evm2::interpreter::Result {
             if sstore.is_noop() { Ok(()) } else { gas.spend(SSTORE_SURCHARGE) }
-        })
+        }
     }
+
+    type SurchargedSstore = Hooked<sstore<TableTypes>, SstoreSurcharge>;
 
     #[instruction(EvmTypes = TableTypes, dynamic_gas)]
     fn charged_sload(cx: _, [_key]: [Word]) -> Result<out> {
@@ -1084,6 +1128,12 @@ mod custom_host_tests {
             cx.state.memory().set(0, B256::with_last_byte(2).as_slice());
         }
         *out = Word::from(0xbeef_u64);
+    }
+
+    #[instruction(EvmTypes = TableTypes, dynamic_gas)]
+    fn charged_number(cx: _) -> Result<out> {
+        cx.gas.spend(NUMBER_SURCHARGE)?;
+        *out = Word::from(0x1234_u64);
     }
 
     #[instruction(EvmTypes = TableTypes)]
@@ -1138,7 +1188,7 @@ mod custom_host_tests {
         const OPCODE_CONFIG: &'static OpcodeConfig<TableTypes> = &{
             let mut config = OpcodeConfig::base::<BaseEvmConfig<BASE_SPEC_ID>>();
             config.set_static_gas(op::ADD, 1);
-            config.set_instruction::<surcharged_sstore>(op::SSTORE, 0);
+            config.set_instruction::<SurchargedSstore>(op::SSTORE, 0);
             let sload_gas = config.static_gas(op::SLOAD);
             config.set_instruction::<charged_sload>(op::SLOAD, sload_gas);
             let tload_gas = config.static_gas(op::TLOAD);
@@ -1149,11 +1199,14 @@ mod custom_host_tests {
             config.set_instruction::<position_extcodesize>(op::EXTCODESIZE, extcodesize_gas);
             let blockhash_gas = config.static_gas(op::BLOCKHASH);
             config.set_instruction::<pushing_blockhash>(op::BLOCKHASH, blockhash_gas);
+            let number_gas = config.static_gas(op::NUMBER);
+            config.set_instruction::<charged_number>(op::NUMBER, number_gas);
             let selfbalance_gas = config.static_gas(op::SELFBALANCE);
             config.set_instruction::<memory_clearing_selfbalance>(op::SELFBALANCE, selfbalance_gas);
             config.set_instruction::<added>(ADDED_OPCODE, 2);
             config.set_instruction::<added>(op::DUPN, 2);
             config.set_instruction::<added>(op::MCOPY, 3);
+            config.remove_instruction(op::BLOBBASEFEE);
             config
         };
     }
@@ -1353,6 +1406,48 @@ mod custom_host_tests {
             assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
             assert_eq!(compiled.output(), interpreted.output());
         }
+    }
+
+    #[test]
+    fn host_table_overridden_number_is_compiled() {
+        // The first `NUMBER` has a dead output, but its host instruction still charges gas.
+        let (compiled_stop, compiled, stop, interpreted) = run_both(
+            table_host(),
+            &[
+                op::NUMBER,
+                op::POP,
+                op::NUMBER,
+                op::PUSH0,
+                op::MSTORE,
+                op::PUSH1,
+                32,
+                op::PUSH0,
+                op::RETURN,
+            ],
+        );
+        assert_eq!(compiled_stop, Some(stop));
+        assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
+        assert_eq!(interpreted.output()[24..], 0x1234_u64.to_be_bytes());
+        assert_eq!(compiled.output(), interpreted.output());
+    }
+
+    #[test]
+    fn host_table_with_removed_opcode_stops_at_end_of_code() {
+        // The code ends without a terminator, so both runners stop on the implicit `STOP`.
+        let (compiled_stop, compiled, stop, interpreted) =
+            run_both(table_host(), &[op::PUSH0, op::PUSH0, op::POP]);
+        assert_eq!(stop, InstrStop::Stop);
+        assert_eq!(compiled_stop, Some(stop));
+        assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
+    }
+
+    #[test]
+    fn host_table_removed_opcode_halts_as_in_interpreter() {
+        let (compiled_stop, compiled, stop, interpreted) =
+            run_both(table_host(), &[op::PUSH0, op::BLOBBASEFEE, op::STOP]);
+        assert_eq!(stop, InstrStop::NotActivated);
+        assert_eq!(compiled_stop, Some(stop));
+        assert_eq!(compiled.gas().spent(), interpreted.gas().spent());
     }
 
     #[test]
