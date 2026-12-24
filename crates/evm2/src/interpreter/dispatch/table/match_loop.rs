@@ -6,12 +6,62 @@
 //! the match, which lets the compiler copy the match's indirect jump into the arms so that each
 //! one gets its own branch prediction history.
 //!
-//! Frames without opcode step hooks use it on the config its function was instantiated for.
-//! Frames with opcode hooks keep the table loop.
+//! Frames use it on the config its function was instantiated for, unless they step an opcode
+//! outside of [`MATCH_LOOP_STEPS`]. Those keep the table loop.
 
-use crate::interpreter::{InstrStop, Interpreter};
+use crate::{
+    OpcodeSet,
+    interpreter::{InstrStop, Interpreter, op},
+};
 
-/// Runs a frame without opcode step hooks to its stop or config reload.
+/// The opcodes that the match loop can step.
+///
+/// Their arms check whether the inspector steps them. The other opcodes are too cheap or too
+/// frequent for this check, so a frame that steps one of them runs on the table loop.
+pub(crate) const MATCH_LOOP_STEPS: OpcodeSet = {
+    let mut set = OpcodeSet::EMPTY;
+    let ops = [
+        op::KECCAK256,
+        op::BALANCE,
+        op::ORIGIN,
+        op::GASPRICE,
+        op::EXTCODESIZE,
+        op::EXTCODECOPY,
+        op::RETURNDATACOPY,
+        op::EXTCODEHASH,
+        op::BLOCKHASH,
+        op::CHAINID,
+        op::SELFBALANCE,
+        op::BASEFEE,
+        op::BLOBHASH,
+        op::SLOAD,
+        op::SSTORE,
+        op::TLOAD,
+        op::TSTORE,
+        op::LOG0,
+        op::LOG1,
+        op::LOG2,
+        op::LOG3,
+        op::LOG4,
+        op::CREATE,
+        op::CALL,
+        op::CALLCODE,
+        op::DELEGATECALL,
+        op::CREATE2,
+        op::STATICCALL,
+        op::REVERT,
+        op::INVALID,
+        op::SELFDESTRUCT,
+    ];
+    let mut i = 0;
+    while i < ops.len() {
+        set.insert(ops[i]);
+        i += 1;
+    }
+    set
+};
+
+/// Runs a frame that steps at most [`MATCH_LOOP_STEPS`] to its stop or config reload.
 ///
 /// Calling it requires a prepared interpreter, as for the loops themselves.
 pub(crate) type MatchLoop<T> = unsafe fn(&mut Interpreter<'_, '_, T>) -> InstrStop;
