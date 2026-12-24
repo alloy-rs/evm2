@@ -495,7 +495,9 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     ///
     /// Same as [`Self::version_detached`].
     #[inline]
-    unsafe fn execution_config_detached(&self) -> &'host ExecutionConfig<T> {
+    pub(in crate::interpreter) unsafe fn execution_config_detached(
+        &self,
+    ) -> &'host ExecutionConfig<T> {
         unsafe { self.host.unwrap_unchecked().as_ref() }.execution_config()
     }
 
@@ -670,15 +672,18 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             // across setup, which makes the dispatch loop spill the stack pointer.
             match inspector {
                 Some(_) => self.run_inspected(),
-                None => self.run_without_steps(),
+                None => {
+                    self.steps = OpcodeSet::EMPTY;
+                    self.run_plain()
+                }
             }
         };
         self.finish_run(stop)
     }
 
     /// Runs the frame on the loop for the inspector's current step set, and again after each
-    /// reload, which a child message can cause by changing the set. An empty set runs
-    /// [`Self::run_without_steps`], any other set a table.
+    /// reload, which a child message can cause by changing the set. A subset of
+    /// [`dispatch::PLAIN_LOOP_STEPS`] runs [`Self::run_plain`], any other set a table.
     ///
     /// Only `self` is live across the dispatch call, which recurses once per nested frame.
     #[inline(always)]
@@ -692,8 +697,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             // SAFETY: `run_inner` installed the inspector for the duration of this run.
             let inspector = unsafe { self.inspector.unwrap_unchecked().as_ref() };
             self.steps = inspector.inspector_config().steps();
-            let stop = if self.steps == OpcodeSet::EMPTY {
-                self.run_without_steps()
+            let stop = if self.steps.is_subset(dispatch::PLAIN_LOOP_STEPS) {
+                self.run_plain()
             } else {
                 let instructions = self.select_inspect_table();
                 // SAFETY: The table is static or held by `self` until the next selection.
@@ -715,11 +720,11 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
 
     /// Runs the backend's plain dispatch loop until the frame stops or an inspector changes steps.
     #[inline(always)]
-    fn run_without_steps(&mut self) -> InstrStop {
+    fn run_plain(&mut self) -> InstrStop {
         // SAFETY: `prepare_run` installed the host and the config of this frame's message.
         let config = unsafe { self.execution_config_detached() };
         core::cfg_select! {
-            // SAFETY: The frame is prepared and does not require opcode step hooks.
+            // SAFETY: The frame is prepared, and the loop can step `self.steps`.
             dispatch_match => unsafe { (config.match_loop)(self) },
             _ => dispatch::run(self, config.instructions),
         }
