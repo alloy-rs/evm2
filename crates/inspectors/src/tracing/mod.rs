@@ -506,13 +506,17 @@ impl TracingInspector {
         // the currently active call is the parent of the new call
         let parent = self.trace_stack.last().map(|entry| entry.trace_idx);
         // Matches `CallTraceNode::steps_with_children`, which only enters the call that directly
-        // follows a recorded call step.
-        let in_struct_logs = self.trace_stack.last().map_or(depth == 0, |entry| {
-            let node = &self.traces.arena[entry.trace_idx];
-            entry.in_struct_logs
-                && matches!(node.ordering.last(), Some(TraceMemberOrder::Step(_)))
-                && node.trace.steps.last().is_some_and(|step| step.is_call_like_op())
-        });
+        // follows a recorded call step. Without a parent, `CallTraceArena::push_trace` makes the
+        // call the new root at depth zero and attaches it to the current root otherwise.
+        let in_struct_logs = if parent.is_none() && depth == 0 {
+            true
+        } else {
+            self.trace_stack.last().is_none_or(|entry| entry.in_struct_logs)
+                && self.traces.arena.get(parent.unwrap_or_default()).is_some_and(|node| {
+                    matches!(node.ordering.last(), Some(TraceMemberOrder::Step(_)))
+                        && node.trace.steps.last().is_some_and(|step| step.is_call_like_op())
+                })
+        };
 
         let trace_idx = self.traces.push_trace(
             parent,

@@ -770,6 +770,41 @@ fn typed_struct_logs_skip_hidden_frames_under_a_limit() {
 }
 
 #[test]
+fn a_limit_keeps_the_steps_of_a_message_attached_to_the_root() {
+    // The root ends with a call that fails before it enters a child, so the struct logs show the
+    // next message above depth zero, which the arena attaches to the root, as that child.
+    let run = |limit| {
+        let spec = SpecId::CANCUN;
+        let config = GethDefaultTracingOptions { limit, ..Default::default() };
+        let mut inspector =
+            TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            Default::default(),
+            ethereum_tx_registry(spec),
+            db_with(Vec::new()),
+            Precompiles::base(spec),
+        );
+        evm.set_inspector(&mut inspector);
+        for (depth, code) in [(0, vec![op::CALL]), (1, vec![op::PUSH0, op::STOP])] {
+            let mut message = MessageExt {
+                depth,
+                destination: CONTRACT,
+                code: Bytecode::new_raw(code.into()),
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            evm.execute_message(&mut message).unwrap();
+        }
+        drop(evm);
+        inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs
+    };
+    let expected = run(None);
+    assert_eq!(expected.iter().map(|log| &*log.op).collect::<Vec<_>>(), ["CALL", "PUSH0", "STOP"]);
+    assert_eq!(run(Some(10_000)), expected);
+}
+
+#[test]
 fn raw_frame_serializes_its_actual_field_count() {
     for mask in 0..8 {
         let frame = RawDefaultFrame {
