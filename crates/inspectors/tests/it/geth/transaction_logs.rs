@@ -197,7 +197,7 @@ fn depth_zero_fee_after_revert_or_selfdestruct() {
         }
     }
 
-    // `erc7562Tracer` adds no SELFDESTRUCT child, so the fee log stays at position zero.
+    // `erc7562Tracer` adds the same child, so the fee log follows it.
     let config = Erc7562Config { with_log: Some(true), ..Default::default() };
     let (trace, _) = trace_with(GethDebugTracingOptions::erc7562_tracer(config), true, |host| {
         let stop = call(host, 0, &[op::PUSH0, op::SELFDESTRUCT]);
@@ -205,9 +205,9 @@ fn depth_zero_fee_after_revert_or_selfdestruct() {
         stop
     });
     let GethTrace::Erc7562Tracer(frame) = trace else { panic!("expected an ERC-7562 trace") };
-    assert!(frame.calls.is_empty());
+    assert_eq!(frame.calls.len(), 1);
     assert_eq!(frame.logs.len(), 1);
-    assert_eq!(frame.logs[0].position, Some(0));
+    assert_eq!(frame.logs[0].position, Some(1));
 
     // A handler rollback after the fee also discards the call's log, which the tracer recorded
     // before any handler log, and handler logs that a new depth-zero root left out of the trace.
