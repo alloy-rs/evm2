@@ -923,8 +923,8 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
     #[inline]
     fn inspector_config(&self) -> InspectorConfig {
         // A hook that exceeds a halting byte budget halts the execution itself, so the budget needs
-        // no step hooks before that. Afterwards they halt an execution that ignored the error, as a
-        // precompile can for a call it makes.
+        // no step hooks before that. Afterwards they halt a frame that runs on because a custom
+        // instruction ignored the error.
         let steps = if self.budget.halts() {
             OpcodeSet::ALL
         } else if self.config.record_steps && self.within_step_limits() {
@@ -1038,10 +1038,14 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     fn call_end(
         &mut self,
-        _interp: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
+        if self.budget.halts() {
+            // The message ignored the error and ended without another step.
+            return self.budget.halt(interp, false);
+        }
         self.fill_trace_on_call_end(message.destination, result);
     }
 
@@ -1079,10 +1083,13 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     fn create_end(
         &mut self,
-        _interp: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
+        if self.budget.halts() {
+            return self.budget.halt(interp, false);
+        }
         self.fill_trace_on_call_end(message.destination, result);
     }
 

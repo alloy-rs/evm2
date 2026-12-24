@@ -2,13 +2,20 @@
 
 use crate::utils::{AccountInfo, Bytecode, SpecId, TransactTo, TxEnv};
 use alloy_primitives::{Address, Bytes, U256, bytes, hex};
-use alloy_rpc_types_trace::parity::TraceType;
+use alloy_rpc_types_trace::{
+    geth::{CallConfig, GethDebugTracingOptions},
+    parity::TraceType,
+};
 use evm2::{
-    BaseEvmTypes, Evm, Inspector, Precompiles,
+    BaseEvmConfig, BaseEvmTypes, Evm, EvmConfig, ExecutionConfig, Inspector, OpcodeConfig,
+    Precompiles,
     constants::CALL_DEPTH_LIMIT,
     ethereum::ethereum_tx_registry,
     evm::{InMemoryDB, precompile::PrecompileOutput},
-    interpreter::{GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, opcode::op},
+    interpreter::{
+        GasInstructionCx, GasTracker, Hookable, Hooked, Hooks, Host, InstrStop, Message,
+        MessageExt, MessageKind, instructions::jumpdest, opcode::op,
+    },
     precompiles::{Precompile, PrecompileId},
 };
 use evm2_inspectors::{
@@ -16,7 +23,7 @@ use evm2_inspectors::{
     opcode::OpcodeGasInspector,
     otterscan::InternalOperationsInspector,
     tracing::{
-        TraceLimitBehavior, TraceLimits, TracingInspector, TracingInspectorConfig,
+        DebugInspector, TraceLimitBehavior, TraceLimits, TracingInspector, TracingInspectorConfig,
         types::{CallTrace, CallTraceStepExtra},
     },
     transfer::TransferInspector,
@@ -48,17 +55,6 @@ fn inspect_with_limits(
     config: TracingInspectorConfig,
     limits: TraceLimits,
 ) -> (TracingInspector, bool) {
-    inspect_with_precompiles(code, data, config, limits, Precompiles::base(SpecId::PRAGUE))
-}
-
-/// As [`inspect_with_limits`], with the given precompiles.
-fn inspect_with_precompiles(
-    code: &[u8],
-    data: Bytes,
-    config: TracingInspectorConfig,
-    limits: TraceLimits,
-    precompiles: Precompiles<BaseEvmTypes>,
-) -> (TracingInspector, bool) {
     let target = Address::with_last_byte(0x42);
     let mut db = InMemoryDB::default();
     for (address, code) in [(target, code), (Address::with_last_byte(0x43), &hex!("00")[..])] {
@@ -73,7 +69,7 @@ fn inspect_with_precompiles(
         Default::default(),
         ethereum_tx_registry(SpecId::PRAGUE),
         db,
-        precompiles,
+        Precompiles::base(SpecId::PRAGUE),
     );
     evm.set_inspector(&mut inspector);
     let tx = TxEnv::builder()
@@ -175,40 +171,110 @@ fn byte_budget_can_halt_execution() {
     assert_eq!(inspector.recorded_bytes(), 0);
 }
 
+/// Makes a call and ignores its error.
+fn ignore_error(host: &mut Evm<'_, BaseEvmTypes>, parent_depth: u16) {
+    let mut child = MessageExt {
+        kind: MessageKind::Call,
+        depth: parent_depth + 1,
+        input: Bytes::from_static(&[0]).into(),
+        ..Default::default()
+    };
+    assert!(host.execute_message(&mut child).is_err());
+}
+
+/// A hook that runs [`ignore_error`] and, with `END`, ends the frame.
+struct IgnoreError<const END: bool>;
+
+impl<I: Hookable<BaseEvmTypes>, const END: bool> Hooks<BaseEvmTypes, I> for IgnoreError<END> {
+    const HOOKED: bool = true;
+
+    fn before(
+        cx: &mut GasInstructionCx<'_, '_, '_, BaseEvmTypes>,
+        _: &mut I::Inputs,
+    ) -> evm2::interpreter::Result {
+        let depth = cx.state.message().depth;
+        ignore_error(cx.state.host(), depth);
+        if END { Err(InstrStop::Stop) } else { Ok(()) }
+    }
+}
+
+const IGNORE_ERROR: u8 = 0xb0;
+const IGNORE_ERROR_AND_END: u8 = 0xb1;
+
+/// The base config with two no-ops that run [`IgnoreError`].
+struct IgnoreErrorConfig;
+
+impl EvmConfig<BaseEvmTypes> for IgnoreErrorConfig {
+    const BASE_SPEC_ID: SpecId = SpecId::PRAGUE;
+    const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+        type IgnoreErrorOp<const END: bool> = Hooked<jumpdest<BaseEvmTypes>, IgnoreError<END>>;
+        let mut config =
+            OpcodeConfig::<BaseEvmTypes>::base::<BaseEvmConfig<{ SpecId::PRAGUE as u32 }>>();
+        config.set_instruction::<IgnoreErrorOp<false>>(IGNORE_ERROR, 1);
+        config.set_instruction::<IgnoreErrorOp<true>>(IGNORE_ERROR_AND_END, 1);
+        config
+    };
+}
+
 #[test]
 fn byte_budget_halts_an_execution_that_ignores_the_error() {
-    let mut precompiles = Precompiles::base(SpecId::PRAGUE);
-    precompiles.as_map_mut().insert(Precompile::new(
-        Address::with_last_byte(0x43),
-        PrecompileId::custom("IGNORE_ERROR"),
-        |host: &mut Evm<'_, BaseEvmTypes>, parent: &Message, _gas: &mut GasTracker| {
-            let target = Address::with_last_byte(0x44);
-            let mut child = MessageExt {
-                kind: MessageKind::Call,
-                depth: parent.depth + 1,
-                caller: parent.destination,
-                destination: target,
-                call_target: target,
-                input: Bytes::from_static(&[0]).into(),
-                gas_limit: parent.gas_limit,
-                ..Default::default()
-            };
-            assert!(host.execute_message(&mut child).is_err());
-            Ok(PrecompileOutput::new(Bytes::new()))
-        },
-    ));
-    // The budget holds the input of the `CALL`, but not that of the call the precompile makes.
-    let (inspector, completed) = inspect_with_precompiles(
-        ONE_BIG_CALL,
-        Bytes::new(),
-        TracingInspectorConfig::none().set_record_inputs(true),
-        TraceLimits::default()
-            .set_max_recorded_bytes(Some(BIG_CALL_INPUT_LEN))
-            .set_behavior(TraceLimitBehavior::Halt),
-        precompiles,
-    );
-    assert!(!completed);
-    assert!(inspector.limit_exceeded());
+    let target = Address::with_last_byte(0x42);
+    let precompile = Address::with_last_byte(0x43);
+    for opcode in [IGNORE_ERROR, IGNORE_ERROR_AND_END] {
+        let code = Bytes::from(vec![opcode, op::PUSH0, op::PUSH0, op::LOG0, op::STOP]);
+        for (kind, data) in [
+            (TransactTo::Call(target), Bytes::new()),
+            (TransactTo::Create, code.clone()),
+            (TransactTo::Call(precompile), Bytes::new()),
+        ] {
+            for only_top_call in [false, true] {
+                let mut db = InMemoryDB::default();
+                db.insert_account_info(
+                    &target,
+                    AccountInfo::default().with_code(Bytecode::new_raw(code.clone())),
+                );
+                let mut precompiles = Precompiles::base(SpecId::PRAGUE);
+                precompiles.as_map_mut().insert(Precompile::new(
+                    precompile,
+                    PrecompileId::custom("IGNORE_ERROR"),
+                    |host: &mut Evm<'_, BaseEvmTypes>, message: &Message, _gas: &mut GasTracker| {
+                        ignore_error(host, message.depth);
+                        Ok(PrecompileOutput::new(Bytes::new()))
+                    },
+                ));
+                let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                    ExecutionConfig::for_config::<IgnoreErrorConfig>(),
+                    SpecId::PRAGUE,
+                    Default::default(),
+                    ethereum_tx_registry(SpecId::PRAGUE),
+                    db,
+                    precompiles,
+                );
+                let config =
+                    CallConfig { only_top_call: Some(only_top_call), with_log: Some(true) };
+                let mut inspector =
+                    DebugInspector::new(GethDebugTracingOptions::call_tracer(config))
+                        .unwrap()
+                        .with_limits(
+                            TraceLimits::default()
+                                .set_max_recorded_bytes(Some(0))
+                                .set_behavior(TraceLimitBehavior::Halt),
+                        );
+                let tx = TxEnv::builder().gas_limit(100_000).kind(kind).data(data.clone());
+                let error = evm
+                    .transact_with_inspector(&tx.build_fill().envelope(), &mut inspector)
+                    .err()
+                    .unwrap();
+                assert_eq!(error.to_string(), "fatal error: trace recorded byte limit exceeded");
+                // Neither the frame's log nor its result is recorded.
+                let DebugInspector::CallTracer(inspector, _) = inspector else { unreachable!() };
+                for node in inspector.traces().nodes() {
+                    assert!(node.logs.is_empty());
+                    assert_eq!(node.trace.status, None);
+                }
+            }
+        }
+    }
 }
 
 #[test]
