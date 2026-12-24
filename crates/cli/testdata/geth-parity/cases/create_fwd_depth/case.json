@@ -1,0 +1,15 @@
+{
+  "description": "CREATE recursion until the depth limit: the CREATE at depth 1024 fails before its frame starts.",
+  "forks": [
+    "Homestead",
+    "EIP150",
+    "London",
+    "Cancun",
+    "Prague"
+  ],
+  "tracers": [
+    "result",
+    "jsonl"
+  ],
+  "node": false
+}
