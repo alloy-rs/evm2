@@ -3837,13 +3837,13 @@ fn tracing_inspector_steps_only_what_its_config_records() {
     }
     assert_eq!(steps(filtered), filter);
 
-    // Exceeding a halting budget in any hook halts the next step, so every opcode steps.
+    // A halting budget adds no steps before it is exceeded.
     let halting = TraceLimits::default()
         .set_max_recorded_bytes(Some(1024))
         .set_behavior(TraceLimitBehavior::Halt);
     for config in [TracingInspectorConfig::none(), filtered] {
         let inspector = TracingInspector::new(config).with_limits(halting);
-        assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(&inspector).steps(), OpcodeSet::ALL);
+        assert_eq!(Inspector::<BaseEvmTypes>::inspector_config(&inspector).steps(), steps(config));
     }
 }
 

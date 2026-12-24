@@ -4,8 +4,12 @@ use crate::utils::{AccountInfo, Bytecode, SpecId, TransactTo, TxEnv};
 use alloy_primitives::{Address, Bytes, U256, bytes, hex};
 use alloy_rpc_types_trace::parity::TraceType;
 use evm2::{
-    BaseEvmTypes, Evm, Inspector, Precompiles, constants::CALL_DEPTH_LIMIT,
-    ethereum::ethereum_tx_registry, evm::InMemoryDB, interpreter::opcode::op,
+    BaseEvmTypes, Evm, Inspector, Precompiles,
+    constants::CALL_DEPTH_LIMIT,
+    ethereum::ethereum_tx_registry,
+    evm::{InMemoryDB, precompile::PrecompileOutput},
+    interpreter::{GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, opcode::op},
+    precompiles::{Precompile, PrecompileId},
 };
 use evm2_inspectors::{
     access_list::AccessListInspector,
@@ -44,6 +48,17 @@ fn inspect_with_limits(
     config: TracingInspectorConfig,
     limits: TraceLimits,
 ) -> (TracingInspector, bool) {
+    inspect_with_precompiles(code, data, config, limits, Precompiles::base(SpecId::PRAGUE))
+}
+
+/// As [`inspect_with_limits`], with the given precompiles.
+fn inspect_with_precompiles(
+    code: &[u8],
+    data: Bytes,
+    config: TracingInspectorConfig,
+    limits: TraceLimits,
+    precompiles: Precompiles<BaseEvmTypes>,
+) -> (TracingInspector, bool) {
     let target = Address::with_last_byte(0x42);
     let mut db = InMemoryDB::default();
     for (address, code) in [(target, code), (Address::with_last_byte(0x43), &hex!("00")[..])] {
@@ -58,7 +73,7 @@ fn inspect_with_limits(
         Default::default(),
         ethereum_tx_registry(SpecId::PRAGUE),
         db,
-        Precompiles::base(SpecId::PRAGUE),
+        precompiles,
     );
     evm.set_inspector(&mut inspector);
     let tx = TxEnv::builder()
@@ -158,6 +173,69 @@ fn byte_budget_can_halt_execution() {
     assert!(!completed);
     assert!(inspector.limit_exceeded());
     assert_eq!(inspector.recorded_bytes(), 0);
+}
+
+#[test]
+fn byte_budget_halts_an_execution_that_ignores_the_error() {
+    let mut precompiles = Precompiles::base(SpecId::PRAGUE);
+    precompiles.as_map_mut().insert(Precompile::new(
+        Address::with_last_byte(0x43),
+        PrecompileId::custom("IGNORE_ERROR"),
+        |host: &mut Evm<'_, BaseEvmTypes>, parent: &Message, _gas: &mut GasTracker| {
+            let target = Address::with_last_byte(0x44);
+            let mut child = MessageExt {
+                kind: MessageKind::Call,
+                depth: parent.depth + 1,
+                caller: parent.destination,
+                destination: target,
+                call_target: target,
+                input: Bytes::from_static(&[0]).into(),
+                gas_limit: parent.gas_limit,
+                ..Default::default()
+            };
+            assert!(host.execute_message(&mut child).is_err());
+            Ok(PrecompileOutput::new(Bytes::new()))
+        },
+    ));
+    // The budget holds the input of the `CALL`, but not that of the call the precompile makes.
+    let (inspector, completed) = inspect_with_precompiles(
+        ONE_BIG_CALL,
+        Bytes::new(),
+        TracingInspectorConfig::none().set_record_inputs(true),
+        TraceLimits::default()
+            .set_max_recorded_bytes(Some(BIG_CALL_INPUT_LEN))
+            .set_behavior(TraceLimitBehavior::Halt),
+        precompiles,
+    );
+    assert!(!completed);
+    assert!(inspector.limit_exceeded());
+}
+
+#[test]
+fn halting_in_a_child_step_completes_the_parent_call_step() {
+    let config = |opcodes: &[u8]| TracingInspectorConfig {
+        record_opcodes_filter: Some(opcodes.iter().copied().collect()),
+        ..TracingInspectorConfig::none().set_steps(true)
+    };
+    let unlimited = inspect(ONE_BIG_CALL, config(&[op::CALL]));
+    // The budget holds the `CALL`, but not the `STOP` of its child.
+    let (halted, completed) = inspect_with_limits(
+        ONE_BIG_CALL,
+        Bytes::new(),
+        config(&[op::CALL, op::STOP]),
+        TraceLimits::default()
+            .set_max_recorded_bytes(Some(unlimited.recorded_bytes()))
+            .set_behavior(TraceLimitBehavior::Halt),
+    );
+    assert!(!completed);
+    let [unlimited, halted] = [&unlimited, &halted].map(|inspector| {
+        let nodes = inspector.traces().nodes();
+        assert_eq!(nodes[0].trace.steps.len(), 1);
+        assert!(nodes[1].trace.steps.is_empty());
+        &nodes[0].trace.steps[0]
+    });
+    assert_eq!(halted.gas_cost, unlimited.gas_cost);
+    assert_eq!(halted.status, Some(InstrStop::FatalExternalError));
 }
 
 #[test]
