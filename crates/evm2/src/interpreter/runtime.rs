@@ -617,7 +617,18 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                 }
             }
         };
+        self.inspect_frame_end(stop);
         self.finish_run(stop)
+    }
+
+    /// Reports to the inspector, if there is one, that the frame stopped with `stop`.
+    #[inline]
+    fn inspect_frame_end(&mut self, stop: InstrStop) {
+        if let Some(mut inspector) = self.inspector {
+            self.result = Err(stop);
+            // SAFETY: The inspector and host are valid until `finish_run` clears them.
+            unsafe { inspector.as_mut() }.frame_end(self);
+        }
     }
 
     /// Runs the frame on the table for its inspector's config, and again on the table for the new

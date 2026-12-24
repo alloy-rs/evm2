@@ -143,6 +143,8 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, M: InspectMode<T>, G: Dispat
     } else if let Err(e) = r {
         state.set_result(Err(e));
         cold_path();
+        // The inspector's `frame_end` hook reads the pc of the instruction.
+        state.set_pc_stack_len(pc.as_ptr(), *stack.len);
         return (Pc::new(core::ptr::null()), gas);
     } else if hooked && state.reload_requested() {
         // The frame continues after the instruction on the table for the new config.
