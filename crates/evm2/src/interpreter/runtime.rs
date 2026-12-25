@@ -321,9 +321,10 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         MessageInput::borrowed(offset..offset + len, self.frame)
     }
 
-    /// Returns the bytes of the active message's input.
+    /// Returns the bytes of the active message's input, which outlive the borrow of the
+    /// interpreter.
     #[inline]
-    pub const fn input(&self) -> &[u8] {
+    pub const fn input(&self) -> &'frame [u8] {
         self.input
     }
 

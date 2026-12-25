@@ -238,8 +238,6 @@ pub struct JsInspector {
     reusable_db: ReusableEvmDb,
     /// Keeps track of the current call stack.
     call_stack: Vec<CallStackItem>,
-    /// Monotonically increasing ID used to refresh callback contract input.
-    next_call_id: u64,
     /// The precompiles read by `isPrecompiled`, set on the first call hook of a transaction.
     precompiles: PrecompileList,
     /// Pre-execution states captured in `step()` to be processed in `step_end()`.
@@ -348,7 +346,6 @@ impl JsInspector {
             reusable_frame_result,
             reusable_db,
             call_stack: Default::default(),
-            next_call_id: 1,
             precompiles,
             pending_steps: Vec::new(),
             root_depth: 0,
@@ -554,12 +551,8 @@ impl JsInspector {
         // new scope that is entered and immediately exited.
         if self.enter_fn.is_some() {
             let frame = CallFrame {
-                contract: Contract {
-                    caller: *contract,
-                    contract: *target,
-                    value: *value,
-                    input: Bytes::new(),
-                },
+                contract: Contract { caller: *contract, contract: *target, value: *value },
+                input: Bytes::new(),
                 kind: FrameKind::SelfDestruct,
                 gas: 0,
             };
@@ -639,24 +632,8 @@ impl JsInspector {
         if self.call_stack.is_empty() {
             self.root_depth = depth;
         }
-        let call = CallStackItem { id: self.next_call_id, contract, kind, gas_limit };
-        self.next_call_id += 1;
-        self.call_stack.push(call);
+        self.call_stack.push(CallStackItem { contract, kind, gas_limit });
         self.active_call()
-    }
-
-    /// Only step logs and nested enter callbacks expose the message input. The result
-    /// context gets the top-level input directly from the transaction.
-    fn frame_input<T: EvmTypes>(
-        &self,
-        interp: &Interpreter<'_, '_, T>,
-        message: &Message<T>,
-    ) -> Bytes {
-        if self.step_fn.is_some() || (self.enter_fn.is_some() && !self.call_stack.is_empty()) {
-            message.input.to_bytes(interp.memory())
-        } else {
-            Bytes::new()
-        }
     }
 
     /// Sets the active precompiles read by `isPrecompiled`.
@@ -840,6 +817,12 @@ impl JsInspector {
             // struct logger counts it.
             pending.gas_before.saturating_sub(interp.gas().remaining_excluding_state_spill())
         };
+        // Initcode runs without calldata, the log reports the initcode itself as the input.
+        let input = if interp.message().kind.is_create() {
+            interp.original_bytecode_slice()
+        } else {
+            interp.input()
+        };
         let info = StepInfo {
             cost,
             refund: refund.max(0) as u64,
@@ -849,8 +832,7 @@ impl JsInspector {
             caller: interp.message().caller,
             contract: interp.message().destination,
             value: call.contract.value,
-            input: &call.contract.input,
-            call_id: call.id,
+            input,
         };
         // Geth fills the log in its step hook, which a tracer without `step` never runs, so
         // `fault` sees an empty log with only the error set.
@@ -1030,12 +1012,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
 
         self.push_call(
             message.depth,
-            Contract {
-                caller,
-                contract,
-                value: message.value,
-                input: self.frame_input(interp, message),
-            },
+            Contract { caller, contract, value: message.value },
             message.kind.into(),
             message.gas_limit,
         );
@@ -1044,6 +1021,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             let call = self.active_call();
             let frame = CallFrame {
                 contract: call.contract.clone(),
+                input: message.input.to_bytes(interp.memory()),
                 kind: FrameKind::Call(call.kind),
                 gas: call.gas_limit,
             };
@@ -1096,7 +1074,6 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
                 caller: message.caller,
                 contract: message.destination,
                 value: message.value,
-                input: self.frame_input(interp, message),
             },
             message.kind.into(),
             message.gas_limit,
@@ -1106,6 +1083,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             let call = self.active_call();
             let frame = CallFrame {
                 contract: call.contract.clone(),
+                input: message.input.to_bytes(interp.memory()),
                 kind: FrameKind::Call(call.kind),
                 gas: call.gas_limit,
             };
@@ -1317,8 +1295,6 @@ fn reusables(
 /// Represents an active call
 #[derive(Debug)]
 struct CallStackItem {
-    /// Unique across calls and transaction resets.
-    id: u64,
     contract: Contract,
     kind: CallKind,
     gas_limit: u64,

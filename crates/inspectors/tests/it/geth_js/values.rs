@@ -46,8 +46,9 @@ fn frame_input_is_available_to_each_observing_hook() {
         ("", json!([])),
         ("enter(f){this.seen.push(toHex(f.getInput()))},exit(){},", json!(["0xab", "0x00"])),
         (
-            "step(l){if(l.op.toNumber()===0)this.seen.push(toHex(l.contract.getInput()))},",
-            json!(["0xab", "0x00", "0xcafe"]),
+            // The step of a CALL or CREATE sees the caller's input, not the child's.
+            "step(l){if([0x00,0xf0,0xf1].includes(l.op.toNumber()))this.seen.push(toHex(l.contract.getInput()))},",
+            json!(["0xcafe", "0xab", "0xcafe", "0x00", "0xcafe"]),
         ),
     ] {
         let tracer = format!(
