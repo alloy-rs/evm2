@@ -922,9 +922,10 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     #[inline]
     fn inspector_config(&self) -> InspectorConfig {
-        // The step hooks record steps, and halt the execution once a halting byte budget is
-        // exceeded, which any hook can cause.
-        let steps = if self.budget.can_halt() {
+        // A hook that exceeds a halting byte budget halts the execution itself, so the budget needs
+        // no step hooks before that. Afterwards they halt a frame that runs on because a custom
+        // instruction ignored the error.
+        let steps = if self.budget.halts() {
             OpcodeSet::ALL
         } else if self.config.record_steps && self.within_step_limits() {
             self.config.record_opcodes_filter.unwrap_or(OpcodeSet::ALL)
@@ -938,6 +939,10 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         if self.config.record_steps {
             self.start_step(interp);
+            if self.budget.halts() {
+                // The opcode never runs, so no `step_end` takes its pending step.
+                self.step_stack.pop();
+            }
         }
         self.budget.halt(interp, true);
     }
@@ -1033,10 +1038,14 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     fn call_end(
         &mut self,
-        _interp: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
+        if self.budget.halts() {
+            // The message ignored the error and ended without another step.
+            return self.budget.halt(interp, false);
+        }
         self.fill_trace_on_call_end(message.destination, result);
     }
 
@@ -1074,10 +1083,13 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     fn create_end(
         &mut self,
-        _interp: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
+        if self.budget.halts() {
+            return self.budget.halt(interp, false);
+        }
         self.fill_trace_on_call_end(message.destination, result);
     }
 
