@@ -554,25 +554,49 @@ impl Database for EmptyDB {
     }
 }
 
+impl DatabaseRef for EmptyDB {
+    type Error = core::convert::Infallible;
+
+    #[inline]
+    fn get_account(&self, _address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        Ok(None)
+    }
+
+    #[inline]
+    fn get_code_by_hash(&self, _code_hash: &B256) -> Result<Bytecode, Self::Error> {
+        Ok(Bytecode::default())
+    }
+
+    #[inline]
+    fn get_storage(&self, _address: &Address, _key: &Word) -> Result<Word, Self::Error> {
+        Ok(Word::ZERO)
+    }
+
+    #[inline]
+    fn get_block_hash(&self, number: &Word) -> Result<B256, Self::Error> {
+        Ok(keccak256(number.to_string().as_bytes()))
+    }
+}
+
 impl DynDatabase for EmptyDB {
     #[inline]
     fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
-        Db::new(*self).get_account(address)
+        DynDatabase::get_account(&mut Db::new(*self), address)
     }
 
     #[inline]
     fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode> {
-        Db::new(*self).get_code_by_hash(code_hash)
+        DynDatabase::get_code_by_hash(&mut Db::new(*self), code_hash)
     }
 
     #[inline]
     fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        Db::new(*self).get_storage(address, key)
+        DynDatabase::get_storage(&mut Db::new(*self), address, key)
     }
 
     #[inline]
     fn get_block_hash(&mut self, number: &Word) -> DbResult<B256> {
-        Db::new(*self).get_block_hash(number)
+        DynDatabase::get_block_hash(&mut Db::new(*self), number)
     }
 }
 

@@ -690,6 +690,12 @@ impl<'a> State<'a> {
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
     }
 
+    /// Returns whether `address` has already been loaded into the current transaction overlay.
+    #[inline]
+    pub(crate) fn is_account_loaded(&self, address: &Address) -> bool {
+        self.accounts.contains_key(address)
+    }
+
     /// Loads an account, optionally skipping a cold access before reading the database.
     ///
     /// With `skip_cold_load` enabled, cold accounts return [`LoadError::ColdLoadSkipped`].

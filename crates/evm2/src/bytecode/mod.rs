@@ -4,6 +4,7 @@ use crate::{
     constants::{EIP7702_BYTECODE_LEN, EIP7702_MAGIC_BYTES, EIP7702_VERSION},
     interpreter::op,
     once_lock::OnceLock,
+    tier::BytecodeTier,
 };
 use alloc::sync::Arc;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, keccak256};
@@ -11,7 +12,7 @@ use analysis::pad_legacy;
 use core::{cmp::Ordering, fmt, hash};
 use thiserror::Error;
 
-mod analysis;
+pub(crate) mod analysis;
 mod jump_table;
 
 #[cfg(feature = "serde")]
@@ -52,10 +53,13 @@ pub struct Bytecode(Option<Arc<BytecodeInner>>);
 ///
 /// This struct is flattened to avoid nested allocations. The `kind` field determines
 /// how the bytecode should be interpreted.
+///
+/// The fields that every frame reads or writes come first, in the order of the layout, so that
+/// they share the first two cache lines of the allocation with its reference counts. The state of
+/// the tiers follows `kind`, and the cached hash, which frames do not read, comes last.
 #[derive(Debug)]
+#[repr(C)]
 struct BytecodeInner {
-    /// The kind of bytecode.
-    kind: BytecodeKind,
     /// The bytecode bytes.
     ///
     /// For legacy bytecode, this may be padded with zeros at the end.
@@ -64,6 +68,10 @@ struct BytecodeInner {
     original_len: usize,
     /// Lazily initialized jump table for legacy bytecode.
     jump_table: OnceLock<JumpTable>,
+    /// The kind of bytecode.
+    kind: BytecodeKind,
+    /// What frames of this bytecode did, and gained, on the way up the tiers.
+    tier: BytecodeTier,
     /// Cached hash of the original bytecode.
     hash: OnceLock<B256>,
 }
@@ -150,6 +158,7 @@ impl Bytecode {
                 let _ = hash.set(KECCAK256_EMPTY);
                 hash
             },
+            tier: BytecodeTier::new(),
         })
     }
 
@@ -179,6 +188,7 @@ impl Bytecode {
             bytecode,
             jump_table: OnceLock::new(),
             hash: OnceLock::new(),
+            tier: BytecodeTier::new(),
         })))
     }
 
@@ -257,6 +267,7 @@ impl Bytecode {
             bytecode: bytes,
             jump_table: OnceLock::new(),
             hash: OnceLock::new(),
+            tier: BytecodeTier::new(),
         })))
     }
 
@@ -301,6 +312,7 @@ impl Bytecode {
                 cached
             },
             hash: OnceLock::new(),
+            tier: BytecodeTier::new(),
         })))
     }
 
@@ -393,6 +405,17 @@ impl Bytecode {
     pub fn original_byte_slice(&self) -> &[u8] {
         let inner = self.inner();
         unsafe { inner.bytecode.get_unchecked(..inner.original_len) }
+    }
+
+    /// Returns the state of the tiers of this bytecode, or `None` for empty and EIP-7702 bytecode,
+    /// which never tier up.
+    #[doc(hidden)]
+    #[inline]
+    pub fn tier(&self) -> Option<&BytecodeTier> {
+        self.0
+            .as_deref()
+            .filter(|inner| inner.kind == BytecodeKind::Legacy)
+            .map(|inner| &inner.tier)
     }
 
     /// Returns the length of the original bytes (without padding).
