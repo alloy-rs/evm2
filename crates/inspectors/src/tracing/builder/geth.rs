@@ -438,6 +438,9 @@ impl<'a> GethTraceBuilder<'a> {
     /// * `state` - The state post-transaction execution.
     /// * `diff_mode` - if prestate is in diff or prestate mode.
     /// * `db` - The database to fetch state pre-transaction execution.
+    ///
+    /// `includeEmpty` only applies to the prestate mode. Geth rejects it together with `diffMode`,
+    /// so callers that want geth's error must check the config themselves.
     pub fn geth_prestate_traces<T: EvmTypesHost>(
         &self,
         result: &TxResultWithState<T>,
@@ -458,7 +461,13 @@ impl<'a> GethTraceBuilder<'a> {
         if prestate_config.is_diff_mode() {
             Self::geth_prestate_diff_traces(pending_state, db, code_enabled, storage_enabled)
         } else {
-            Self::geth_prestate_pre_traces(pending_state, db, code_enabled, storage_enabled)
+            Self::geth_prestate_pre_traces(
+                pending_state,
+                db,
+                code_enabled,
+                storage_enabled,
+                prestate_config.include_empty(),
+            )
         }
     }
 
@@ -467,6 +476,7 @@ impl<'a> GethTraceBuilder<'a> {
         db: &mut dyn DynDatabase,
         code_enabled: bool,
         storage_enabled: bool,
+        include_empty: bool,
     ) -> DbResult<PreStateFrame> {
         let mut prestate = PreStateMode::default();
 
@@ -474,9 +484,10 @@ impl<'a> GethTraceBuilder<'a> {
         for loaded_acc in state.account_changes() {
             let addr = loaded_acc.address;
             let db_acc = db.get_account(&addr)?.unwrap_or_default();
-            // Geth omits accounts that were empty before execution, even if fees fund them.
-            // Check the original code hash before applying the disableCode output option.
-            if db_acc.is_empty() {
+            // Geth omits accounts that were empty before execution, even if fees fund them, unless
+            // `includeEmpty` is set. Check the original code hash before applying the disableCode
+            // output option.
+            if db_acc.is_empty() && !include_empty {
                 continue;
             }
             let code = if code_enabled { load_account_code(db, &db_acc)? } else { None };
@@ -868,7 +879,8 @@ mod tests {
         let extension = |bytes: &[u8]| Some(AccountExtension::copy_from_slice(bytes));
 
         let PreStateFrame::Default(pre) =
-            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false).unwrap()
+            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false, false)
+                .unwrap()
         else {
             panic!("expected default prestate frame")
         };
@@ -916,7 +928,7 @@ mod tests {
         let mut db = FailingDb::new(error.clone());
 
         assert!(matches!(
-            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false),
+            GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, false, false, false),
             Err(err) if err == error
         ));
     }
@@ -952,9 +964,14 @@ mod tests {
         }
 
         for code_enabled in [false, true] {
-            let frame =
-                GethTraceBuilder::geth_prestate_pre_traces(&state, &mut db, code_enabled, false)
-                    .unwrap();
+            let frame = GethTraceBuilder::geth_prestate_pre_traces(
+                &state,
+                &mut db,
+                code_enabled,
+                false,
+                false,
+            )
+            .unwrap();
             assert_eq!(
                 frame,
                 PreStateFrame::Default(PreStateMode(BTreeMap::from([
