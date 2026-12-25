@@ -673,7 +673,19 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
                 None => self.run_without_steps(),
             }
         };
+        self.inspect_frame_end(stop);
         self.finish_run(stop)
+    }
+
+    /// Reports to the inspector, if there is one, that the frame stopped with `stop`.
+    #[inline]
+    fn inspect_frame_end(&mut self, stop: InstrStop) {
+        if let Some(mut inspector) = self.inspector {
+            self.result = Err(stop);
+            // SAFETY: The inspector and host are valid until `finish_run` clears them.
+            unsafe { inspector.as_mut() }.frame_end(self);
+            self.return_lent_host();
+        }
     }
 
     /// Runs the frame on the loop for the inspector's current step set, and again after each
