@@ -14,8 +14,10 @@ use backend::{
 use crossbeam_channel as chan;
 use crossbeam_queue::ArrayQueue;
 use evm2::SpecId;
+use mapping_pressure::MappingPressure;
 use stats::RuntimeStats;
 use std::{
+    collections::VecDeque,
     hint::cold_path,
     ops::ControlFlow,
     sync::{
@@ -38,6 +40,7 @@ pub use config::{
 };
 
 mod backend;
+mod mapping_pressure;
 
 mod stats;
 pub use stats::RuntimeStatsSnapshot;
@@ -722,9 +725,8 @@ impl JitBackend {
 
         let config_hash = storage::compile_config_hash(config);
         let mut linker = JitObjectLinker::new(config.host.resolver);
-        let mut out: Vec<(RuntimeCacheKey, Arc<CompiledProgram>)> =
-            Vec::with_capacity(artifacts.len());
-        let mut loaded = 0u64;
+        let mut mapping_pressure = MappingPressure::new(config.tuning.native_mapping_watermarks());
+        let mut out = VecDeque::with_capacity(artifacts.len());
         let mut failed = 0u64;
         let mut skipped = 0u64;
 
@@ -742,12 +744,17 @@ impl JitBackend {
                 continue;
             }
 
+            if !Self::preload_mapping_room(&mut mapping_pressure, &mut out, false) {
+                skipped += 1;
+                continue;
+            }
+
             match linker.link_stored(key, &stored) {
                 Ok(program) => {
-                    out.push((key, Arc::new(program)));
-                    loaded += 1;
+                    out.push_back((key, Arc::new(program)));
                 }
                 Err(e) => {
+                    Self::preload_mapping_room(&mut mapping_pressure, &mut out, true);
                     warn!(
                         code_hash = %artifact_key.runtime.code_hash,
                         error = %e,
@@ -758,8 +765,41 @@ impl JitBackend {
             }
         }
 
-        info!(loaded, failed, skipped, "AOT preload complete");
-        Ok(out)
+        info!(loaded = out.len(), failed, skipped, "AOT preload complete");
+        Ok(out.into_iter().collect())
+    }
+
+    fn preload_mapping_room(
+        pressure: &mut MappingPressure,
+        out: &mut VecDeque<(RuntimeCacheKey, Arc<CompiledProgram>)>,
+        force: bool,
+    ) -> bool {
+        match pressure.check(force) {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(error) => {
+                debug!(%error, "native mapping admission deferred during AOT preload");
+                return false;
+            }
+        }
+
+        while !out.is_empty() {
+            for _ in 0..out.len().min(64) {
+                out.pop_front();
+            }
+            match pressure.below_low() {
+                Ok(true) => {
+                    pressure.reclaimed();
+                    return true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(%error, "failed to measure native mapping pressure");
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     /// Applies a clear before startup, or queues it after the backend takes ownership.
