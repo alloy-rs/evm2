@@ -3,7 +3,7 @@
 //! Uses the same algorithm as the x86 16-byte kernels. `tbx` leaves a lane unchanged when its
 //! index is out of range, so offsets past the block need no bias.
 
-use super::{END_OFFSET, Entry, Kernel, PUSHX, analyze_blocks, lanes, uncarried};
+use super::{COVER_OFFSETS, END_OFFSET, Entry, Kernel, PUSHX, analyze_blocks, lanes, uncarried};
 use crate::interpreter::op;
 use core::arch::aarch64::*;
 
@@ -15,14 +15,36 @@ const WEIGHTS: uint8x16_t = unsafe {
     core::mem::transmute::<[u8; 16], _>([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])
 };
 
-pub(super) fn analyze(code: &[u8], table: &mut [u8]) -> usize {
+pub(super) fn analyze(code: &[u8], table: &mut [u8], state: (usize, usize)) -> usize {
     // SAFETY: NEON is always available on aarch64.
-    unsafe { analyze_neon(code, table) }
+    unsafe { analyze_neon(code, table, state) }
+}
+
+/// Returns the lanes of `window` that could be a PUSH opcode whose immediate covers the byte after
+/// it.
+pub(super) fn covering_pushes(window: &[u8; 32]) -> u32 {
+    // SAFETY: NEON is always available on aarch64.
+    unsafe { covering_pushes_neon(window) }
 }
 
 #[target_feature(enable = "neon")]
-unsafe fn analyze_neon(code: &[u8], table: &mut [u8]) -> usize {
-    let state = unsafe { analyze_blocks::<Neonx4>(code, table, (0, 0)) };
+unsafe fn covering_pushes_neon(window: &[u8; 32]) -> u32 {
+    // SAFETY: the vector types are plain bytes.
+    let (bytes, offsets, spans) = unsafe {
+        (
+            core::mem::transmute::<[u8; 32], [uint8x16_t; 2]>(*window),
+            core::mem::transmute::<[u8; 32], [uint8x16_t; 2]>(COVER_OFFSETS),
+            core::mem::transmute::<[u8; 32], [uint8x16_t; 2]>(lanes::<32>(32, 0)),
+        )
+    };
+    let covers = [0, 1].map(|half| vcleq_u8(vaddq_u8(bytes[half], offsets[half]), spans[half]));
+    let zero = vdupq_n_u8(0);
+    to_bitmap([covers[0], covers[1], zero, zero]) as u32
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn analyze_neon(code: &[u8], table: &mut [u8], state: (usize, usize)) -> usize {
+    let state = unsafe { analyze_blocks::<Neonx4>(code, table, state) };
     let (pc, entry) = unsafe { analyze_blocks::<Neon>(code, table, state) };
     pc + entry
 }

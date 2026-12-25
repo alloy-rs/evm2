@@ -63,6 +63,7 @@ fn evm(c: &mut Criterion) {
     let cases = expand_cases(&benches, &suites);
 
     let bench_revm = bench_interpreter && env::var_os("EVM2_BENCH_REVM").is_some();
+    let bench_cold = bench_interpreter && env::var_os("EVM2_BENCH_COLD").is_some();
 
     #[cfg(feature = "jit")]
     let mut jit_compiler = (shard.as_deref() != Some("interpreter")).then(jit::Compiler::new);
@@ -73,7 +74,10 @@ fn evm(c: &mut Criterion) {
                 if bench_interpreter {
                     let prepared = support::PreparedBench::load(bench, &suites);
                     prepared.sanity_check();
-                    prepared.bench(&mut group);
+                    prepared.bench(&mut group, false);
+                    if bench_cold {
+                        prepared.bench(&mut group, true);
+                    }
                 }
 
                 #[cfg(feature = "jit")]
