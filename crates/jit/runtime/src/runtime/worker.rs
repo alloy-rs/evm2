@@ -174,13 +174,32 @@ pub(crate) struct JitCodeBacking {
     tracker: Option<ResourceTracker>,
     /// Keeps the owning JITDylib alive. Dropped after `tracker`.
     #[cfg(feature = "llvm")]
-    _jd_guard: Arc<JitDylibGuard>,
+    _jd_guard: Option<Arc<JitDylibGuard>>,
+    /// Owns W^X executable memory for `evm2-jit-synth` compiled functions.
+    #[cfg(feature = "synth")]
+    _synth: Option<evm2_jit_synth::jit_mem::JitAllocation>,
 }
 
 impl JitCodeBacking {
     #[cfg(feature = "llvm")]
     pub(crate) const fn new(tracker: ResourceTracker, jd_guard: Arc<JitDylibGuard>) -> Self {
-        Self { tracker: Some(tracker), _jd_guard: jd_guard }
+        Self {
+            tracker: Some(tracker),
+            _jd_guard: Some(jd_guard),
+            #[cfg(feature = "synth")]
+            _synth: None,
+        }
+    }
+
+    #[cfg(feature = "synth")]
+    pub(crate) const fn new_synth(alloc: evm2_jit_synth::jit_mem::JitAllocation) -> Self {
+        Self {
+            #[cfg(feature = "llvm")]
+            tracker: None,
+            #[cfg(feature = "llvm")]
+            _jd_guard: None,
+            _synth: Some(alloc),
+        }
     }
 }
 
@@ -416,6 +435,9 @@ fn compile_job(
         CompilationKind::Jit if config.jit_mode == JitMode::OutOfProcess => {
             compile_out_of_process_job(job, config, out_of_process_helper)
         }
+        #[cfg(feature = "synth")]
+        CompilationKind::Jit => compile_synth_job(job, config),
+        #[cfg(not(feature = "synth"))]
         CompilationKind::Jit => JIT_COMPILER
             .with_borrow_mut(|state| compile_with_state(job, config, CompilerTarget::Jit, state)),
         CompilationKind::Aot => AOT_COMPILER
@@ -454,6 +476,7 @@ fn compile_out_of_process_job(
 #[cfg(feature = "llvm")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompilerTarget {
+    #[cfg_attr(feature = "synth", allow(dead_code))]
     Jit,
     JitObject,
     Aot,
@@ -793,7 +816,101 @@ fn compile_aot_artifact(
     }))
 }
 
-#[cfg(not(feature = "llvm"))]
+#[cfg(all(feature = "synth", not(feature = "llvm")))]
+fn compile_job(
+    job: CompileJob,
+    config: &RuntimeConfig,
+    _helper: OutOfProcessHelper,
+) -> WorkerResult {
+    if config.jit_mode == super::config::JitMode::OutOfProcess {
+        return WorkerResult {
+            key: job.key,
+            outcome: Err("out-of-process JIT requires the llvm feature on Unix".into()),
+            kind: job.kind,
+            sync_notifier: job.sync_notifier,
+            generation: job.generation,
+            compile_duration: Duration::ZERO,
+            timings: CompileTimings::default(),
+            transient: false,
+        };
+    }
+    compile_synth_job(job, config)
+}
+
+#[cfg(feature = "synth")]
+fn compile_synth_job(mut job: CompileJob, config: &RuntimeConfig) -> WorkerResult {
+    let (key, kind, generation) = (job.key, job.kind, job.generation);
+    let sync_notifier = std::mem::replace(&mut job.sync_notifier, SyncNotifier::none());
+    let t0 = std::time::Instant::now();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let backend = evm2_jit_synth::EvmSynthBackend::new(false).map_err(|e| e.to_string())?;
+        let mut compiler = crate::EvmCompiler::new(backend);
+        compiler.set_opt_level(config.tuning.jit_opt_level);
+        compiler.set_debug_assertions(config.debug_assertions);
+        compiler.set_single_error(config.single_error);
+        compiler.set_dedup(!config.no_dedup);
+        compiler.set_dse(!config.no_dse);
+        if let Some(gas_params) = &config.gas_params {
+            compiler.set_gas_params(*gas_params);
+        }
+        if let Some(resolver) = config.host.resolver {
+            // SAFETY: HostConfig construction establishes the resolver and layout contract.
+            unsafe { compiler.set_host(config.host.layout, resolver) };
+        } else {
+            // SAFETY: HostConfig construction establishes the layout contract.
+            unsafe { compiler.set_layout(config.host.layout) };
+            if let Some(suffix) = config.host.symbol_suffix {
+                compiler.set_builtin_symbol_suffix(suffix);
+            }
+        }
+        if let Some(opcodes) = &config.host.opcodes {
+            compiler.set_opcode_view((*opcodes.view).clone());
+        }
+        let func = unsafe { compiler.jit(&job.symbol_name, &job.bytecode[..], key.spec_id) }
+            .map_err(|e| e.to_string())?;
+        let timings = compiler.take_timings();
+        let alloc = compiler
+            .backend_mut()
+            .take_last_allocation()
+            .ok_or_else(|| "missing synth JIT allocation".to_string())?;
+        let backing = Arc::new(JitCodeBacking::new_synth(alloc));
+        Ok::<_, String>((WorkerSuccess::Jit(JitSuccess { func, backing }), timings))
+    }));
+    match res {
+        Ok(Ok((success, timings))) => WorkerResult {
+            key,
+            outcome: Ok(success),
+            kind,
+            sync_notifier,
+            generation,
+            compile_duration: t0.elapsed(),
+            timings,
+            transient: false,
+        },
+        Ok(Err(e)) => WorkerResult {
+            key,
+            outcome: Err(e),
+            kind,
+            sync_notifier,
+            generation,
+            compile_duration: t0.elapsed(),
+            timings: CompileTimings::default(),
+            transient: false,
+        },
+        Err(_) => WorkerResult {
+            key,
+            outcome: Err("synth JIT compilation panicked".into()),
+            kind,
+            sync_notifier,
+            generation,
+            compile_duration: t0.elapsed(),
+            timings: CompileTimings::default(),
+            transient: false,
+        },
+    }
+}
+
+#[cfg(all(not(feature = "llvm"), not(feature = "synth")))]
 fn compile_job(
     job: CompileJob,
     _config: &RuntimeConfig,
@@ -811,7 +928,7 @@ fn compile_job(
 
     WorkerResult {
         key,
-        outcome: Err("LLVM backend not available".into()),
+        outcome: Err("no JIT backend enabled (enable llvm or synth)".into()),
         kind,
         sync_notifier,
         generation,

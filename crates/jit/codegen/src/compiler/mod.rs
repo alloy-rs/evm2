@@ -113,6 +113,14 @@ impl EvmCompiler<evm2_jit_llvm::EvmLlvmBackend> {
     }
 }
 
+#[cfg(feature = "synth")]
+impl EvmCompiler<evm2_jit_synth::EvmSynthBackend> {
+    /// Creates a new instance of the compiler with the verified `evm2-jit-synth` backend.
+    pub fn new_synth(aot: bool) -> Result<Self> {
+        evm2_jit_synth::EvmSynthBackend::new(aot).map(Self::new)
+    }
+}
+
 impl<B: Backend> EvmCompiler<B> {
     /// Creates a new instance of the compiler with the given backend.
     pub fn new(backend: B) -> Self {

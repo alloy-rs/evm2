@@ -280,7 +280,7 @@ fn def_message(gas_limit: u64) -> Message<BaseEvmTypes> {
     }
 }
 
-fn test_message(
+pub(crate) fn test_message(
     gas_limit: u64,
     bytecode: &[u8],
     modify_message: Option<fn(&mut Message<BaseEvmTypes>)>,
@@ -366,7 +366,7 @@ impl HostState {
     }
 }
 
-fn prepare_host(spec_id: SpecId) -> Evm<'static, BaseEvmTypes> {
+pub(crate) fn prepare_host(spec_id: SpecId) -> Evm<'static, BaseEvmTypes> {
     let mut evm = Evm::<BaseEvmTypes>::new(
         spec_id,
         def_block_env(),

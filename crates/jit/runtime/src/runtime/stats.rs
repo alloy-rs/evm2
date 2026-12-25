@@ -146,12 +146,19 @@ impl RuntimeStatsSnapshot {
 
 impl RuntimeStats {
     pub(crate) fn snapshot(&self, gauges: RuntimeStatsGauges) -> RuntimeStatsSnapshot {
+        let mut jit_code_bytes = 0u64;
+        let mut jit_data_bytes = 0u64;
         #[cfg(feature = "llvm")]
-        let (jit_code_bytes, jit_data_bytes) = crate::llvm::jit_memory_usage()
-            .map(|u| (u.code_bytes as u64, u.data_bytes as u64))
-            .unwrap_or((0, 0));
-        #[cfg(not(feature = "llvm"))]
-        let (jit_code_bytes, jit_data_bytes) = (0, 0);
+        if let Some(u) = crate::llvm::jit_memory_usage() {
+            jit_code_bytes += u.code_bytes as u64;
+            jit_data_bytes += u.data_bytes as u64;
+        }
+        #[cfg(feature = "synth")]
+        {
+            let (code, data) = evm2_jit_synth::jit_mem::jit_memory_usage();
+            jit_code_bytes += code as u64;
+            jit_data_bytes += data as u64;
+        }
 
         let dispatched = self.compilations_dispatched.load(Ordering::Relaxed);
         let succeeded = self.compilations_succeeded.load(Ordering::Relaxed);

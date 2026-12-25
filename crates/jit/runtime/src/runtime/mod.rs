@@ -177,15 +177,15 @@ impl JitBackend {
             config.tuning.jit_hot_threshold = 0;
             config.tuning.jit_max_bytecode_len = 0;
         }
-        #[cfg(not(unix))]
-        if config.jit_mode == JitMode::OutOfProcess {
-            eyre::bail!("out-of-process JIT is only available on Unix");
-        }
         eyre::ensure!(!config.aot || config.store.is_some(), "AOT mode requires an artifact store");
         eyre::ensure!(
             !config.aot || config.jit_mode != JitMode::OutOfProcess,
             "AOT mode does not support out-of-process compilation"
         );
+        #[cfg(not(all(feature = "llvm", unix)))]
+        if config.jit_mode == JitMode::OutOfProcess {
+            eyre::bail!("out-of-process JIT requires the llvm feature on Unix");
+        }
 
         eyre::ensure!(
             config.host.is_default() || (!config.aot && config.store.is_none()),
