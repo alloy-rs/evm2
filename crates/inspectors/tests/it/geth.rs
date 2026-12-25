@@ -23,7 +23,7 @@ use alloy_rpc_types_trace::{
         AccountState, CallConfig, FlatCallConfig, GethDebugBuiltInTracerType,
         GethDebugTracerConfig, GethDebugTracerType, GethDebugTracingOptions,
         GethDefaultTracingOptions, GethTrace, PreStateConfig, PreStateFrame, StateGasTrace,
-        erc7562::{AccessedSlots, Erc7562Config},
+        erc7562::{AccessedSlots, CallFrameType, Erc7562Config, Erc7562Frame},
         mux::MuxConfig,
     },
     parity::{Action, CallType},
@@ -431,6 +431,77 @@ fn test_geth_erc7562_tracer() {
         }
         _ => panic!("Expected Erc7562Tracer"),
     }
+}
+
+#[test]
+fn test_geth_erc7562_selfdestruct_frames() {
+    let root = address!("1000000000000000000000000000000000000001");
+    let child = address!("1000000000000000000000000000000000000002");
+    let empty = address!("1000000000000000000000000000000000000003");
+    let beneficiary = address!("1000000000000000000000000000000000000004");
+    let caller = address!("1000000000000000000000000000000000000005");
+
+    // Calls `to` without value or data and drops the success flag.
+    let call = |to: Address| {
+        [
+            &[op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH20][..],
+            to.as_slice(),
+            &[op::GAS, op::CALL, op::POP],
+        ]
+        .concat()
+    };
+    let root_code = [call(child), vec![op::CALLER, op::SELFDESTRUCT]].concat();
+    let child_code =
+        [&call(empty)[..], &[op::PUSH20], beneficiary.as_slice(), &[op::SELFDESTRUCT]].concat();
+
+    let context = Context::mainnet().with_db(InMemoryDB::default()).modify_db_chained(|db| {
+        for (address, balance, code) in [(root, 7, root_code), (child, 5, child_code)] {
+            db.insert_account_info(
+                &address,
+                AccountInfo {
+                    balance: U256::from(balance),
+                    code: Some(Bytecode::new_raw(code.into())),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let opts = GethDebugTracingOptions::erc7562_tracer(Erc7562Config::default());
+    let mut inspector = DebugInspector::new(opts).unwrap();
+    let mut evm = context.build_mainnet().with_inspector(&mut inspector);
+
+    let res = evm
+        .inspect_tx(TxEnv {
+            caller,
+            gas_limit: 1000000,
+            kind: TransactTo::Call(root),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(res.result.is_success(), "{res:#?}");
+
+    let (ctx, inspector) = evm.ctx_inspector();
+    let tx = ctx.tx().envelope();
+    let block = *ctx.block();
+    let trace = inspector.get_result(None, &tx, &block, &res.tx_result, ctx.db_mut()).unwrap();
+    let GethTrace::Erc7562Tracer(frame) = trace else { panic!("expected an ERC-7562 trace") };
+
+    // Like geth, the SELFDESTRUCT frame follows the calls of the frame that ran the opcode, and
+    // carries only the two addresses and the balance.
+    let selfdestruct = |from, to, value: u64| Erc7562Frame {
+        call_frame_type: CallFrameType::SelfDestruct,
+        from,
+        to: Some(to),
+        value: Some(U256::from(value)),
+        ..Default::default()
+    };
+    assert_eq!(frame.calls.len(), 2);
+    assert_eq!(frame.calls[0].to, Some(child));
+    assert_eq!(frame.calls[0].calls.len(), 2);
+    assert_eq!(frame.calls[0].calls[0].to, Some(empty));
+    assert_eq!(frame.calls[0].calls[1], selfdestruct(child, beneficiary, 5));
+    assert_eq!(frame.calls[1], selfdestruct(root, caller, 7));
 }
 
 #[test]
