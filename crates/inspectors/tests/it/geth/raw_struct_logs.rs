@@ -692,21 +692,17 @@ fn raw_struct_logs_follow_only_visible_frames_and_keep_stopped_steps() {
         let raw = run(depth, StructLogMode::Raw, None);
         assert_eq!(raw, run(depth, StructLogMode::Typed, None));
         let logs = raw["structLogs"].as_array().unwrap();
-        if depth == 0 {
-            assert!(logs.iter().all(|log| log["depth"] == 1));
-            assert_eq!(logs.last().unwrap()["op"], "PUSH0");
-            assert_eq!(logs.last().unwrap()["gasCost"], 0);
-        } else {
-            assert!(logs.is_empty());
+        assert!(logs.iter().all(|log| log["depth"] == depth + 1));
+        assert_eq!(logs.last().unwrap()["op"], "PUSH0");
+        assert_eq!(logs.last().unwrap()["gasCost"], 0);
+        // Hidden child steps still count toward the typed inspector's capture limit.
+        for limit in (450..1200).step_by(17) {
+            assert_eq!(
+                run(depth, StructLogMode::Raw, Some(limit)),
+                run(depth, StructLogMode::Typed, Some(limit)),
+                "depth {depth}, limit {limit}"
+            );
         }
-    }
-    // Hidden child steps still count toward the typed inspector's capture limit.
-    for limit in (450..1200).step_by(17) {
-        assert_eq!(
-            run(0, StructLogMode::Raw, Some(limit)),
-            run(0, StructLogMode::Typed, Some(limit)),
-            "{limit}"
-        );
     }
 }
 
@@ -753,18 +749,20 @@ fn typed_struct_logs_skip_hidden_frames_under_a_limit() {
             Precompiles::base(spec),
         );
         evm.set_inspector(&mut inspector);
-        // A top-level message above depth zero, as in a batch transaction, has no struct logs.
-        let mut message = MessageExt {
-            depth: 1,
-            destination: CONTRACT,
-            code: Bytecode::new_raw(code.clone().into()),
-            gas_limit: 2_000_000,
-            ..Default::default()
-        };
-        assert!(evm.execute_message(&mut message).unwrap().is_success());
+        // The struct logs end with the root, which makes no call that could start the next message.
+        for (depth, code) in [(0, vec![op::STOP]), (1, code.clone())] {
+            let mut message = MessageExt {
+                depth,
+                destination: CONTRACT,
+                code: Bytecode::new_raw(code.into()),
+                gas_limit: 2_000_000,
+                ..Default::default()
+            };
+            assert!(evm.execute_message(&mut message).unwrap().is_success());
+        }
         drop(evm);
         let logs = inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs;
-        assert!(logs.is_empty());
+        assert_eq!(logs.len(), 1);
         assert_eq!(inspector.traces().nodes()[1].trace.steps.len(), expected_steps);
     }
 }
@@ -821,50 +819,59 @@ fn raw_frame_serializes_its_actual_field_count() {
     }
 }
 
+fn struct_logger(mode: StructLogMode, limit: Option<u64>) -> DebugInspector {
+    let config = GethDefaultTracingOptions { limit, ..Default::default() };
+    let opts = GethDebugTracingOptions { config, ..Default::default() };
+    DebugInspector::new_with_struct_log_mode(opts, mode).unwrap()
+}
+
+/// Runs messages without a parent, each given as its depth and code, in one transaction and returns
+/// their struct logs. The tracer is reset for the next transaction.
+fn struct_logs_of_messages(tracer: &mut DebugInspector, messages: &[(u16, &[u8])]) -> Value {
+    let spec = SpecId::OSAKA;
+    let mut evm = Evm::<BaseEvmTypes>::new(
+        spec,
+        Default::default(),
+        ethereum_tx_registry(spec),
+        db_with(Vec::new()),
+        Precompiles::base(spec),
+    );
+    evm.set_inspector(&mut *tracer);
+    for &(depth, code) in messages {
+        let mut message = MessageExt {
+            depth,
+            destination: CONTRACT,
+            caller: CALLER,
+            call_target: CONTRACT,
+            code_address: CONTRACT,
+            code: Bytecode::new_raw(code.to_vec().into()),
+            gas_limit: 2_000_000,
+            ..Default::default()
+        };
+        assert!(evm.execute_message(&mut message).unwrap().is_success());
+    }
+    drop(evm);
+    let logs = match tracer {
+        DebugInspector::Default(inspector, config) => serde_json::to_value(
+            inspector.geth_builder().geth_traces(0, false, Bytes::new(), *config).struct_logs,
+        ),
+        DebugInspector::RawDefault(inspector) => serde_json::from_str(
+            inspector.take_frame(&evm2::TxResult::<BaseEvmTypes>::default()).struct_logs.get(),
+        ),
+        _ => unreachable!(),
+    };
+    tracer.fuse().unwrap();
+    logs.unwrap()
+}
+
 #[test]
 fn a_second_root_replaces_the_first_roots_steps_and_storage() {
     let first = [call(op::CALL, WRITER, ALL_GAS), hex!("600260015500").to_vec()].concat();
     let second = [call(op::CALL, RETURNER, ALL_GAS), hex!("60075400").to_vec()].concat();
     let run = |mode, limit, include_first: bool| {
-        let config = GethDefaultTracingOptions { limit, ..Default::default() };
-        let mut tracer = DebugInspector::new_with_struct_log_mode(
-            GethDebugTracingOptions { config, ..Default::default() },
-            mode,
-        )
-        .unwrap();
-        let spec = SpecId::OSAKA;
-        let mut evm = Evm::<BaseEvmTypes>::new(
-            spec,
-            Default::default(),
-            ethereum_tx_registry(spec),
-            db_with(Vec::new()),
-            Precompiles::base(spec),
-        );
-        evm.set_inspector(&mut tracer);
-        for code in include_first.then_some(&first).into_iter().chain([&second]) {
-            let mut message = MessageExt {
-                destination: CONTRACT,
-                caller: CALLER,
-                call_target: CONTRACT,
-                code_address: CONTRACT,
-                code: Bytecode::new_raw(code.clone().into()),
-                gas_limit: 2_000_000,
-                ..Default::default()
-            };
-            assert!(evm.execute_message(&mut message).unwrap().is_success());
-        }
-        drop(evm);
-        match tracer {
-            DebugInspector::Default(inspector, _) => serde_json::to_value(
-                inspector.geth_builder().geth_traces(0, false, Bytes::new(), config).struct_logs,
-            )
-            .unwrap(),
-            DebugInspector::RawDefault(mut inspector) => serde_json::from_str::<Value>(
-                inspector.take_frame(&evm2::TxResult::<BaseEvmTypes>::default()).struct_logs.get(),
-            )
-            .unwrap(),
-            _ => unreachable!(),
-        }
+        let roots = [(0, &first[..]), (0, &second[..])];
+        let roots = &roots[usize::from(!include_first)..];
+        struct_logs_of_messages(&mut struct_logger(mode, limit), roots)
     };
     let expected = run(StructLogMode::Typed, None, false);
     for mode in [StructLogMode::Typed, StructLogMode::Raw] {
@@ -876,6 +883,45 @@ fn a_second_root_replaces_the_first_roots_steps_and_storage() {
             run(StructLogMode::Typed, Some(limit), true),
             "{limit}"
         );
+    }
+}
+
+#[test]
+fn struct_logs_follow_every_call_of_a_batch() {
+    // The calls access the storage of different contracts, since struct logs list all the slots of
+    // a contract accessed so far.
+    let first = call(op::CALL, WRITER, ALL_GAS);
+    let second = [call(op::CALL, RETURNER, ALL_GAS), hex!("600260015500").to_vec()].concat();
+    let roots = [(0, &first[..]), (0, &second[..])];
+    // The calls of a batch start above depth zero without a parent.
+    let batch = [(3, &first[..]), (3, &second[..])];
+
+    // Roots replace each other, so these are the struct logs of one call each.
+    let mut tracer = struct_logger(StructLogMode::Typed, None);
+    let logs = [1, 2].map(|calls| struct_logs_of_messages(&mut tracer, &roots[..calls]));
+    let mut expected =
+        logs.iter().flat_map(|logs| logs.as_array().unwrap()).cloned().collect::<Vec<_>>();
+    for log in &mut expected {
+        log["depth"] = json!(log["depth"].as_u64().unwrap() + 3);
+    }
+    for mode in [StructLogMode::Typed, StructLogMode::Raw] {
+        let mut tracer = struct_logger(mode, None);
+        // Messages that follow a root are not part of its struct logs.
+        let after_root = struct_logs_of_messages(&mut tracer, &[roots[1], batch[0]]);
+        assert_eq!(after_root, logs[1], "{mode:?}");
+        assert_eq!(struct_logs_of_messages(&mut tracer, &batch), json!(expected), "{mode:?}");
+    }
+
+    // The limit spans the calls.
+    let json_len = |logs: &[Value]| logs.iter().map(|log| log.to_string().len()).sum::<usize>();
+    for limit in (48..json_len(&expected) + 100).step_by(50) {
+        let end = (0..expected.len()).find(|&end| json_len(&expected[..end]) > limit);
+        let expected = json!(expected[..end.unwrap_or(expected.len())]);
+        for mode in [StructLogMode::Typed, StructLogMode::Raw] {
+            let mut tracer = struct_logger(mode, Some(limit as u64));
+            let logs = struct_logs_of_messages(&mut tracer, &batch);
+            assert_eq!(logs, expected, "{mode:?}, limit {limit}");
+        }
     }
 }
 

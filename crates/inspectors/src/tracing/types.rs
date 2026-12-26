@@ -359,6 +359,15 @@ impl CallTraceNode {
         }
     }
 
+    /// Returns whether this is the empty root that top-level calls above depth zero hang under,
+    /// such as the calls of a batch transaction.
+    ///
+    /// It never runs, so it has neither a status nor steps. A root that ran has a status, even if
+    /// its steps were not recorded.
+    pub(crate) const fn is_implicit_root(&self) -> bool {
+        self.parent.is_none() && self.trace.status.is_none() && self.trace.steps.is_empty()
+    }
+
     /// Iterates over steps in execution order, pairing each step with the child it called.
     ///
     /// A child is recorded right after the step that called it, so the node's `ordering` locates
