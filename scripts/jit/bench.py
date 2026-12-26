@@ -42,7 +42,10 @@ import statistics
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from tabulate import tabulate
 from tqdm import tqdm
@@ -93,30 +96,34 @@ def find_extra_benches(extra_dirs: list[str], root: str) -> list[str]:
     return paths
 
 
-def bench_name(bench: str) -> str:
-    """Short display name for a benchmark."""
-    if os.path.isabs(bench) or os.sep in bench:
-        parent = os.path.basename(os.path.dirname(bench))
-        stem = os.path.splitext(os.path.basename(bench))[0]
-        name = parent if parent != "" and stem == "bytecode" else stem
-        if len(name) > 16 and name.startswith("0x"):
-            return name[:12] + "…"
-        return name
-    return bench
-
-
 def dump_subdir(bench: str) -> str:
-    """Expected subdirectory name in the dump directory for a benchmark."""
-    if os.path.isabs(bench) or os.sep in bench:
-        parent = os.path.basename(os.path.dirname(bench))
-        stem = os.path.splitext(os.path.basename(bench))[0]
-        return parent if parent != "" and stem == "bytecode" else stem
-    return bench
+    """Match the CLI's module name and the compiler's dump directory."""
+    if os.sep in bench or os.path.isfile(bench):
+        path = Path(bench)
+        bench = path.name if path.is_dir() else path.stem
+    return re.sub(r"\s", "_", bench)
 
 
 # ---------------------------------------------------------------------------
 # Formatting helpers
 # ---------------------------------------------------------------------------
+
+
+def display_names(names: Iterable[str]) -> dict[str, str]:
+    """Shorten addresses only when the label still identifies a single dump."""
+    labels = {
+        name: name[:12] + "…" if len(name) > 16 and name.startswith("0x") else name
+        for name in names
+    }
+    counts = Counter(labels.values())
+    return {name: label if counts[label] == 1 else name for name, label in labels.items()}
+
+
+def bench_names(benches: Iterable[str]) -> dict[str, str]:
+    """Map the original CLI arguments to their display labels."""
+    ids = {bench: dump_subdir(bench) for bench in benches}
+    labels = display_names(ids.values())
+    return {bench: labels[name] for bench, name in ids.items()}
 
 
 def _indicator(delta: float) -> str:
@@ -420,7 +427,8 @@ def column_totals(rows: dict[str, dict], columns: list[str]) -> dict:
 def print_solo(rows: dict[str, dict], columns: list[str], fmt):
     """Print every row and a TOTAL row. ``fmt(column, value)`` formats a cell."""
     totals = column_totals(rows, columns)
-    table = [[name, *(fmt(c, r[c]) for c in columns)] for name, r in rows.items()]
+    labels = display_names(rows)
+    table = [[labels[name], *(fmt(c, r[c]) for c in columns)] for name, r in rows.items()]
     table.append(["**TOTAL**", *(f"**{fmt(c, totals[c])}**" for c in columns)])
     print_table(["benchmark", *columns], table)
 
@@ -447,8 +455,9 @@ def print_diff(
         for name, r in cur_rows.items()
     }
 
+    labels = display_names(cur_rows.keys() | base_rows.keys())
     table = [
-        [name, *(fmt_pct(*ps[c]) for c in summary_columns)]
+        [labels[name], *(fmt_pct(*ps[c]) for c in summary_columns)]
         for name, ps in pairs.items()
         if changed(ps)
     ]
@@ -470,7 +479,9 @@ def print_diff(
         return detail(fmt(c, v), fmt(c, b), fmt_pct(b, v))
 
     print(f"<details><summary>{details}</summary>\n")
-    detail_table = [[name, *(cell(c, *ps[c]) for c in columns)] for name, ps in pairs.items()]
+    detail_table = [
+        [labels[name], *(cell(c, *ps[c]) for c in columns)] for name, ps in pairs.items()
+    ]
     detail_table.append(
         [
             "**TOTAL**",
@@ -508,7 +519,8 @@ class CodegenLines(Analysis):
         """Collect line counts per file type + JIT size + i256 loads/stores + spills/reloads."""
         rows = {}
         for bench in benches:
-            sub = os.path.join(dump_dir, dump_subdir(bench))
+            name = dump_subdir(bench)
+            sub = os.path.join(dump_dir, name)
             counts = [line_count(os.path.join(sub, f)) for f in CODEGEN_FILES]
             if all(c == 0 for c in counts):
                 continue
@@ -524,7 +536,7 @@ class CodegenLines(Analysis):
                 spills,
                 reloads,
             ]
-            rows[bench_name(bench)] = dict(zip(CODEGEN_COLUMNS, values))
+            rows[name] = dict(zip(CODEGEN_COLUMNS, values))
         return rows
 
     def report(self, benches, side):
@@ -602,7 +614,7 @@ class CompileTime(Analysis):
             remarks = parse_remarks(side.dump_dir, bench)
             instructions = [i for i, _, _ in samples if i is not None]
             cycles = [c for _, c, _ in samples if c is not None]
-            rows[bench_name(bench)] = {
+            rows[dump_subdir(bench)] = {
                 "instructions": statistics.median(instructions) if instructions else 0,
                 "cycles": statistics.median(cycles) if cycles else 0,
                 "time": statistics.median(t for _, _, t in samples),
@@ -668,7 +680,7 @@ class Runtime(Analysis):
 
     def _collect(self, benches, side) -> dict[str, dict[str, float]]:
         return {
-            bench_name(b): {
+            dump_subdir(b): {
                 RUNTIME_KEY: side.runtime[b],
                 RUNTIME_CYCLES_KEY: side.runtime_cycles.get(b, 0),
             }
@@ -745,12 +757,13 @@ class JumpResolution(Analysis):
     def report(self, benches, side):
         print("### Jump resolution\n")
         headers = ["benchmark", "local", "nonadj", "fixpt", "unres", "total"]
+        labels = bench_names(benches)
         table = []
         for bench in benches:
             s = self._analyze(side.outputs.get(bench, ""))
             table.append(
                 [
-                    bench_name(bench),
+                    labels[bench],
                     s["local"],
                     s["non_adj"],
                     s["fixpt"],
@@ -817,17 +830,19 @@ class BlockStats(Analysis):
     def report(self, benches, side):
         print("### IR stats\n")
         headers = ["benchmark"] + IR_STAT_KEYS
+        labels = bench_names(benches)
         table = []
         for bench in benches:
             s = self._parse(side.outputs.get(bench, ""))
             if not s:
                 continue
-            table.append([bench_name(bench)] + [s[k] for k in IR_STAT_KEYS])
+            table.append([labels[bench]] + [s[k] for k in IR_STAT_KEYS])
         print_table(headers, table)
 
     def report_diff(self, benches, cur_side, base_side):
         print("### IR stats\n")
         headers = ["benchmark"] + IR_STAT_KEYS
+        labels = bench_names(benches)
         table = []
         for bench in benches:
             cur = self._parse(cur_side.outputs.get(bench, ""))
@@ -835,9 +850,9 @@ class BlockStats(Analysis):
             if not cur:
                 continue
             if not base:
-                table.append([bench_name(bench)] + [cur[k] for k in IR_STAT_KEYS])
+                table.append([labels[bench]] + [cur[k] for k in IR_STAT_KEYS])
             else:
-                table.append([bench_name(bench)] + [fmt_pct(base[k], cur[k]) for k in IR_STAT_KEYS])
+                table.append([labels[bench]] + [fmt_pct(base[k], cur[k]) for k in IR_STAT_KEYS])
         print_table(headers, table)
 
 
@@ -957,12 +972,13 @@ class InputStats(Analysis):
 
     def report(self, benches, side):
         print("### Constant-input stats\n")
+        labels = bench_names(benches)
         aggregate = {}
         for bench in benches:
             stats = self._parse(side.outputs.get(bench, ""))
             if stats:
                 self._merge(aggregate, stats)
-                self._print(stats, bench_name(bench))
+                self._print(stats, labels[bench])
         self._print(aggregate, f"AGGREGATE ({len(benches)} benchmarks)")
         print()
 
@@ -1118,8 +1134,9 @@ def last_line(s: str | None) -> str:
 
 
 def report_failures(sides: list[Side]):
+    labels = bench_names(bench for side in sides for bench in side.failures)
     rows = [
-        [side.label, bench_name(bench), err.replace("|", "\\|")]
+        [side.label, labels[bench], err.replace("|", "\\|")]
         for side in sides
         for bench, err in side.failures.items()
     ]
@@ -1259,16 +1276,15 @@ def write_results(out_dir: str, benches: list[str], side: Side, perf: bool):
     results = []
     for bench in benches:
         test_id = dump_subdir(bench)
-        name = bench_name(bench)
         result = {"test_id": test_id, "suite": "jit"}
         if test_id in links:
             result["source_links"] = links[test_id]
-        if bench in side.failures or name not in codegen:
+        if bench in side.failures or test_id not in codegen:
             error = side.failures.get(bench, "no codegen output")
             result["compilers"] = {COMPILER: {"status": "failed", "error": error}}
             results.append(result)
             continue
-        metrics = {**codegen[name], **times.get(name, {})}
+        metrics = {**codegen[test_id], **times.get(test_id, {})}
         counts = ("instructions", "cycles")
         values = {RESULT_KEYS[k]: v for k, v in metrics.items() if v or k not in counts}
         if bench in side.runtime:
@@ -1460,6 +1476,16 @@ def main():
     if not benches:
         eprint("No benchmarks found.")
         return
+
+    # Each collection clears the previous contents of its dump directory.
+    seen = {}
+    for bench in benches:
+        name = dump_subdir(bench)
+        if name in ("", ".", ".."):
+            parser.error(f"invalid dump directory for {bench!r}")
+        if name in seen:
+            parser.error(f"{seen[name]!r} and {bench!r} share dump directory {name!r}")
+        seen[name] = bench
 
     eprint(f"Benchmarks: {len(builtin)} built-in + {len(extra)} extra")
 
