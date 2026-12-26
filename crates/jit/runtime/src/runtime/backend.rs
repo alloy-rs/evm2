@@ -277,6 +277,8 @@ struct BackendState {
     last_sweep: Instant,
     /// Optional user callback for compilation events.
     on_compilation: Option<Arc<dyn Fn(CompilationEvent) + Send + Sync>>,
+    /// JIT compilations dispatched, used to number symbols.
+    jit_symbols: u64,
 }
 
 impl BackendState {
@@ -432,15 +434,18 @@ impl BackendState {
             return;
         }
 
-        let prefix = match kind {
-            CompilationKind::Jit => "jit",
-            CompilationKind::Aot => "aot",
-        };
         let opt_level = match kind {
             CompilationKind::Jit => self.tuning.jit_opt_level,
             CompilationKind::Aot => self.tuning.aot_opt_level,
         };
-        let symbol = format!("{prefix}_{:x}_{:?}", key.code_hash, key.spec_id);
+        let symbol = match kind {
+            CompilationKind::Jit => {
+                let index = self.jit_symbols;
+                self.jit_symbols = index.checked_add(1).expect("JIT symbol count overflows u64");
+                format!("jit_{:x}_{:?}_{index}", key.code_hash, key.spec_id)
+            }
+            CompilationKind::Aot => format!("aot_{:x}_{:?}", key.code_hash, key.spec_id),
+        };
         let job = CompileJob {
             kind,
             key,
@@ -993,6 +998,7 @@ pub(crate) fn run(
         generation: 0,
         last_sweep: now,
         on_compilation: config.on_compilation,
+        jit_symbols: 0,
     };
 
     // Tick interval is min(event_drain, sweep) so we never sleep longer than
@@ -1068,6 +1074,7 @@ mod notifier_tests {
             generation: 0,
             last_sweep: Instant::now(),
             on_compilation: None,
+            jit_symbols: 0,
         }
     }
 
