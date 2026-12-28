@@ -77,7 +77,7 @@ pub trait PrecompileProvider<T: EvmTypesHost>: NonStaticAny {
     /// Dispatch uses the original callee even when its stored code is an EIP-7702 delegation.
     /// Returns `None` when the original callee has no registered precompile.
     fn execute(
-        &mut self,
+        &self,
         evm: &mut Evm<'_, T>,
         message: &Message<T>,
         gas: &mut GasTracker,
@@ -152,7 +152,7 @@ impl<T: EvmTypesHost> PrecompileProvider<T> for NoPrecompiles {
 
     #[inline]
     fn execute(
-        &mut self,
+        &self,
         _evm: &mut Evm<'_, T>,
         _message: &Message<T>,
         _gas: &mut GasTracker,
