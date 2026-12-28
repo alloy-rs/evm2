@@ -1,15 +1,18 @@
 //! The default struct logger writing its struct logs as JSON, compared with the typed struct logs.
 
 use super::*;
+use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::Log;
 use evm2::{
-    BaseEvmConfig, EvmConfig, NoopInspector, OpcodeConfig, TxResultExt,
+    BaseEvmConfig, EvmConfig, NoopInspector, OpcodeConfig, TxResult, TxResultExt,
+    ethereum::{TxEnvelope, execute_initial_frame, prepare_initial_frame},
     evm::precompile::PrecompileOutput,
     interpreter::{
         GasTracker, Host, InstrStop, Message, MessageExt, MessageKind, MessageResult,
         instructions as instr,
     },
     precompiles::{Precompile, PrecompileId},
+    registry::{HandlerResult, TxRegistry, handler},
 };
 use evm2_inspectors::tracing::{
     DebugInspectorError, DebugTrace, RawDefaultFrame, RawStructLogInspector, StructLogMode,
@@ -856,7 +859,7 @@ fn struct_logs_of_messages(tracer: &mut DebugInspector, messages: &[(u16, &[u8])
             inspector.geth_builder().geth_traces(0, false, Bytes::new(), *config).struct_logs,
         ),
         DebugInspector::RawDefault(inspector) => serde_json::from_str(
-            inspector.take_frame(&evm2::TxResult::<BaseEvmTypes>::default()).struct_logs.get(),
+            inspector.take_frame(&TxResult::<BaseEvmTypes>::default()).struct_logs.get(),
         ),
         _ => unreachable!(),
     };
@@ -922,6 +925,123 @@ fn struct_logs_follow_every_call_of_a_batch() {
             let logs = struct_logs_of_messages(&mut tracer, &batch);
             assert_eq!(logs, expected, "{mode:?}, limit {limit}");
         }
+    }
+}
+
+#[test]
+fn struct_logs_of_a_batch_keep_the_storage_of_earlier_calls() {
+    // The first call stores 2 in slot 1, the second call loads slot 7 of the same contract.
+    let batch = [(1, &hex!("6002600155")[..]), (1, &hex!("600754")[..])];
+    for mode in [StructLogMode::Typed, StructLogMode::Raw] {
+        let logs = struct_logs_of_messages(&mut struct_logger(mode, None), &batch);
+        let load = logs.as_array().unwrap().iter().find(|log| log["op"] == "SLOAD").unwrap();
+        assert_eq!(
+            load["storage"],
+            json!({
+                format!("{:#066x}", 1): format!("{:#066x}", 2),
+                format!("{:#066x}", 7): format!("{:#066x}", 0),
+            }),
+            "{mode:?}"
+        );
+    }
+}
+
+/// Traces a transaction that runs `calls`, each given as its target and input, as an atomic batch:
+/// one level below the transaction, without a parent and until one fails. [`CONTRACT`] has the
+/// [`busy_code`].
+fn trace_batch(
+    tracer: &mut DebugInspector,
+    spec: SpecId,
+    calls: &[(TxKind, Bytes)],
+) -> HandlerResult<Value> {
+    let calls = calls.to_vec();
+    let execute = move |host: &mut Evm<'_, BaseEvmTypes>| {
+        let checkpoint = host.state().checkpoint();
+        host.set_initial_call_depth(1);
+        let mut gas = GasTracker::new(16_000_000);
+        let mut stop = InstrStop::Stop;
+        for (to, input) in &calls {
+            let gas_limit = gas.remaining();
+            let frame = prepare_initial_frame(host, CALLER, 0, *to, input, U256::ZERO, &mut gas)?;
+            stop = execute_initial_frame(host, frame, &mut gas, gas_limit, 0)?.stop;
+            if !stop.is_success() {
+                let features = host.version().features;
+                host.state_mut().rollback(checkpoint, features);
+                break;
+            }
+        }
+        host.set_initial_call_depth(0);
+        Ok(TxResult::<BaseEvmTypes> { status: stop.is_success(), stop, ..Default::default() })
+    };
+    let mut evm = Evm::<BaseEvmTypes>::new(
+        spec,
+        Default::default(),
+        TxRegistry::new().with_handler(
+            0,
+            TxEnvelope::as_legacy,
+            handler(|_| Ok(()), move |req, ()| execute(req.host)),
+        ),
+        db_with(busy_code()),
+        Precompiles::base(spec),
+    );
+    let tx = Recovered::new_unchecked(TxEnvelope::Legacy(TxLegacy::default()), CALLER);
+    let result = evm.transact_with_inspector(&tx, &mut *tracer)?.detach();
+    let block = *evm.block();
+    let trace = tracer.get_trace(None, &tx, &block, &result, &mut InMemoryDB::default()).unwrap();
+    Ok(serde_json::to_value(&trace).unwrap())
+}
+
+#[test]
+fn struct_logs_of_an_atomic_batch() {
+    let call = |target| (TxKind::Call(Address::with_last_byte(target)), Bytes::new());
+    // The identity precompile runs no opcodes, and the call after the reverted one does not run.
+    let calls =
+        [(TxKind::Create, INIT_CODE.into()), call(4), call(NESTED), call(REVERTER), call(RETURNER)];
+    let [typed, raw] = [StructLogMode::Typed, StructLogMode::Raw]
+        .map(|mode| trace_batch(&mut struct_logger(mode, None), SpecId::OSAKA, &calls).unwrap());
+    assert_eq!(raw, typed);
+    assert_eq!(raw["failed"], true);
+
+    let expected = [
+        (2, "PUSH1 PUSH1 SSTORE PUSH1 PUSH1 RETURN"),
+        (2, "PUSH1 PUSH1 PUSH1 PUSH1 PUSH1 PUSH1 GAS CALL"),
+        (3, "PUSH1 PUSH1 SSTORE PUSH1 SLOAD POP STOP"),
+        (2, "POP PUSH1 PUSH1 PUSH1 PUSH1 PUSH1 PUSH1 GAS CALL"),
+        (3, "PUSH1 PUSH1 MSTORE PUSH1 PUSH1 RETURN"),
+        (2, "POP STOP"),
+        (2, "PUSH1 PUSH1 MSTORE PUSH1 PUSH1 REVERT"),
+    ];
+    let expected = expected
+        .iter()
+        .flat_map(|&(depth, ops)| ops.split(' ').map(move |op| json!([depth, op])))
+        .collect::<Vec<_>>();
+    let steps = raw["structLogs"].as_array().unwrap().iter();
+    let steps = steps.map(|log| json!([log["depth"], log["op"]])).collect::<Vec<_>>();
+    assert_eq!(steps, expected);
+}
+
+#[test]
+fn the_byte_budget_spans_the_calls_of_a_batch() {
+    let calls = [CONTRACT, Address::with_last_byte(RETURNER)]
+        .map(|target| (TxKind::Call(target), Bytes::new()));
+    // At Amsterdam, the state gas costs of creates are added to the struct logs at the end.
+    for spec in [SpecId::OSAKA, SpecId::AMSTERDAM] {
+        let run = |max_bytes| {
+            let limits = TraceLimits::default()
+                .set_max_recorded_bytes(max_bytes)
+                .set_behavior(TraceLimitBehavior::Halt);
+            let mut tracer = struct_logger(StructLogMode::Raw, None).with_limits(limits);
+            trace_batch(&mut tracer, spec, &calls)
+        };
+        let full = run(None).unwrap();
+        let logs = full["structLogs"].as_array().unwrap();
+        let bytes = logs.iter().map(|log| log.to_string().len()).sum::<usize>();
+        assert_eq!(run(Some(bytes)).unwrap(), full, "{spec:?}");
+        assert_eq!(
+            run(Some(bytes - 1)).unwrap_err().to_string(),
+            "fatal error: trace recorded byte limit exceeded",
+            "{spec:?}"
+        );
     }
 }
 

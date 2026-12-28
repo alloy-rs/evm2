@@ -1582,7 +1582,7 @@ fn parity_traces_leave_out_zero_value_precompile_calls() {
 
 #[test]
 fn vmtrace_lists_the_calls_of_a_batch() {
-    let run = |config, depth, codes: &[&[u8]]| {
+    let run = |config, depth, calls: &[(Address, &[u8])]| {
         let mut inspector = TracingInspector::new(config);
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::CANCUN,
@@ -1592,9 +1592,11 @@ fn vmtrace_lists_the_calls_of_a_batch() {
             Precompiles::base(SpecId::CANCUN),
         );
         evm.set_inspector(&mut inspector);
-        for code in codes {
+        for &(address, code) in calls {
             let mut message = MessageExt {
                 depth,
+                destination: address,
+                call_target: address,
                 code: Bytecode::new_raw(code.to_vec().into()),
                 gas_limit: 100_000,
                 ..Default::default()
@@ -1604,12 +1606,17 @@ fn vmtrace_lists_the_calls_of_a_batch() {
         drop(evm);
         inspector.into_parity_builder().vm_trace()
     };
-    // The first call stops after a call to an account without code, the second one reverts.
-    let batch = [&hex!("5f5f5f5f5f60435af100")[..], &hex!("5f5ffd")[..]];
+    // The first call stops after a call to an account without code, the second one is a precompile
+    // call without value, which has no entry, and the last one reverts.
+    let batch = [
+        (Address::ZERO, &hex!("5f5f5f5f5f60435af100")[..]),
+        (Address::with_last_byte(4), &[]),
+        (Address::ZERO, &hex!("5f5ffd")),
+    ];
 
     // Roots replace each other, so the last call of each prefix gives the trace of that call.
     let config = TracingInspectorConfig::parity_vm_trace();
-    let ops = (1..=batch.len()).map(|calls| VmInstruction {
+    let ops = [1, 3].map(|calls| VmInstruction {
         cost: 0,
         ex: None,
         pc: 0,
@@ -1617,7 +1624,7 @@ fn vmtrace_lists_the_calls_of_a_batch() {
         op: None,
         idx: None,
     });
-    assert_eq!(run(config, 1, &batch), VmTrace { code: Bytes::new(), ops: ops.collect() });
+    assert_eq!(run(config, 1, &batch), VmTrace { code: Bytes::new(), ops: ops.into() });
 
     // The call of a root is not a batch, even if the steps of the root were not recorded.
     assert_eq!(run(TracingInspectorConfig::default_parity(), 0, &batch[..1]), VmTrace::default());
