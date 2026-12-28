@@ -350,7 +350,8 @@ impl ParityTraceBuilder {
 
         VmInstruction {
             pc: step.pc as usize,
-            cost: step.gas_cost,
+            // Unlike geth, Parity counts the gas a creation gives its child in the step cost.
+            cost: step.gas_cost_with_forwarded().unwrap_or(step.gas_cost),
             // Only a nonzero charge is recorded, and a halted step reports no cost.
             state_gas_cost: step.state_gas_cost().filter(|_| !halted),
             ex: maybe_execution,

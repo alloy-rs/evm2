@@ -1,10 +1,10 @@
 //! Hooks for the root-only Geth call tracer.
 
 use super::{TraceStackEntry, TracingInspector};
-use alloy_primitives::{Address, Log};
+use alloy_primitives::Log;
 use evm2::{
     EvmTypes, Inspector,
-    interpreter::{Interpreter, Message, MessageResult, MessageResultExt},
+    interpreter::{Interpreter, Message, MessageResult},
 };
 
 /// Uses the ordinary recorder for the root. Hidden messages only need a checkpoint for
@@ -30,15 +30,23 @@ impl TopCall<'_> {
         tracer.trace_stack.push(TraceStackEntry {
             trace_idx: TraceStackEntry::HIDDEN,
             log_count: tracer.log_count,
+            in_struct_logs: false,
         });
         tracer.budget.halt(interp, false);
         true
     }
 
-    fn end<E>(&mut self, address: Address, result: &MessageResultExt<E>) {
+    fn end<T: EvmTypes>(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &MessageResult<T>,
+    ) {
         let tracer = &mut self.0;
-        if tracer.last_trace_idx() == 0 {
-            tracer.fill_trace_on_call_end(address, result);
+        if tracer.budget.halts() {
+            tracer.budget.halt(interp, false);
+        } else if tracer.last_trace_idx() == 0 {
+            tracer.fill_trace_on_call_end(message.destination, result);
         } else {
             let checkpoint = tracer.pop_trace();
             if !result.is_success() {
@@ -79,20 +87,20 @@ impl<T: EvmTypes> Inspector<T> for TopCall<'_> {
 
     fn call_end(
         &mut self,
-        _: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        self.end(message.destination, result);
+        self.end(interp, message, result);
     }
 
     fn create_end(
         &mut self,
-        _: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        self.end(message.destination, result);
+        self.end(interp, message, result);
     }
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {

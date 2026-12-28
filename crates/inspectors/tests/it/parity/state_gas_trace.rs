@@ -515,8 +515,6 @@ fn execution_apis_create_fixture() {
     let op = |name: &str, pc, cost, state_gas_cost, used| {
         (name.to_string(), pc, cost, state_gas_cost, used)
     };
-    // The fixture's CREATE step also counts the 0x2f376 gas forwarded to the child, which the
-    // parity builder does not add yet.
     assert_eq!(
         ops(&vm_trace.ops),
         [
@@ -526,7 +524,7 @@ fn execution_apis_create_fixture() {
             op("PUSH1", 14, 3, None, 392_075),
             op("PUSH1", 16, 3, None, 392_072),
             op("PUSH1", 18, 3, None, 392_069),
-            op("CREATE", 20, 205_400 - 0x2f376, Some(NEW_ACCOUNT_STATE_GAS as i64), 194_913),
+            op("CREATE", 20, 205_400, Some(NEW_ACCOUNT_STATE_GAS as i64), 194_913),
             op("POP", 21, 2, None, 194_911),
             op("STOP", 22, 0, None, 194_911),
         ]

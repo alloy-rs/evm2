@@ -89,13 +89,10 @@ pub fn encode_pair(n: u8, m: u8) -> Option<u8> {
         if decode_pair(x) == Some((n, m)) { Some(x) } else { None }
     };
 
-    // Case 1: q < r → n = q+1, m = r+1.
-    if n < m {
-        try_k(n - 1, m - 1)
-    } else {
-        // Case 2: q >= r → n = r+1, m = 29-q.
-        29u8.checked_sub(m).and_then(|q| try_k(q, n - 1))
-    }
+    // Case 1: q < r → n = q+1, m = r+1, which needs n < m.
+    let low = if n < m { try_k(n - 1, m - 1) } else { None };
+    // Case 2: q >= r → n = r+1, m = 29-q, which also yields pairs with n < m.
+    low.or_else(|| 29u8.checked_sub(m).and_then(|q| try_k(q, n - 1)))
 }
 
 #[cfg(test)]
@@ -447,20 +444,19 @@ mod tests {
                 }
             }
         }
-        // decode → encode: some pairs have multiple encodings, so the raw byte may differ,
-        // but decoding the result must produce the same pair.
-        // Some decoded pairs may have values too large to re-encode.
+        // decode → encode: every decoded pair encodes back to its byte.
         for x in 0..=255u8 {
-            if let Some((n, m)) = decode_pair(x)
-                && let Some(re) = encode_pair(n, m)
-            {
+            if let Some((n, m)) = decode_pair(x) {
                 assert_eq!(
-                    decode_pair(re),
-                    Some((n, m)),
-                    "decode roundtrip failed for x={x}, re={re}, (n,m)=({n},{m})"
+                    encode_pair(n, m),
+                    Some(x),
+                    "decode roundtrip failed for x={x}, (n,m)=({n},{m})"
                 );
             }
         }
+        // A pair from the q >= r branch with n < m.
+        assert_eq!(decode_pair(15), Some((1, 21)));
+        assert_eq!(encode_pair(1, 21), Some(15));
         // Zero indices are invalid.
         assert_eq!(encode_pair(0, 1), None);
         assert_eq!(encode_pair(1, 0), None);

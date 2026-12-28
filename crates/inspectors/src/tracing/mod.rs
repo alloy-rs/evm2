@@ -3,6 +3,7 @@
 use crate::{
     opcode::immediate_size,
     tracing::{
+        builder::geth::{MIN_STRUCT_LOG_JSON_LEN, struct_log_memory_len, struct_log_stack_len},
         types::{
             CallKind, CallTraceNode, CallTraceStepExtra, OpNaming, RecordedMemory,
             SelfdestructTrace, StepDelta, StorageChange, StorageChangeReason, TraceMemberOrder,
@@ -13,7 +14,7 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use alloy_rpc_types_trace::{geth::FlatCallConfig, parity::StorageDelta};
-use core::{mem, ops::Range};
+use core::{mem, num::NonZeroU64, ops::Range};
 use evm2::{
     EvmFeatures, EvmTypes, Inspector, InspectorConfig, OpcodeSet, SpecId,
     evm::PrewarmSet,
@@ -134,8 +135,10 @@ pub struct TracingInspector {
     /// This is a stack because nested calls are executed between the `step` and `step_end` of the
     /// call instruction itself. A `usize::MAX` step index marks a step that was not recorded.
     step_stack: Vec<PendingStep>,
-    /// Number of opcode steps captured across all calls since the last reset.
+    /// Number of opcode steps counted against the step limit since the last reset.
     recorded_steps: u64,
+    /// Minimum bytes of JSON the struct logs recorded under the current root take.
+    struct_log_len: u64,
     /// The spec id of the EVM.
     ///
     /// This is filled during execution.
@@ -185,6 +188,7 @@ impl TracingInspector {
             log_count: 0,
             step_stack: Vec::new(),
             recorded_steps: 0,
+            struct_log_len: 0,
             spec_id: None,
             features: EvmFeatures::default(),
             reusable_step_vecs: Vec::new(),
@@ -229,6 +233,7 @@ impl TracingInspector {
             log_count,
             step_stack,
             recorded_steps,
+            struct_log_len,
             spec_id,
             features,
             precompiles,
@@ -259,6 +264,7 @@ impl TracingInspector {
         *log_count = 0;
         step_stack.clear();
         *recorded_steps = 0;
+        *struct_log_len = 0;
         spec_id.take();
         *features = EvmFeatures::empty();
         precompiles.take();
@@ -501,6 +507,18 @@ impl TracingInspector {
 
         // the currently active call is the parent of the new call
         let parent = self.trace_stack.last().map(|entry| entry.trace_idx);
+        // Matches `CallTraceNode::steps_with_children`, which only enters the call that directly
+        // follows a recorded call step. Without a parent, `CallTraceArena::push_trace` makes the
+        // call the new root at depth zero and attaches it to the current root otherwise.
+        let in_struct_logs = if parent.is_none() && depth == 0 {
+            true
+        } else {
+            self.trace_stack.last().is_none_or(|entry| entry.in_struct_logs)
+                && self.traces.arena.get(parent.unwrap_or_default()).is_some_and(|node| {
+                    matches!(node.ordering.last(), Some(TraceMemberOrder::Step(_)))
+                        && node.trace.steps.last().is_some_and(|step| step.is_call_like_op())
+                })
+        };
 
         let trace_idx = self.traces.push_trace(
             parent,
@@ -522,8 +540,13 @@ impl TracingInspector {
         // Only a new depth-zero root takes index zero, and it replaces the recorded logs.
         if trace_idx == 0 {
             self.log_stack.clear();
+            self.struct_log_len = 0;
         }
-        self.trace_stack.push(TraceStackEntry { trace_idx, log_count: self.log_count });
+        self.trace_stack.push(TraceStackEntry {
+            trace_idx,
+            log_count: self.log_count,
+            in_struct_logs,
+        });
     }
 
     /// Fills the current trace with the outcome of a call.
@@ -534,7 +557,7 @@ impl TracingInspector {
     ///
     /// This expects an existing trace [Self::start_trace_on_call]
     fn fill_trace_on_call_end<E>(&mut self, destination: Address, result: &MessageResultExt<E>) {
-        let TraceStackEntry { trace_idx, log_count } = self.pop_trace();
+        let TraceStackEntry { trace_idx, log_count, .. } = self.pop_trace();
         let node = &mut self.traces.arena[trace_idx];
         let trace = &mut node.trace;
 
@@ -587,8 +610,16 @@ impl TracingInspector {
         // The step record is charged before any of its byte buffers, so the budget bounds the
         // number of steps even when they copy no memory, as with a parity `vmTrace` of a tight
         // loop.
-        let record = self.within_step_limits()
-            && self.config.should_record_opcode(op)
+        let within_limits = self.within_step_limits() && self.config.should_record_opcode(op);
+        // The step limit spans roots, so it also counts the steps no struct log needs.
+        self.recorded_steps += u64::from(within_limits);
+        // Under a struct log limit, only the steps the struct logs can still show are needed.
+        let in_struct_logs = self.config.struct_log_limit.is_none_or(|limit| {
+            self.struct_log_len <= limit.get()
+                && self.trace_stack.last().is_some_and(|entry| entry.in_struct_logs)
+        });
+        let record = within_limits
+            && in_struct_logs
             && self.budget.reserve(self.step_record_size(op, interp));
         if !record {
             // Push a sentinel so that the upcoming `step_end` stays paired with this step.
@@ -596,7 +627,6 @@ impl TracingInspector {
             return;
         }
 
-        self.recorded_steps += 1;
         let node = &mut self.traces.arena[trace_idx];
 
         // Reuse the memory from the previous step if:
@@ -629,6 +659,15 @@ impl TracingInspector {
         } else {
             None
         };
+        if self.config.struct_log_limit.is_some() {
+            let stack_len = stack.as_deref().map_or(0, struct_log_stack_len);
+            let memory_len = memory
+                .as_ref()
+                .filter(|memory| !memory.is_empty())
+                .map_or(0, |memory| struct_log_memory_len(memory.as_bytes()));
+            let len = MIN_STRUCT_LOG_JSON_LEN + (stack_len + memory_len) as u64;
+            self.struct_log_len = self.struct_log_len.saturating_add(len);
+        }
         let returndata = if self.config.record_returndata_snapshots {
             interp.return_data().clone()
         } else {
@@ -725,11 +764,13 @@ impl TracingInspector {
         } else {
             0
         };
-        // The state gas cost is only known in `step_end`, so every EIP-8037 step may need it.
+        // The state gas cost is only known in `step_end`, so every EIP-8037 step may need it, and
+        // so may a creation, for the gas it forwards.
         let has_extra = (self.config.record_returndata_snapshots
             && !interp.return_data().is_empty())
             || (self.config.record_immediate_bytes && immediate_size(op.get()) != 0)
-            || interp.version().feature(EvmFeatures::EIP8037);
+            || interp.version().feature(EvmFeatures::EIP8037)
+            || matches!(op.get(), op::CREATE | op::CREATE2);
         let extra = if has_extra { size_of::<CallTraceStepExtra>() } else { 0 };
         let delta = if self.config.record_step_deltas { size_of::<StepDelta>() } else { 0 };
         size_of::<CallTraceStep>()
@@ -755,6 +796,15 @@ impl TracingInspector {
                 gas: gas.remaining_excluding_state_spill().saturating_add(forwarded),
                 state_gas_spent: gas.state_gas_spent(),
             });
+            // A create step's cost leaves out the gas it forwards, which Parity counts.
+            if forwarded != 0
+                && let Some(step) =
+                    self.traces.arena[pending.trace_idx].trace.steps.get_mut(pending.step_idx)
+            {
+                step.extra.get_or_insert_default().gas_cost_with_forwarded = NonZeroU64::new(
+                    pending.gas_before.saturating_sub(gas.remaining_excluding_state_spill()),
+                );
+            }
         }
     }
 
@@ -884,9 +934,10 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     #[inline]
     fn inspector_config(&self) -> InspectorConfig {
-        // The step hooks record steps, and halt the execution once a halting byte budget is
-        // exceeded, which any hook can cause.
-        let steps = if self.budget.can_halt() {
+        // A hook that exceeds a halting byte budget halts the execution itself, so the budget needs
+        // no step hooks before that. Afterwards they halt a frame that runs on because a custom
+        // instruction ignored the error.
+        let steps = if self.budget.halts() {
             OpcodeSet::ALL
         } else if self.config.record_steps && self.within_step_limits() {
             self.config.record_opcodes_filter.unwrap_or(OpcodeSet::ALL)
@@ -900,6 +951,10 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         if self.config.record_steps {
             self.start_step(interp);
+            if self.budget.halts() {
+                // The opcode never runs, so no `step_end` takes its pending step.
+                self.step_stack.pop();
+            }
         }
         self.budget.halt(interp, true);
     }
@@ -996,10 +1051,14 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     fn call_end(
         &mut self,
-        _interp: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
+        if self.budget.halts() {
+            // The message ignored the error and ended without another step.
+            return self.budget.halt(interp, false);
+        }
         self.fill_trace_on_call_end(message.destination, result);
     }
 
@@ -1038,10 +1097,13 @@ impl<T: EvmTypes> Inspector<T> for TracingInspector {
 
     fn create_end(
         &mut self,
-        _interp: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
+        if self.budget.halts() {
+            return self.budget.halt(interp, false);
+        }
         self.fill_trace_on_call_end(message.destination, result);
     }
 
@@ -1171,6 +1233,8 @@ const fn storage_write(op: u8, stack: &[U256]) -> Option<StorageDelta> {
 struct TraceStackEntry {
     trace_idx: usize,
     log_count: usize,
+    /// Whether the geth struct logs include the steps of this call.
+    in_struct_logs: bool,
 }
 
 impl TraceStackEntry {
