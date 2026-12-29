@@ -102,8 +102,15 @@ where
 impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     /// Creates an interpreter from a frame-local message, which carries the bytecode to run.
     pub fn new(message: &'frame Message<T>) -> Self {
+        // SAFETY: `MaybeUninit<Word>` does not need initialization.
+        let stack = unsafe { Box::new_uninit().assume_init() };
+        Self::with_buffers(message, stack, Memory::new())
+    }
+
+    /// Creates an interpreter for `message` that runs on the given operand stack and memory.
+    fn with_buffers(message: &'frame Message<T>, stack: Box<StackBacking>, memory: Memory) -> Self {
         // SAFETY: Calling init right after.
-        let mut interp = unsafe { Self::uninit() };
+        let mut interp = unsafe { Self::uninit(stack, memory) };
         interp.init(message);
         interp
     }
@@ -111,7 +118,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     /// # Safety
     ///
     /// Must call `init` before use.
-    unsafe fn uninit() -> Self {
+    unsafe fn uninit(stack: Box<StackBacking>, memory: Memory) -> Self {
         let bytecode = <&Bytecode>::default();
         Self {
             pc: bytecode.original_byte_slice().as_ptr(),
@@ -119,7 +126,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             bytecode_ref: None,
             stack_len: 0,
             gas: Gas::new(0),
-            memory: Memory::new(),
+            memory,
             result: Ok(()),
             error: None,
             output: 0..0,
@@ -139,8 +146,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             inspect_table: None,
             spec: SpecId::DEFAULT,
             features: EvmFeatures::empty(),
-            // SAFETY: `MaybeUninit<Word>` does not need initialization.
-            stack: unsafe { Box::new_uninit().assume_init() },
+            stack,
         }
     }
 
@@ -1047,14 +1053,87 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
 /// The most memory capacity in bytes that each frame of a pool keeps when trimmed.
 const MAX_IDLE_MEMORY: usize = 64 * 1024;
 
+/// The operand stacks and memories of idle frames, which new frames run on instead of allocating
+/// their own.
+///
+/// An [`Evm`](crate::Evm) keeps the frames it ran for its next messages, but a new `Evm` starts
+/// without any, and allocates the operand stack of each frame. Hosts that create many short-lived
+/// `Evm`s, such as one per transaction, can carry the buffers from one to the next with
+/// [`Evm::take_frame_buffers`](crate::Evm::take_frame_buffers) and
+/// [`Evm::frame_buffers_mut`](crate::Evm::frame_buffers_mut).
+#[derive(Default)]
+pub struct FrameBuffers {
+    buffers: Vec<(Box<StackBacking>, Memory)>,
+}
+
+impl fmt::Debug for FrameBuffers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameBuffers").field("len", &self.len()).finish()
+    }
+}
+
+impl FrameBuffers {
+    /// Creates an empty set of buffers.
+    pub const fn new() -> Self {
+        Self { buffers: Vec::new() }
+    }
+
+    /// Returns the number of frames these buffers can run.
+    pub const fn len(&self) -> usize {
+        self.buffers.len()
+    }
+
+    /// Returns whether there are no buffers.
+    pub const fn is_empty(&self) -> bool {
+        self.buffers.is_empty()
+    }
+
+    /// Moves the buffers of `other` into these.
+    pub fn append(&mut self, other: &mut Self) {
+        self.buffers.append(&mut other.buffers);
+    }
+
+    /// Drops the buffers beyond the first `len`.
+    pub fn truncate(&mut self, len: usize) {
+        self.buffers.truncate(len);
+    }
+
+    /// Keeps the stack and memory of a frame, with the memory emptied, trimmed and without a
+    /// limit, as a new frame's.
+    fn push(&mut self, stack: Box<StackBacking>, mut memory: Memory) {
+        memory.clear();
+        memory.shrink_to(MAX_IDLE_MEMORY);
+        memory.set_memory_limit(u64::MAX);
+        self.buffers.push((stack, memory));
+    }
+
+    fn pop(&mut self) -> Option<(Box<StackBacking>, Memory)> {
+        self.buffers.pop()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct InterpreterPool<T: EvmTypesHost> {
     frames: Vec<Box<Interpreter<'static, 'static, T>>>,
+    /// Buffers that new frames run on before allocating their own.
+    pub(crate) spare: FrameBuffers,
 }
 
 impl<T: EvmTypesHost> InterpreterPool<T> {
     pub(crate) const fn new() -> Self {
-        Self { frames: Vec::new() }
+        Self { frames: Vec::new(), spare: FrameBuffers::new() }
+    }
+
+    /// Returns the buffers of the pooled frames and the spare ones, leaving the pool empty.
+    ///
+    /// Call it when no frame is running, as for [`Self::trim`].
+    pub(crate) fn take_buffers(&mut self) -> FrameBuffers {
+        let mut buffers = core::mem::take(&mut self.spare);
+        for frame in self.frames.drain(..) {
+            let Interpreter { stack, memory, .. } = *frame;
+            buffers.push(stack, memory);
+        }
+        buffers
     }
 
     pub(crate) fn pop<'frame, 'host>(
@@ -1066,7 +1145,10 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
                 frame.init(message);
                 frame
             }
-            None => Box::new(Interpreter::new(message)),
+            None => Box::new(match self.spare.pop() {
+                Some((stack, memory)) => Interpreter::with_buffers(message, stack, memory),
+                None => Interpreter::new(message),
+            }),
         };
         // SAFETY: Frames stored in the pool have their frame-local references cleared before they
         // are erased to `'static`. Rebinding the lifetime is only used to initialize the next
@@ -1159,5 +1241,31 @@ mod bytecode_padding_tests {
         let interp = run(RunConfig::new([op::PUSH1, 3, op::JUMP, op::JUMPDEST]));
         assert_eq!(interp.err, InstrStop::Stop);
         assert!(interp.stack().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod frame_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn frame_buffers_reset_memory_like_a_new_frame() {
+        // SAFETY: `MaybeUninit<Word>` does not need initialization.
+        let stack: Box<StackBacking> = unsafe { Box::new_uninit().assume_init() };
+        let stack_ptr = &raw const *stack;
+        let mut memory = Memory::with_capacity(4 * MAX_IDLE_MEMORY);
+        memory.resize(0, 64).unwrap();
+        memory.set_memory_limit(64);
+        let mut buffers = FrameBuffers::new();
+        buffers.push(stack, memory);
+
+        let mut other = FrameBuffers::new();
+        other.append(&mut buffers);
+        assert!(buffers.is_empty());
+        let (stack, memory) = other.pop().unwrap();
+        assert_eq!(&raw const *stack, stack_ptr);
+        assert!(memory.is_empty());
+        assert!(memory.as_slice().is_empty());
+        assert_eq!(memory.memory_limit(), u64::MAX);
     }
 }
