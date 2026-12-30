@@ -2,7 +2,7 @@
 
 use super::{
     AccountChanges, DbResult, DynDatabase, JournalEntry, StateInner, StorageHandle, StorageOverlay,
-    storage_pool::StoragePool,
+    Warmed, storage_pool::StoragePool,
 };
 use crate::{EvmFeatures, bytecode::Bytecode, interpreter::Word};
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
@@ -572,6 +572,7 @@ impl<'a, 'db> AccountHandle<'a, 'db> {
         }
         self.record_change();
         self.tracked.flags.insert(AccountFlags::WARM);
+        self.inner.record_warmed(|| Warmed::Account(self.address));
         true
     }
 

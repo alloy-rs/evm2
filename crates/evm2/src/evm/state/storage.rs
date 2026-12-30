@@ -1,6 +1,6 @@
 //! Transaction-scoped persistent storage overlay.
 
-use super::{DbResult, JournalEntry, StateInner, Tracked};
+use super::{DbResult, JournalEntry, StateInner, Tracked, Warmed};
 use crate::{LoadError, interpreter::Word};
 use alloy_primitives::{
     Address,
@@ -224,12 +224,16 @@ impl<'a, 'db> StorageHandle<'a, 'db> {
                 }
                 let value =
                     inner.read_unloaded_slot(address, &key, storage.wiped || discards_storage)?;
+                if is_warm {
+                    inner.record_warmed(|| Warmed::Slot(*address, key));
+                }
                 (entry.insert(StorageSlot::loaded(value, is_warm)), !is_warm)
             }
         };
         if WARM && is_cold {
             slot.is_warm = true;
             inner.push_journal(|| JournalEntry::StorageWarmed { address: *address, key });
+            inner.record_warmed(|| Warmed::Slot(*address, key));
         }
         Ok((StorageSlotHandle { address, key, slot, inner }, is_cold))
     }
@@ -337,6 +341,7 @@ impl StorageSlotHandle<'_, '_> {
         self.slot.is_warm = true;
         self.inner
             .push_journal(|| JournalEntry::StorageWarmed { address: *self.address, key: self.key });
+        self.inner.record_warmed(|| Warmed::Slot(*self.address, self.key));
         true
     }
 
