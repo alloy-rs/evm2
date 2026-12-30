@@ -1734,22 +1734,8 @@ impl Bytecode<'_> {
                         if unresolved {
                             let len = targets.len();
                             let found = narrowest.and_then(|(split, range)| {
-                                // Each value copies the stack and memory words and runs the
-                                // rest of the block, whose memory writes scan the words.
-                                let values = u64::from(range.last - range.start + 1);
-                                let rest = term_inst.index() - split.index();
-                                let writes = (self.cfg.blocks[bid].insts())
-                                    .filter(|&i| {
-                                        i > split && MemWords::is_write(self.insts[i].opcode)
-                                    })
-                                    .count();
-                                let copy = stack_buf.len().min(MAX_ABS_STACK_DEPTH)
-                                    + (1 + writes) * mem_buf.words.len();
-                                work += self.cfg.blocks[bid].insts().len() as u64
-                                    + values * (rest + copy) as u64;
-                                if work + const_sets.merged > budget.work {
-                                    return None;
-                                }
+                                // The enumeration runs the block up to the split once more.
+                                work += self.cfg.blocks[bid].insts().len() as u64;
                                 // The runs repeat folds that the analysis keeps, so they must not
                                 // drain that budget, but their cost counts as work.
                                 let gas = self.compiler_gas_used;
@@ -1758,6 +1744,8 @@ impl Bytecode<'_> {
                                     &parts.states[pid].1,
                                     split,
                                     range,
+                                    &mut work,
+                                    budget.work.saturating_sub(const_sets.merged),
                                     &mut enumerate_buf,
                                     &mut targets,
                                 );
@@ -1928,16 +1916,20 @@ impl Bytecode<'_> {
     /// each value of `range`, which the instruction `split` leaves on top of the stack, such as
     /// the index of a jump table that the code reads with a shift.
     ///
-    /// `entry` is the state at the entry of the block. Returns `None` if a value leaves a jump
-    /// operand that is not constant, and otherwise whether a value jumps to an invalid target,
-    /// after adding the blocks of the valid targets to `targets`. A value whose path halts before
-    /// the jump has no target.
+    /// `entry` is the state at the entry of the block. The runs add their work to `work`, and
+    /// stop with `None` once it exceeds `limit`. Returns `None` if a value leaves a jump operand
+    /// that is not constant, and otherwise whether a value jumps to an invalid target, after
+    /// adding the blocks of the valid targets to `targets`. A value whose path halts before the
+    /// jump has no target.
+    #[expect(clippy::too_many_arguments)]
     fn enumerate_jump(
         &mut self,
         bid: Block,
         entry: &BlockState,
         split: Inst,
         range: RangeInclusive<u32>,
+        work: &mut u64,
+        limit: u64,
         buf: &mut EnumerateBuf,
         targets: &mut SmallVec<[Block; 4]>,
     ) -> Option<bool> {
@@ -1951,17 +1943,35 @@ impl Bytecode<'_> {
                 return None;
             }
         }
+        // Every value copies at least the stack and memory words at the split.
+        let copies = u64::from(range.last - range.start + 1)
+            * (split_stack.len() + split_mem.words.len()) as u64;
+        if *work + copies > limit {
+            *work += copies;
+            return None;
+        }
 
         let mut invalid = false;
         for value in range.start..=range.last {
+            // Each value copies the stack and memory words at the split, which the rest of the
+            // block may drop, and runs the rest of the block, whose memory writes scan the words.
             values.clone_from(split_stack);
             values_mem.clone_from(split_mem);
+            *work += (values.len() + values_mem.words.len()) as u64;
             let imm = U256Imm::new(U256::from(value), &mut self.u256_interner.borrow_mut());
             *values.last_mut()? = AbsValue::Const(imm);
             let mut rest =
                 self.cfg.blocks[bid].insts().skip_while(|&i| i <= split).take_while(|&i| i < term);
-            let reaches_jump =
-                rest.all(|i| self.interpret_inst(i, values, *truncated, values_mem, Record::Skip));
+            let reaches_jump = rest.all(|i| {
+                *work += 1;
+                if MemWords::is_write(self.insts[i].opcode) {
+                    *work += values_mem.words.len() as u64;
+                }
+                self.interpret_inst(i, values, *truncated, values_mem, Record::Skip)
+            });
+            if *work > limit {
+                return None;
+            }
             if !reaches_jump {
                 continue;
             }
@@ -5366,6 +5376,61 @@ mod tests_edge_cases {
             ",
         );
         assert!(bytecode.has_dynamic_jumps);
+    }
+
+    /// Enumerating a range copies the memory words at the split for each value, so the budget
+    /// counts them even when the rest of the block clears them with a write at an unknown offset.
+    /// Each stored word adds more budget than one block's copies of it cost, so it takes several
+    /// such blocks to exceed the budget.
+    #[test]
+    fn enumerated_jump_charges_split_memory() {
+        let src = |words: usize| {
+            let mut src = String::from(
+                "
+                PUSH1 0x07
+                JUMP
+                JUMPDEST            ; 0x03
+                STOP
+                JUMPDEST            ; 0x05
+                STOP
+                JUMPDEST            ; 0x07
+                ",
+            );
+            for i in 0..words {
+                src += &format!("PUSH1 0x01 PUSH2 {:#06x} MSTORE\n", i * 32);
+            }
+            for k in 0..4 {
+                src += &format!("PUSH0 CALLDATALOAD PUSH %b{k} JUMPI\n");
+            }
+            src += "STOP\n";
+            for k in 0..4 {
+                src += &format!(
+                    "
+                b{k}:
+                    JUMPDEST
+                    PUSH2 0x0100
+                    PUSH0
+                    CALLDATALOAD
+                    MOD                 ; 256 values
+                    PUSH0
+                    PUSH0
+                    CALLDATALOAD
+                    MSTORE              ; clears every word
+                    PUSH1 0x04
+                    SHL
+                    PUSH6 0x000500030003
+                    SWAP1
+                    SHR
+                    PUSH2 0xffff
+                    AND
+                    JUMP
+                    "
+                );
+            }
+            src
+        };
+        assert!(!analyze_asm(&src(4)).has_dynamic_jumps);
+        assert!(analyze_asm(&src(64)).has_dynamic_jumps);
     }
 
     /// A view that overrides every opcode leaves the stack opcodes unsupported, without stack
