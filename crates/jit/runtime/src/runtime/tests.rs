@@ -1275,6 +1275,24 @@ fn eviction_frees_jit_memory() {
 
 #[test]
 #[cfg(feature = "llvm")]
+fn recompiles_an_evicted_program_that_is_still_alive() {
+    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
+        jit_hot_threshold: 1,
+        idle_evict_duration: Some(std::time::Duration::from_millis(100)),
+        eviction_sweep_interval: std::time::Duration::from_millis(50),
+        ..Default::default()
+    });
+
+    let first = tb.trigger_jit_cancun(BYTECODE_RET42);
+    tb.wait_resident_count(0);
+
+    let second = tb.trigger_jit_cancun(BYTECODE_RET42);
+    assert_eq!(tb.stats().compilations_failed, 0);
+    assert!(!Arc::ptr_eq(&first, &second), "the evicted program was recompiled");
+}
+
+#[test]
+#[cfg(feature = "llvm")]
 fn memory_budget_eviction() {
     let tb = TestBackend::with_tuning_1w(RuntimeTuning {
         jit_hot_threshold: 1,
