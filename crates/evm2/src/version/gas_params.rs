@@ -518,12 +518,53 @@ impl GasParams {
 /// `addp` per vector, which ran slower than byte adds on an Apple M4. Counting 2 per zero byte
 /// in 96-byte chunks keeps byte adds, at the cost of a mask per vector; a chunk still sums to at
 /// most 192.
+///
+/// Targets without vector registers, such as zkVM guests, take a word at a time instead.
 fn count_zero_bytes(data: &[u8]) -> u64 {
+    if cfg!(any(
+        target_arch = "mips",
+        all(any(target_arch = "riscv32", target_arch = "riscv64"), not(target_feature = "v")),
+    )) {
+        return count_zero_bytes_by_words(data);
+    }
+
     const STEP: u8 = if cfg!(target_feature = "dotprod") { 2 } else { 1 };
     data.chunks(192 / STEP as usize)
         .map(|c| c.iter().map(|&b| if b == 0 { STEP } else { 0 }).sum::<u8>() as u64)
         .sum::<u64>()
         / STEP as u64
+}
+
+/// Counts the zero bytes in `data` from aligned words, for targets without vector registers.
+///
+/// The words have to be aligned: these targets load an unaligned word byte by byte.
+fn count_zero_bytes_by_words(data: &[u8]) -> u64 {
+    const ONES: usize = usize::MAX / 0xff;
+    const LOW: usize = ONES * 0x7f;
+
+    // SAFETY: Every bit pattern is a valid `usize`.
+    let (head, words, tail) = unsafe { data.align_to::<usize>() };
+    let mut non_zero = head.iter().chain(tail).filter(|&&b| b != 0).count() as u64;
+
+    // Sets the low bit of every byte that is not zero. `(b & 0x7f) + 0x7f` carries into the top
+    // bit unless the low seven bits are zero, and never into the next byte.
+    let flags = |w: usize| ((((w & LOW) + LOW) | w) >> 7) & ONES;
+
+    // Every byte of `sums` counts one byte position over at most 248 words, so it fits. 248 is a
+    // multiple of the 8 words of an unrolled step.
+    for chunk in words.chunks(248) {
+        let mut sums = 0;
+        let (steps, rest) = chunk.as_chunks::<8>();
+        for &[a, b, c, d, e, f, g, h] in steps {
+            sums += flags(a) + flags(b) + flags(c) + flags(d);
+            sums += flags(e) + flags(f) + flags(g) + flags(h);
+        }
+        for &w in rest {
+            sums += flags(w);
+        }
+        non_zero += sums.to_ne_bytes().iter().map(|&n| n as u64).sum::<u64>();
+    }
+    data.len() as u64 - non_zero
 }
 
 #[cfg(test)]
@@ -669,5 +710,23 @@ mod tests {
             amsterdam.tx_floor_cost_with_tokens(12, 1, 1),
             12_000 + (12 + (20 + 32) * 4) * 16
         );
+    }
+
+    #[test]
+    fn count_zero_bytes_matches_naive_count() {
+        // Bytes at the edges of the carry in the word count, next to zeros.
+        let pattern = [0, 0, 1, 0x7f, 0x80, 0, 0x81, 0xff, 0xfe, 0, 0];
+        let mixed = (0..5000).map(|i| pattern[(i * i + i / 7) % pattern.len()]).collect::<Vec<_>>();
+        let inputs = [mixed, vec![0; 5000], vec![1; 5000], vec![0x80; 5000], vec![0xff; 5000]];
+        for input in &inputs {
+            for start in 0..9 {
+                for len in (0..150).chain(980..1000).chain(1980..2000).chain([4991]) {
+                    let data = &input[start..start + len];
+                    let expected = data.iter().filter(|&&b| b == 0).count() as u64;
+                    assert_eq!(count_zero_bytes(data), expected, "{start} {len}");
+                    assert_eq!(count_zero_bytes_by_words(data), expected, "{start} {len}");
+                }
+            }
+        }
     }
 }
