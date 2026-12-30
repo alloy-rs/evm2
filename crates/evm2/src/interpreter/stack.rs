@@ -601,6 +601,20 @@ unsafe fn swap_words(a: *mut Word, b: *mut Word) {
             _mm256_storeu_si256(a.cast(), y);
             _mm256_storeu_si256(b.cast(), x);
         },
+        // `swap_nonoverlapping` is untyped, so it drops the alignment of the words. If LLVM cannot
+        // recover it, as in the tail-call handlers, targets without fast unaligned access swap byte
+        // by byte. Swap the limbs one by one, as a whole-word temporary leaves a dead stack frame.
+        any(target_arch = "riscv32", target_arch = "riscv64") => unsafe {
+            // SAFETY: `Word` is `repr(transparent)` over `[u64; Word::LIMBS]`, so each word is
+            // `Word::LIMBS` consecutive aligned `u64`s.
+            let (a, b) = (a.cast::<u64>(), b.cast::<u64>());
+            for i in 0..Word::LIMBS {
+                let (a, b) = (a.add(i), b.add(i));
+                let x = a.read();
+                a.write(b.read());
+                b.write(x);
+            }
+        },
         _ => unsafe { core::ptr::swap_nonoverlapping(a, b, 1) },
     }
 }
