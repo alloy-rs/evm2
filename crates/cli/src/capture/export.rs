@@ -7,7 +7,7 @@ use alloy_consensus::{
     EthereumTxEnvelope, Header, TxEip4844,
     transaction::{Transaction as _, to_eip155_value},
 };
-use alloy_eips::{eip2930::AccessList, eip7702::SignedAuthorization};
+use alloy_eips::{eip2718::Typed2718, eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_hardforks::EthereumHardfork;
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256};
 use evm2::{SpecId, utils::b256_to_word};
@@ -252,7 +252,7 @@ fn export_header(header: &Header) -> BlockHeader {
 
 fn export_transaction(tx: &EthereumTxEnvelope<TxEip4844>, signer: Address) -> Transaction {
     let signature = tx.signature();
-    let tx_type = tx_type(tx);
+    let tx_type = tx.ty();
     Transaction {
         transaction_type: Some(U256::from(tx_type)),
         sender: Some(signer),
@@ -278,16 +278,6 @@ fn export_transaction(tx: &EthereumTxEnvelope<TxEip4844>, signer: Address) -> Tr
 
 fn signature_v(tx_type: u8, y_parity: bool, chain_id: Option<u64>) -> u128 {
     if tx_type == 0 { to_eip155_value(y_parity, chain_id) } else { u128::from(y_parity as u8) }
-}
-
-const fn tx_type(tx: &EthereumTxEnvelope<TxEip4844>) -> u8 {
-    match tx {
-        EthereumTxEnvelope::Legacy(_) => 0,
-        EthereumTxEnvelope::Eip2930(_) => 1,
-        EthereumTxEnvelope::Eip1559(_) => 2,
-        EthereumTxEnvelope::Eip4844(_) => 3,
-        EthereumTxEnvelope::Eip7702(_) => 4,
-    }
 }
 
 fn export_access_list(access_list: &AccessList) -> Vec<AccessListItem> {
