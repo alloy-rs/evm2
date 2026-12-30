@@ -123,8 +123,8 @@ use crate::{
     constants::{CALL_DEPTH_LIMIT, EIP7708_TRANSFER_TOPIC},
     env::{BlockEnv, TxEnv},
     interpreter::{
-        Gas, GasTracker, Host, InstrStop, Interpreter, InterpreterPool, Memory, Message,
-        MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
+        FrameBuffers, Gas, GasTracker, Host, InstrStop, Interpreter, InterpreterPool, Memory,
+        Message, MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
         private::HookToken,
     },
     registry::{HandlerResult, TxRegistry},
@@ -434,6 +434,26 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 .execute(&mut *evm_ptr, message, gas)
                 .expect("precompile was checked before execution")
         }
+    }
+
+    /// Returns the spare buffers that new frames of this EVM run on before allocating their own.
+    ///
+    /// They belong to no frame, so a host can move them while this EVM runs, such as to an EVM
+    /// that executes a nested transaction inside one of its frames.
+    #[inline]
+    pub const fn frame_buffers_mut(&mut self) -> &mut FrameBuffers {
+        &mut self.interpreter_pool.spare
+    }
+
+    /// Takes the operand stacks and memories of the frames this EVM ran, and its spare buffers,
+    /// for another EVM to run its frames on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the EVM is executing.
+    pub fn take_frame_buffers(&mut self) -> FrameBuffers {
+        assert!(!self.running, "frame buffers cannot be taken during EVM execution");
+        self.interpreter_pool.take_buffers()
     }
 
     #[inline]
