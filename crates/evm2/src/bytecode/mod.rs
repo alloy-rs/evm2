@@ -18,7 +18,8 @@ mod jump_table;
 mod serde_impl;
 
 pub use analysis::analyze_legacy;
-pub use jump_table::{JumpTable, JumpTableRef};
+pub use jump_table::JumpTable;
+pub(crate) use jump_table::{LazyJumpTable, LazyJumpTableRef};
 
 /// EIP-7702 decode errors.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -62,8 +63,8 @@ struct BytecodeInner {
     bytecode: Bytes,
     /// The original length of the bytecode before padding.
     original_len: usize,
-    /// Lazily initialized jump table for legacy bytecode.
-    jump_table: OnceLock<JumpTable>,
+    /// Jump destinations, allocated on first execution and validated on first use.
+    jump_table: OnceLock<LazyJumpTable>,
     /// Cached hash of the original bytecode.
     hash: OnceLock<B256>,
 }
@@ -297,7 +298,7 @@ impl Bytecode {
             original_len,
             jump_table: {
                 let cached = OnceLock::new();
-                let _ = cached.set(jump_table);
+                let _ = cached.set(LazyJumpTable::from_table(&jump_table));
                 cached
             },
             hash: OnceLock::new(),
@@ -332,21 +333,20 @@ impl Bytecode {
         }
     }
 
-    /// Returns the legacy jump table, initializing it on first access.
+    /// Returns the legacy jump table, completing its jump analysis.
+    ///
+    /// Execution validates jump destinations as it reaches them, so this analyzes the rest of the
+    /// bytecode and caches the result for later executions.
     #[inline]
-    pub fn legacy_jump_table(&self) -> Option<&JumpTable> {
-        if self.is_legacy() { Some(self.jump_table()) } else { None }
+    pub fn legacy_jump_table(&self) -> Option<JumpTable> {
+        self.is_legacy().then(|| self.jump_table().to_table(self.original_byte_slice()))
     }
 
     #[inline]
-    pub(crate) fn jump_table(&self) -> &JumpTable {
-        self.inner().jump_table.get_or_init(|| {
-            if self.is_legacy() {
-                analyze_legacy(self.original_byte_slice())
-            } else {
-                JumpTable::default()
-            }
-        })
+    pub(crate) fn jump_table(&self) -> &LazyJumpTable {
+        self.inner()
+            .jump_table
+            .get_or_init(|| LazyJumpTable::new(if self.is_legacy() { self.len() } else { 0 }))
     }
 
     /// Calculates or returns cached hash of the bytecode.
@@ -418,6 +418,7 @@ mod tests {
     use alloc::format;
     use alloy_eip7928::{BlockAccessIndex, CodeChange};
     use alloy_primitives::{Address, Bytes};
+    use jump_table::tests::is_valid;
     use std::hash::{BuildHasher, RandomState};
 
     #[test]
@@ -448,7 +449,7 @@ mod tests {
             assert_eq!(bytecode.original_bytes(), Bytes::new());
             assert_eq!(bytecode.hash_slow(), KECCAK256_EMPTY);
             assert!(bytecode.legacy_jump_table().unwrap().is_empty());
-            assert!(core::ptr::eq(bytecode.jump_table(), bytecode.legacy_jump_table().unwrap()));
+            assert!(!is_valid(&bytecode, 0));
             assert_eq!(bytecode, analyzed);
             assert_eq!(bytecode.cmp(&analyzed), Ordering::Equal);
             assert_eq!(hasher.hash_one(&bytecode), hasher.hash_one(&analyzed));
@@ -464,7 +465,7 @@ mod tests {
             Bytecode::new_analyzed(
                 bytecode.bytes().clone(),
                 bytecode.len(),
-                bytecode.legacy_jump_table().unwrap().clone(),
+                bytecode.legacy_jump_table().unwrap(),
             )
         };
     }
@@ -477,7 +478,7 @@ mod tests {
             Bytecode::new_analyzed(
                 bytecode.bytes().clone(),
                 100,
-                bytecode.legacy_jump_table().unwrap().clone(),
+                bytecode.legacy_jump_table().unwrap(),
             )
         };
     }
@@ -609,13 +610,16 @@ mod tests {
             assert_eq!(&bytecode.bytes_slice()[raw.len()..], &[0; 33]);
             assert!(bytecode.inner().jump_table.get().is_none());
 
-            let table = bytecode.legacy_jump_table().unwrap();
+            assert!(is_valid(&bytecode, 0));
+            assert!(!is_valid(&cloned, 2)); // JUMPDEST in PUSH data.
+            assert!(!is_valid(&cloned, raw.len())); // Padding is not original code.
+            assert!(core::ptr::eq(bytecode.jump_table(), cloned.jump_table()));
+
+            let table = cloned.legacy_jump_table().unwrap();
             assert_eq!(table.len(), raw.len());
             assert!(table.is_valid(0));
-            assert!(!table.is_valid(2)); // JUMPDEST in PUSH data.
-            assert!(!table.is_valid(raw.len())); // Padding is not original code.
-            assert!(core::ptr::eq(table, cloned.legacy_jump_table().unwrap()));
-            assert!(core::ptr::eq(table, bytecode.jump_table()));
+            assert!(!table.is_valid(2));
+            assert_eq!(table, bytecode.legacy_jump_table().unwrap());
         }
     }
 
@@ -623,10 +627,8 @@ mod tests {
     fn interpreter_accessor_initializes_analysis() {
         let bytecode = Bytecode::new_legacy(Bytes::from_static(&[op::JUMPDEST]));
         assert!(bytecode.inner().jump_table.get().is_none());
-        let table = bytecode.jump_table();
-        assert!(table.is_valid(0));
-        assert!(core::ptr::eq(table, bytecode.inner().jump_table.get().unwrap()));
-        assert!(core::ptr::eq(table, bytecode.legacy_jump_table().unwrap()));
+        assert!(is_valid(&bytecode, 0));
+        assert!(core::ptr::eq(bytecode.jump_table(), bytecode.inner().jump_table.get().unwrap()));
     }
 
     #[test]
@@ -634,27 +636,26 @@ mod tests {
         let padded = Bytes::from_static(&[op::JUMPDEST, op::PUSH1, 0, op::STOP]);
         let ptr = padded.as_ptr();
         let table = JumpTable::from_slice(&[1], 2);
-        let table_ptr = table.as_slice().as_ptr();
         // SAFETY: PUSH1 has a complete immediate and a terminating STOP.
-        let bytecode = unsafe { Bytecode::new_analyzed(padded, 2, table) };
+        let bytecode = unsafe { Bytecode::new_analyzed(padded, 2, table.clone()) };
         assert!(bytecode.inner().jump_table.get().is_some());
         assert_eq!(bytecode.bytes().as_ptr(), ptr);
         assert_eq!(bytecode.bytes().len(), 4);
         assert_eq!(bytecode.original_byte_slice(), &[op::JUMPDEST, op::PUSH1]);
-        assert_eq!(bytecode.jump_table().as_slice().as_ptr(), table_ptr);
-        assert!(bytecode.jump_table().is_valid(0));
+        assert_eq!(bytecode.legacy_jump_table(), Some(table));
+        assert!(is_valid(&bytecode, 0));
     }
 
     #[test]
     fn empty_and_delegated_jump_tables() {
-        assert!(Bytecode::new().jump_table().is_empty());
+        assert!(Bytecode::new().legacy_jump_table().unwrap().is_empty());
         let delegated = Bytecode::new_eip7702(Address::with_last_byte(op::JUMPDEST));
         let from_raw = Bytecode::new_eip7702_raw(delegated.original_bytes()).unwrap();
         for bytecode in [delegated, from_raw] {
             assert!(bytecode.legacy_jump_table().is_none());
             assert!(bytecode.inner().jump_table.get().is_none());
             assert_eq!(bytecode.bytes_slice(), bytecode.original_byte_slice());
-            assert!(bytecode.jump_table().is_empty());
+            assert!(!is_valid(&bytecode, EIP7702_BYTECODE_LEN - 1));
         }
     }
 
@@ -669,7 +670,7 @@ mod tests {
         assert_eq!(bytecode.original_bytes(), raw);
         assert_eq!(bytecode.hash_slow(), keccak256(&raw));
         assert!(bytecode.inner().jump_table.get().is_none());
-        assert_eq!(bytecode.jump_table().len(), raw.len());
+        assert_eq!(bytecode.legacy_jump_table().unwrap().len(), raw.len());
     }
 
     #[test]
