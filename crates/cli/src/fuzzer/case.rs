@@ -296,14 +296,16 @@ pub(crate) struct CaseTx {
     pub(crate) authorization_list: Option<Vec<SignedAuthorization>>,
 }
 
+/// A fuzzed transaction type; each discriminant is the EIP-2718 type byte.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[repr(u8)]
 pub(crate) enum FuzzTxKind {
     #[default]
-    Legacy,
-    Eip2930,
-    Eip1559,
-    Eip4844,
-    Eip7702,
+    Legacy = 0,
+    Eip2930 = 1,
+    Eip1559 = 2,
+    Eip4844 = 3,
+    Eip7702 = 4,
 }
 
 impl fmt::Display for FuzzTxKind {
@@ -712,13 +714,7 @@ impl CaseTx {
 
     pub(crate) fn revm(&self) -> RevmTxEnv {
         RevmTxEnv {
-            tx_type: match self.kind {
-                FuzzTxKind::Legacy => 0,
-                FuzzTxKind::Eip2930 => 1,
-                FuzzTxKind::Eip1559 => 2,
-                FuzzTxKind::Eip4844 => 3,
-                FuzzTxKind::Eip7702 => 4,
-            },
+            tx_type: self.kind as u8,
             caller: self.caller,
             gas_limit: self.gas_limit,
             gas_price: self.gas_price,
