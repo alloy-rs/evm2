@@ -51,9 +51,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-consensus"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab52ed42291916c408cc77fd83400d3b71c906b75aae0728c3f55aa47ecbe6c"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -79,9 +78,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-consensus-any"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d971602c0b784d55941f70ac2a4991731f959aeb00fd3c62b48f62f1223b78c"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -153,9 +151,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-eip8141"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a572d235bdc2034d1d25d12116f6ce12210cbff7e9ab987763f0f3d2bfcbf82"
+checksum = "a659a9ecc3839986f494ecad30d657a2c772ca26e82119939cf5b842218acad3"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -167,9 +165,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-eips"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db131c562f39838fe25e22215c03c8431cca80d7d6780b8950d5d6290dbe3a4"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -260,9 +257,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-network-primitives"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b958a7f212cf0c5e76ed3aa1766ce7e1dd6fb067ed4684b02b221e06b28d50ba"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -419,9 +415,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-eth"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86ad9ec4154507ab53704c81c94502feea58bf9ab665a8bf41028e679959ea7"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -441,9 +436,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-trace"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "600fd9020bab4a7ab82b645256e7f0f9cd3dae5569b4ba1ecde214b456ea3a98"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -456,9 +450,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-serde"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91f8ede21a55491cdc0394efce1917f090db84638d52273546b4433970c76dc2"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -613,9 +606,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-tx-macros"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e937f4b8a5c54091d0f7b4d53a15e14cb6834989f695a91aaa92ad77c29752f"
+version = "2.9.0"
+source = "git+https://github.com/beyond009/alloy?branch=feat%2Fparity-state-gas#33d1a492b851908203e85af38e1de0fc002c80b1"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -2557,7 +2549,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3632,7 +3624,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4098,7 +4090,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4783,7 +4775,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5467,7 +5459,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5524,7 +5516,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6233,10 +6225,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6896,7 +6888,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
