@@ -581,7 +581,7 @@ fn write_job<W: Write + ?Sized>(
         id,
         code_hash: job.key.code_hash.0,
         spec_id: u8::try_from(u32::from(job.key.spec_id)).expect("evm2 SpecId does not fit in u8"),
-        opt_level: opt_level_to_u8(job.opt_level),
+        opt_level: job.opt_level as u8,
         symbol_name: job.symbol_name.clone(),
         bytecode: job.bytecode.to_vec(),
     });
@@ -843,15 +843,6 @@ const fn read_error_kind(err: &wincode::ReadError) -> std::io::ErrorKind {
 fn is_unexpected_eof(err: &eyre::Report) -> bool {
     err.downcast_ref::<std::io::Error>()
         .is_some_and(|err| err.kind() == std::io::ErrorKind::UnexpectedEof)
-}
-
-const fn opt_level_to_u8(level: OptimizationLevel) -> u8 {
-    match level {
-        OptimizationLevel::None => 0,
-        OptimizationLevel::Less => 1,
-        OptimizationLevel::Default => 2,
-        OptimizationLevel::Aggressive => 3,
-    }
 }
 
 fn opt_level_from_u8(level: u8) -> eyre::Result<OptimizationLevel> {
