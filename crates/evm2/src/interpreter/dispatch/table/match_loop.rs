@@ -1,15 +1,16 @@
 //! Match dispatch: the whole frame runs in one function.
 //!
 //! The loop matches on the opcode and every arm holds the handler inlined with a constant opcode,
-//! so the program counter, stack length, gas and stack base stay in registers across
-//! instructions, with no call between them. Each arm ends in its own exit check and jumps back to
-//! the match, which lets the compiler copy the match's indirect jump into the arms so that each
-//! one gets its own branch prediction history.
+//! so the program counter, stack length, gas and stack base stay in registers across instructions,
+//! with no call between them, except that the opcodes [`is_outlined`] lists always call their
+//! handler out of line. Each arm ends in its own exit check and jumps back to the match, which lets
+//! the compiler copy the match's indirect jump into the arms so that each one gets its own branch
+//! prediction history.
 //!
 //! Frames without opcode step hooks use it on the config its function was instantiated for.
 //! Frames with opcode hooks keep the table loop.
 
-use crate::interpreter::{InstrStop, Interpreter};
+use crate::interpreter::{InstrStop, Interpreter, op};
 
 /// Runs a frame without opcode step hooks to its stop or config reload.
 ///
@@ -50,4 +51,24 @@ pub(in crate::interpreter) mod loops {
     pub(in crate::interpreter) use g3 as osaka;
     pub(in crate::interpreter) use g3 as amsterdam;
     pub(in crate::interpreter) use g3 as custom;
+}
+
+/// Returns whether the loop calls the handler for `opcode` out of line.
+///
+/// Each nested call runs its own loop, so the loop's native frame is paid once per call depth.
+/// Account reads and memory copies hold large temporaries that would grow that frame.
+const fn is_outlined(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        op::BALANCE
+            | op::EXTCODESIZE
+            | op::EXTCODECOPY
+            | op::EXTCODEHASH
+            | op::SELFBALANCE
+            | op::SELFDESTRUCT
+            | op::CALLDATACOPY
+            | op::CODECOPY
+            | op::RETURNDATACOPY
+            | op::MCOPY
+    )
 }

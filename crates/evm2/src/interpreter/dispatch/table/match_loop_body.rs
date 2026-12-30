@@ -1,4 +1,7 @@
-use super::super::super::{Cursor as _, dispatch_inner, finish_run, imp};
+use super::super::{
+    super::{Cursor as _, dispatch_inner, finish_run, imp},
+    is_outlined,
+};
 use crate::{
     EvmConfig, EvmTypesHost,
     interpreter::{
@@ -42,6 +45,7 @@ pub(in crate::interpreter) unsafe fn run<T: EvmTypesHost, C: EvmConfig<T>>(
                                 gas,
                                 state,
                                 opcode,
+                                is_outlined(opcode),
                             );
                             len = stack.len;
                             gas = next_gas;

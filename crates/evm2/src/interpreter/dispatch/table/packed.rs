@@ -109,6 +109,7 @@ extern_table! {
                 remaining_gas,
                 state,
                 OP,
+                false,
             );
         if next_pc.as_ptr().is_null() {
             return (PackedPc(stack.len), remaining_gas);

@@ -3,7 +3,7 @@ use crate::{
     EvmConfig, EvmTypesHost, OpcodeSet,
     interpreter::{
         InstrStop, Interpreter, InterpreterState, Pc, RawStack, Result, StackMut,
-        private::InstructionFlags,
+        private::{InstructionFlags, InstructionImplFn},
     },
 };
 use core::hint::cold_path;
@@ -112,6 +112,7 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
     mut gas: G,
     state: &mut InterpreterState<'_, '_, T>,
     op: u8,
+    outlined: bool,
 ) -> (Pc, G) {
     let instruction = C::OPCODE_CONFIG.instruction(op);
     let instr = instruction.instr;
@@ -124,7 +125,11 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
             if hooked {
                 state.set_pc_stack_len(pc.as_ptr(), *stack.len);
             }
-            r = instr(&mut pc, stack.reborrow(), state);
+            r = if outlined {
+                execute_out_of_line(instr, &mut pc, stack.reborrow(), state)
+            } else {
+                instr(&mut pc, stack.reborrow(), state)
+            };
             if r.is_ok() {
                 inc_pc(&mut pc, op);
                 if hooked {
@@ -152,6 +157,17 @@ fn dispatch_inner<T: EvmTypesHost, C: EvmConfig<T>, G: DispatchGas>(
         return (Pc::new(core::ptr::null()), gas);
     }
     (pc, gas)
+}
+
+/// Runs `instr` behind a call, so that its temporaries stay out of the caller's frame.
+#[inline(never)]
+fn execute_out_of_line<T: EvmTypesHost>(
+    instr: InstructionImplFn<T>,
+    pc: &mut Pc,
+    stack: StackMut<'_>,
+    state: &mut InterpreterState<'_, '_, T>,
+) -> Result {
+    instr(pc, stack, state)
 }
 
 #[inline(always)]
