@@ -580,17 +580,11 @@ fn nested_roots_match_revm_inspectors() {
             run(&mut tracer);
             let geth =
                 tracer.geth_builder().geth_traces(0, false, Bytes::new(), Default::default());
-            if root == 1 {
-                // As with revm-inspectors, struct logs only follow the root's own steps.
-                assert!(geth.struct_logs.is_empty());
-            } else {
-                assert_eq!(geth.struct_logs[0].depth, u64::from(initial_call_depth) + 1);
-                assert!(
-                    geth.struct_logs
-                        .iter()
-                        .any(|log| log.depth == u64::from(initial_call_depth) + 2)
-                );
-            }
+            // Unlike in revm-inspectors, struct logs also follow the calls under an empty root.
+            assert_eq!(geth.struct_logs[0].depth, u64::from(initial_call_depth) + 1);
+            assert!(
+                geth.struct_logs.iter().any(|log| log.depth == u64::from(initial_call_depth) + 2)
+            );
 
             // Like revm-inspectors, only a call at depth zero counts as top-level.
             let mut access = AccessListInspector::default();

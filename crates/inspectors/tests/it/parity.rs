@@ -5,19 +5,20 @@ use crate::utils::{
     ResultAndState, SpecId, TestEvmWithInspector, TransactTo, TxEnv, deploy_contract,
     inspect_deploy_contract, op, print_traces,
 };
-use alloy_primitives::{Address, B256, U256, address, b256, bytes, hex, map::HashSet};
+use alloy_primitives::{Address, B256, Bytes, U256, address, b256, bytes, hex, map::HashSet};
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::{
     filter::TraceFilter,
     parity::{
         Action, CallAction, CallType, CreationMethod, SelfdestructAction, TraceType,
-        TransactionTrace, VmTrace,
+        TransactionTrace, VmInstruction, VmTrace,
     },
 };
 use evm2::{
-    BaseEvmTypes, Inspector,
+    BaseEvmTypes, Evm, Inspector, Precompiles,
+    ethereum::ethereum_tx_registry,
     evm::InMemoryDB,
-    interpreter::{Interpreter, Message, MessageResult},
+    interpreter::{Host, Interpreter, Message, MessageExt, MessageResult},
     utils::address_to_word,
 };
 use evm2_inspectors::tracing::{
@@ -1577,6 +1578,56 @@ fn parity_traces_leave_out_zero_value_precompile_calls() {
         ]
     );
     assert_eq!(traces[0].subtraces, 2);
+}
+
+#[test]
+fn vmtrace_lists_the_calls_of_a_batch() {
+    let run = |config, depth, calls: &[(Address, &[u8])]| {
+        let mut inspector = TracingInspector::new(config);
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            Default::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::CANCUN),
+        );
+        evm.set_inspector(&mut inspector);
+        for &(address, code) in calls {
+            let mut message = MessageExt {
+                depth,
+                destination: address,
+                call_target: address,
+                code: Bytecode::new_raw(code.to_vec().into()),
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            evm.execute_message(&mut message).unwrap();
+        }
+        drop(evm);
+        inspector.into_parity_builder().vm_trace()
+    };
+    // The first call stops after a call to an account without code, the second one is a precompile
+    // call without value, which has no entry, and the last one reverts.
+    let batch = [
+        (Address::ZERO, &hex!("5f5f5f5f5f60435af100")[..]),
+        (Address::with_last_byte(4), &[]),
+        (Address::ZERO, &hex!("5f5ffd")),
+    ];
+
+    // Roots replace each other, so the last call of each prefix gives the trace of that call.
+    let config = TracingInspectorConfig::parity_vm_trace();
+    let ops = [1, 3].map(|calls| VmInstruction {
+        cost: 0,
+        ex: None,
+        pc: 0,
+        sub: Some(run(config, 0, &batch[..calls])),
+        op: None,
+        idx: None,
+    });
+    assert_eq!(run(config, 1, &batch), VmTrace { code: Bytes::new(), ops: ops.into() });
+
+    // The call of a root is not a batch, even if the steps of the root were not recorded.
+    assert_eq!(run(TracingInspectorConfig::default_parity(), 0, &batch[..1]), VmTrace::default());
 }
 
 #[path = "parity/vm_bytecode.rs"]

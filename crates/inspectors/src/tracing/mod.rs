@@ -507,15 +507,23 @@ impl TracingInspector {
         let parent = self.trace_stack.last().map(|entry| entry.trace_idx);
         // Matches `CallTraceNode::steps_with_children`, which only enters the call that directly
         // follows a recorded call step. Without a parent, `CallTraceArena::push_trace` makes the
-        // call the new root at depth zero and attaches it to the current root otherwise.
-        let in_struct_logs = if parent.is_none() && depth == 0 {
-            true
-        } else {
-            self.trace_stack.last().is_none_or(|entry| entry.in_struct_logs)
-                && self.traces.arena.get(parent.unwrap_or_default()).is_some_and(|node| {
-                    matches!(node.ordering.last(), Some(TraceMemberOrder::Step(_)))
-                        && node.trace.steps.last().is_some_and(|step| step.is_call_like_op())
-                })
+        // call the new root at depth zero and attaches it to the current root otherwise. The struct
+        // logs include every call of an implicit root.
+        let follows_call_step = |node: &CallTraceNode| {
+            matches!(node.ordering.last(), Some(TraceMemberOrder::Step(_)))
+                && node.trace.steps.last().is_some_and(|step| step.is_call_like_op())
+        };
+        let nodes = &self.traces.arena;
+        let in_struct_logs = match self.trace_stack.last() {
+            Some(entry) => {
+                entry.in_struct_logs && nodes.get(entry.trace_idx).is_some_and(follows_call_step)
+            }
+            None => {
+                depth == 0
+                    || nodes
+                        .first()
+                        .is_some_and(|root| root.is_implicit_root() || follows_call_step(root))
+            }
         };
 
         let trace_idx = self.traces.push_trace(

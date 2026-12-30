@@ -229,6 +229,10 @@ impl ParityTraceBuilder {
     /// Creates a VM trace by walking over `CallTraceNode`s
     ///
     /// Bytecode is included if it was recorded by the inspector.
+    ///
+    /// Top-level calls above depth zero, such as the calls of a batch transaction, have no common
+    /// code. The trace then lists one entry without an opcode per call, which holds its trace.
+    /// Excluded precompile calls have no entry.
     pub fn vm_trace(&self) -> VmTrace {
         self.nodes.first().map(|node| self.make_vm_trace(node)).unwrap_or_default()
     }
@@ -313,7 +317,21 @@ impl ParityTraceBuilder {
 
                             current = self.nodes.get(parent).expect("there should be a parent");
                         }
-                        None => break instructions,
+                        None => {
+                            if current.is_implicit_root() {
+                                instructions.extend(children.into_iter().map(|sub| {
+                                    VmInstruction {
+                                        cost: 0,
+                                        ex: None,
+                                        pc: 0,
+                                        sub,
+                                        op: None,
+                                        idx: None,
+                                    }
+                                }));
+                            }
+                            break instructions;
+                        }
                     }
                 }
             }

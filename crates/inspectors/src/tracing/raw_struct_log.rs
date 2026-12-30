@@ -75,6 +75,9 @@ pub struct RawStructLogInspector {
     steps_left: Option<u64>,
     /// Message depths observed on entry. A hidden frame and its descendants carry `None`.
     frames: Vec<Option<u16>>,
+    /// Whether a depth-zero message has started. Without one, the messages above depth zero that
+    /// have no parent, such as the calls of a batch transaction, share an implicit root.
+    has_root: bool,
     /// The running step, unless a message it started is running.
     step: StepState,
     /// The storage slot the running step accesses.
@@ -110,6 +113,7 @@ impl RawStructLogInspector {
             sload_from_stack: false,
             json_len: 0,
             frames: Vec::new(),
+            has_root: false,
             steps_left: geth_step_limit(&opts).map(|n| n.get()),
             step: StepState::None,
             storage_access: None,
@@ -235,6 +239,7 @@ impl RawStructLogInspector {
             root_start_bytes,
             json_len,
             frames,
+            has_root,
             steps_left,
             step,
             storage_access,
@@ -254,6 +259,7 @@ impl RawStructLogInspector {
         *root_start_bytes = 0;
         *json_len = 0;
         frames.clear();
+        *has_root = false;
         *steps_left = geth_step_limit(opts).map(|n| n.get());
         *step = StepState::None;
         *storage_access = None;
@@ -540,13 +546,16 @@ impl RawStructLogInspector {
             self.frames.push(None);
             return;
         }
-        if self.frames.is_empty() && message.depth == 0 {
-            // The typed arena replaces its root. The capture limits span the whole transaction.
-            self.logs.clear();
-            self.patches.clear();
-            self.storage.clear();
-            self.json_len = 0;
-            self.root_start_bytes = self.budget.recorded;
+        if self.frames.is_empty() && (message.depth == 0 || !self.has_root) {
+            if message.depth == 0 {
+                // The typed arena replaces its root. The capture limits span the whole transaction.
+                self.logs.clear();
+                self.patches.clear();
+                self.storage.clear();
+                self.json_len = 0;
+                self.root_start_bytes = self.budget.recorded;
+                self.has_root = true;
+            }
             self.frames.push(Some(message.depth));
             return;
         }
@@ -572,8 +581,8 @@ impl RawStructLogInspector {
                 step.message_charge.get_or_insert(charge);
             }
         }
-        // A parentless message above depth zero, a native precompile subcall, or a child of
-        // an ordinary opcode has no corresponding call step in the typed trace.
+        // A native precompile subcall, a child of an ordinary opcode, or a parentless message above
+        // depth zero after a depth-zero root has no corresponding call step in the typed trace.
         self.frames.push(None);
     }
 
