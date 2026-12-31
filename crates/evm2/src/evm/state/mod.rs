@@ -97,6 +97,7 @@ impl StateSnapshot {
                 journal: self.journal,
                 logs: self.logs,
                 uncollected_logs: self.uncollected_logs,
+                warmed: None,
             },
         }
     }
@@ -155,6 +156,7 @@ impl State<'_> {
                 logs: Vec::new(),
                 uncollected_logs: 0,
                 prewarm_set: PrewarmSet::new(),
+                warmed: None,
             },
         }
     }
@@ -195,9 +197,27 @@ pub struct StateInner<'a> {
     uncollected_logs: usize,
     /// Pre-warmed set: precompiles, coinbase, and the EIP-2930 access list.
     prewarm_set: PrewarmSet,
+    /// The accounts and slots whose runtime warmth was set since the last
+    /// [`State::cool_loaded`], which then cools only these, or `None` if they are unknown.
+    warmed: Option<Vec<Warmed>>,
+}
+
+/// An account, or a storage slot of it, whose runtime warmth was set.
+#[derive(Clone, Copy, Debug)]
+enum Warmed {
+    Account(Address),
+    Slot(Address, Word),
 }
 
 impl StateInner<'_> {
+    /// Records that `warmed` was warmed, if [`State::cool_loaded`] tracks what it cools.
+    #[inline(always)]
+    fn record_warmed(&mut self, warmed: impl FnOnce() -> Warmed) {
+        if let Some(log) = &mut self.warmed {
+            log.push(warmed());
+        }
+    }
+
     /// Appends a journal entry, building it straight in the journal's buffer.
     ///
     /// `Vec::push` builds the entry on the stack, because it must survive a possible reallocation,
@@ -251,6 +271,7 @@ impl<'a> State<'a> {
                 logs: Vec::new(),
                 uncollected_logs: 0,
                 prewarm_set: PrewarmSet::new(),
+                warmed: None,
             },
         }
     }
@@ -457,6 +478,9 @@ impl<'a> State<'a> {
             self.accounts.get_mut(address).and_then(|account| account.storage.slots.get_mut(&key))
         {
             slot.is_warm = warm;
+            if warm {
+                self.inner.record_warmed(|| Warmed::Slot(*address, key));
+            }
         }
     }
 
@@ -471,6 +495,9 @@ impl<'a> State<'a> {
     pub fn set_account_warm(&mut self, address: &Address, warm: bool) {
         if let Some(account) = self.accounts.get_mut(address) {
             account.flags.set(AccountFlags::WARM, warm);
+            if warm {
+                self.inner.record_warmed(|| Warmed::Account(*address));
+            }
         }
     }
 
@@ -481,13 +508,40 @@ impl<'a> State<'a> {
     /// `false` for everything that [`Self::loaded_accounts`] returns, in one pass over the
     /// overlay. Values and the pre-warmed set are unchanged, so pre-warmed addresses and slots
     /// remain effectively warm.
+    ///
+    /// The first call of a transaction visits everything loaded. Later calls only visit what was
+    /// warmed since the call before, so cooling repeatedly costs as much as the warming it undoes.
     pub fn cool_loaded(&mut self) {
-        for account in self.accounts.values_mut() {
-            account.flags.remove(AccountFlags::WARM);
-            for slot in account.storage.slots.values_mut() {
-                slot.is_warm = false;
+        let Some(mut warmed) = self.inner.warmed.take() else {
+            for account in self.accounts.values_mut() {
+                account.flags.remove(AccountFlags::WARM);
+                for slot in account.storage.slots.values_mut() {
+                    slot.is_warm = false;
+                }
+            }
+            self.inner.warmed = Some(Vec::new());
+            return;
+        };
+        for warmed in &warmed {
+            match warmed {
+                Warmed::Account(address) => {
+                    if let Some(account) = self.accounts.get_mut(address) {
+                        account.flags.remove(AccountFlags::WARM);
+                    }
+                }
+                Warmed::Slot(address, key) => {
+                    if let Some(slot) = self
+                        .accounts
+                        .get_mut(address)
+                        .and_then(|account| account.storage.slots.get_mut(key))
+                    {
+                        slot.is_warm = false;
+                    }
+                }
             }
         }
+        warmed.clear();
+        self.inner.warmed = Some(warmed);
     }
 
     /// Rereads a loaded storage slot as a first load would, making the value read both its
@@ -597,7 +651,7 @@ impl<'a> State<'a> {
             accounts,
             storage_pool,
             transient_storage,
-            inner: StateInner { prewarm_set, journal, logs, uncollected_logs, database: _ },
+            inner: StateInner { prewarm_set, journal, logs, uncollected_logs, warmed, database: _ },
             ..
         } = self;
         for account in accounts.values_mut() {
@@ -609,6 +663,7 @@ impl<'a> State<'a> {
         journal.clear();
         logs.clear();
         *uncollected_logs = 0;
+        *warmed = None;
     }
 
     /// Loads an account without skipping cold accesses.
@@ -665,6 +720,9 @@ impl<'a> State<'a> {
                 }
                 let original = inner.database.get_account(address)?;
                 let present = original.clone();
+                if is_warm {
+                    inner.record_warmed(|| Warmed::Account(*address));
+                }
                 Ok(entry.insert(Account {
                     original,
                     present,
@@ -966,6 +1024,9 @@ impl<'a> State<'a> {
                         let kept =
                             if keep_touch { AccountFlags::TOUCHED } else { AccountFlags::empty() };
                         entry.flags = (previous_flags - kept) | (entry.flags & kept);
+                        if previous_flags.contains(AccountFlags::WARM) {
+                            self.inner.record_warmed(|| Warmed::Account(address));
+                        }
                     }
                 }
                 JournalEntry::StorageChange { address, key, previous } => {
@@ -1098,6 +1159,7 @@ impl<'a> State<'a> {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
         self.accounts = pending.accounts;
+        self.inner.warmed = None;
     }
 
     /// Accepts the current transaction's state transition into the accepted overlay.
@@ -1939,5 +2001,82 @@ mod tests {
         state.clear_transaction_state();
         assert!(state.accounts.capacity() <= MAX_REUSED_MAP_CAPACITY);
         assert!(state.transient_storage.capacity() <= MAX_REUSED_MAP_CAPACITY);
+    }
+
+    #[test]
+    fn cool_loaded_cools_like_a_full_pass() {
+        fn warmth(state: &State<'_>) -> Vec<(Address, Option<Word>, bool)> {
+            let mut warmth = Vec::new();
+            for (address, account) in &state.accounts {
+                warmth.push((*address, None, account.flags.contains(AccountFlags::WARM)));
+                for (key, slot) in &account.storage.slots {
+                    warmth.push((*address, Some(*key), slot.is_warm));
+                }
+            }
+            warmth.sort();
+            warmth
+        }
+
+        // Runs the same operations on a state that cools from its log and on one that visits
+        // everything loaded on every cool.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let mut states = [State::new(CacheDB::default()), State::new(CacheDB::default())];
+        let mut checkpoints = Vec::new();
+        for _ in 0..20_000 {
+            let (op, address, key, warm) = (
+                next(14),
+                Address::with_last_byte(next(4) as u8),
+                Word::from(next(4)),
+                next(2) == 0,
+            );
+            if op == 9 {
+                checkpoints.push(states.each_ref().map(|state| Some(state.checkpoint())));
+            }
+            let mut rollback = (op == 10).then(|| checkpoints.pop()).flatten();
+            if op == 13 {
+                checkpoints.clear();
+            }
+            for (index, state) in states.iter_mut().enumerate() {
+                match op {
+                    0 => _ = state.account(&address).unwrap().warm(),
+                    1 => _ = state.storage_slot(&address, key).unwrap(),
+                    2 => {
+                        _ = state
+                            .storage(&address)
+                            .unwrap()
+                            .into_slot_with_skip_and_warm(key, false)
+                            .unwrap()
+                    }
+                    3 => _ = state.storage_slot(&address, key).unwrap().warm(),
+                    4 => state.set_account_warm(&address, warm),
+                    5 => state.set_storage_warm(&address, key, warm),
+                    6 => state.prewarm(&address),
+                    7 => state.prewarm_storage_slot(&address, key),
+                    8 => state.prewarm_set_mut().remove(&address),
+                    10 => {
+                        if let Some(checkpoint) = rollback.as_mut().and_then(|c| c[index].take()) {
+                            state.rollback(checkpoint, EvmFeatures::empty());
+                        }
+                    }
+                    11 => {
+                        if index == 1 {
+                            state.inner.warmed = None;
+                        }
+                        state.cool_loaded();
+                    }
+                    12 => state.account(&address).unwrap().set_balance(Word::from(next(3))),
+                    13 => state.clear_transaction_state(),
+                    _ => {}
+                }
+            }
+            assert_eq!(warmth(&states[0]), warmth(&states[1]), "after operation {op}");
+        }
+        assert!(states[0].inner.warmed.is_some());
     }
 }
