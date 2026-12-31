@@ -124,7 +124,8 @@ pub(crate) fn type_error(message: String) -> JsError {
 /// The stack and memory are not copied per step. [`StepSnapshot::record`] saves the parts an
 /// opcode can overwrite (its stack inputs and the memory range it writes) before it executes, and
 /// [`Self::with_scope`] combines them with the post-execution stack and memory into the
-/// pre-execution view that geth exposes to `step`.
+/// pre-execution view that geth exposes to `step`. The call input is only copied when a callback
+/// reads it.
 #[derive(Debug)]
 pub(crate) struct ReusableStepLog {
     state: Shared<StepLogState>,
@@ -195,7 +196,7 @@ impl ReusableStepLog {
         snapshot: &'a mut Box<StepSnapshot>,
         stack: &'a [U256],
         memory: &'a [u8],
-        info: StepInfo<'_>,
+        info: StepInfo<'a>,
         f: impl FnOnce() -> R,
     ) -> R {
         assert!(self.state.borrow().stack.post.is_none(), "step scope is already active");
@@ -205,6 +206,8 @@ impl ReusableStepLog {
             unsafe { core::mem::transmute::<&[U256], &'static [U256]>(stack) };
         let memory_slice: &'static [u8] =
             unsafe { core::mem::transmute::<&[u8], &'static [u8]>(memory) };
+        let input: &'static [u8] =
+            unsafe { core::mem::transmute::<&[u8], &'static [u8]>(info.input) };
 
         {
             let mut state = self.state.borrow_mut();
@@ -218,18 +221,15 @@ impl ReusableStepLog {
             state.contract.caller = info.caller;
             state.contract.contract = info.contract;
             state.contract.value = info.value;
-            // the input only changes with the call, so it is only cloned once per call
-            if state.call_id != info.call_id {
-                state.call_id = info.call_id;
-                state.contract.input = info.input.clone();
-            }
+            state.input = Some(input);
         }
 
-        // Revokes the JS log object's access to the interpreter's stack and memory.
+        // Revokes the JS log object's access to the interpreter's stack, memory and input.
         let _scope = DropGuard::new((&self.state, snapshot), |(state, snapshot)| {
             let mut state = state.borrow_mut();
             state.stack.post = None;
             state.memory.post = None;
+            state.input = None;
             // Keep the last scalar fields available through retained log objects, while
             // returning the reusable stack/memory buffers to their call depth.
             snapshot.pc = state.pc;
@@ -280,15 +280,12 @@ pub(crate) struct StepInfo<'a> {
     /// Value of the current call
     pub(crate) value: U256,
     /// Input of the current call
-    pub(crate) input: &'a Bytes,
-    /// Id of the current call, see `CallStackItem::id`
-    pub(crate) call_id: u64,
+    pub(crate) input: &'a [u8],
 }
 
 impl Default for StepInfo<'_> {
     /// The log of a tracer whose step hook never ran: everything is zero.
     fn default() -> Self {
-        static NO_INPUT: Bytes = Bytes::new();
         Self {
             cost: 0,
             refund: 0,
@@ -297,8 +294,7 @@ impl Default for StepInfo<'_> {
             caller: Address::ZERO,
             contract: Address::ZERO,
             value: U256::ZERO,
-            input: &NO_INPUT,
-            call_id: 0,
+            input: &[],
         }
     }
 }
@@ -353,12 +349,12 @@ impl ReusableCallFrame {
     }
 
     pub(crate) fn update(&self, frame: CallFrame) {
-        let CallFrame { contract, kind, gas } = frame;
+        let CallFrame { contract, input, kind, gas } = frame;
         let mut state = self.state.borrow_mut();
         state.caller = contract.caller;
         state.contract = contract.contract;
         state.value = contract.value;
-        state.input = contract.input;
+        state.input = input;
         state.gas = gas;
         state.kind = kind;
     }
@@ -700,7 +696,8 @@ struct StepLogState {
     depth: u64,
     error: Option<String>,
     contract: Contract,
-    call_id: u64,
+    /// Input of the current call, only set while a callback runs.
+    input: Option<&'static [u8]>,
 }
 
 impl core::ops::Deref for StepLogState {
@@ -725,7 +722,7 @@ impl StepLogState {
             depth: 0,
             error: None,
             contract: Contract::default(),
-            call_id: 0,
+            input: None,
         }
     }
 }
@@ -1009,7 +1006,11 @@ fn build_step_contract_object(
     let get_value =
         state_fn(ctx, state.clone(), 0, |state, _, _| Ok(to_bigint(state.borrow().contract.value)));
     let get_input = state_fn(ctx, state, 0, |state, _, ctx| {
-        to_uint8_array_value(state.borrow().contract.input.clone(), ctx)
+        let input = state
+            .borrow()
+            .input
+            .ok_or_else(|| type_error("tracer accessed input outside of a callback".to_string()))?;
+        uint8_array_from_block(AlignedVec::from_slice(0, input), ctx)
     });
 
     obj.set(js_string!("getCaller"), get_caller, false, ctx)?;
@@ -1047,7 +1048,6 @@ pub(crate) struct Contract {
     pub(crate) caller: Address,
     pub(crate) contract: Address,
     pub(crate) value: U256,
-    pub(crate) input: Bytes,
 }
 
 /// Represents the call frame object for exit functions
@@ -1060,6 +1060,7 @@ pub(crate) struct FrameResult {
 /// Represents the call frame object for enter functions
 pub(crate) struct CallFrame {
     pub(crate) contract: Contract,
+    pub(crate) input: Bytes,
     pub(crate) kind: FrameKind,
     pub(crate) gas: u64,
 }
@@ -1198,8 +1199,7 @@ mod tests {
                 caller: contract.caller,
                 contract: contract.contract,
                 value: contract.value,
-                input: &contract.input,
-                call_id: 1,
+                input: &[0x01, 0x02, 0x03],
             },
             f,
         )
@@ -1208,12 +1208,8 @@ mod tests {
     #[test]
     fn test_contract() {
         let mut ctx = Context::default();
-        let contract = Contract {
-            caller: Address::ZERO,
-            contract: Address::ZERO,
-            value: U256::from(1337u64),
-            input: vec![0x01, 0x02, 0x03].into(),
-        };
+        let contract =
+            Contract { caller: Address::ZERO, contract: Address::ZERO, value: U256::from(1337u64) };
         register_builtins(&mut ctx).unwrap();
 
         let memory = RefCell::new(Vec::new());
@@ -1270,7 +1266,7 @@ mod tests {
                 .unwrap();
 
             let buf = bytes_from_value(res, &mut ctx).unwrap();
-            assert_eq!(buf, contract.input);
+            assert_eq!(buf, [0x01, 0x02, 0x03]);
         });
     }
 
@@ -1696,7 +1692,7 @@ mod tests {
                 db.with_changes_scope(&state, &mut database, || {
                     with_step(&log, opcode::STOP, &stack, &memory, &contract, || {
                         assert!(ctx.eval(Source::from_bytes(
-                            "savedLog.stack.peek(0) === 42n && savedLog.memory.getUint(0) >> 248n === 7n && savedDb.getBalance([0]) === 0n"
+                            "savedLog.stack.peek(0) === 42n && savedLog.memory.getUint(0) >> 248n === 7n && savedLog.contract.getInput().length === 3 && savedDb.getBalance([0]) === 0n"
                         )).unwrap().as_boolean().unwrap());
                         match outcome {
                             0 => Ok(JsValue::undefined()),
@@ -1714,9 +1710,12 @@ mod tests {
             assert!(memory.try_borrow_mut().is_ok());
             drop((stack, memory, state, database));
             // Retained JS objects must not access the now-dropped backing storage.
-            for expression in
-                ["savedLog.stack.peek(0)", "savedLog.memory.getUint(0)", "savedDb.getBalance([0])"]
-            {
+            for expression in [
+                "savedLog.stack.peek(0)",
+                "savedLog.memory.getUint(0)",
+                "savedLog.contract.getInput()",
+                "savedDb.getBalance([0])",
+            ] {
                 assert!(ctx.eval(Source::from_bytes(expression)).is_err(), "{expression}");
             }
             assert!(
