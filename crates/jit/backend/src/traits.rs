@@ -56,21 +56,22 @@ impl Default for BackendConfig {
     }
 }
 
-/// Optimization level.
+/// Optimization level; each discriminant is the numeric level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum OptimizationLevel {
     /// No optimizations.
-    None,
+    None = 0,
     /// Less optimizations.
-    Less,
+    Less = 1,
     /// Default optimizations. Highly recommended.
     #[default]
-    Default,
+    Default = 2,
     /// Aggressive optimizations.
     ///
     /// Not recommended, since it's generally a lot slower and doesn't really produce better code
     /// than the default level.
-    Aggressive,
+    Aggressive = 3,
 }
 
 impl std::str::FromStr for OptimizationLevel {
