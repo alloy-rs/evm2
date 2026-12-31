@@ -604,7 +604,7 @@ unsafe fn swap_words(a: *mut Word, b: *mut Word) {
         // `swap_nonoverlapping` is untyped, so it drops the alignment of the words. If LLVM cannot
         // recover it, as in the tail-call handlers, targets without fast unaligned access swap byte
         // by byte. Swap the limbs one by one, as a whole-word temporary leaves a dead stack frame.
-        any(target_arch = "riscv32", target_arch = "riscv64") => unsafe {
+        _ => unsafe {
             // SAFETY: `Word` is `repr(transparent)` over `[u64; Word::LIMBS]`, so each word is
             // `Word::LIMBS` consecutive aligned `u64`s.
             let (a, b) = (a.cast::<u64>(), b.cast::<u64>());
@@ -615,7 +615,6 @@ unsafe fn swap_words(a: *mut Word, b: *mut Word) {
                 b.write(x);
             }
         },
-        _ => unsafe { core::ptr::swap_nonoverlapping(a, b, 1) },
     }
 }
 
