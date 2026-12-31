@@ -28,7 +28,7 @@ use alloy_primitives::{
 };
 use alloy_rpc_types_trace::geth::{
     CallConfig,
-    erc7562::{AccessedSlots, ContractSize, Erc7562Config, Erc7562Frame},
+    erc7562::{AccessedSlots, CallFrameType, ContractSize, Erc7562Config, Erc7562Frame},
 };
 use evm2::{
     DatabaseError, EvmTypes, Inspector, TxResultExt,
@@ -193,7 +193,7 @@ impl Erc7562Inspector {
                 && !node.trace.is_error()
                 && node.parent.is_none_or(|parent| frames[parent].0);
             let call = if idx == 0 {
-                node.geth_call_frame_with_logs(self.with_log, logs_visible, false)
+                node.geth_call_frame_with_logs(self.with_log, logs_visible, true)
             } else {
                 node.geth_empty_call_frame(logs_visible)
             };
@@ -233,6 +233,16 @@ impl Erc7562Inspector {
         loop {
             let (_, mut frame) = frames.pop().expect("the root frame exists");
             frame.calls.reverse();
+            // geth enters a frame for SELFDESTRUCT, after the calls the running frame made.
+            if let Some(call) = nodes[frames.len()].geth_selfdestruct_call_trace() {
+                frame.calls.push(Erc7562Frame {
+                    call_frame_type: CallFrameType::SelfDestruct,
+                    from: call.from,
+                    to: call.to,
+                    value: call.value,
+                    ..Default::default()
+                });
+            }
             match nodes[frames.len()].parent {
                 Some(parent) => frames[parent].1.calls.push(frame),
                 None => return Ok(frame),
