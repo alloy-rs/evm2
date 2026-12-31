@@ -81,6 +81,25 @@ impl PendingState {
             );
     }
 
+    /// Returns a storage slot's transaction-boundary `(original, current)` values, if loaded.
+    #[inline]
+    pub fn get_storage(&self, address: &Address, key: &Word) -> Option<(Word, Word)> {
+        self.accounts
+            .get(address)
+            .and_then(|account| account.storage.slots.get(key))
+            .map(|slot| (slot.value.original, slot.value.current))
+    }
+
+    /// Removes a storage slot from an account's pending overlay, returning its tracked
+    /// `(original, current)` values if present.
+    #[inline]
+    pub fn remove_storage(&mut self, address: &Address, key: &Word) -> Option<(Word, Word)> {
+        self.accounts
+            .get_mut(address)
+            .and_then(|account| account.storage.slots.remove(key))
+            .map(|slot| (slot.value.original, slot.value.current))
+    }
+
     /// Returns whether the transaction contains any account or storage change.
     ///
     /// Loaded-but-unchanged accounts and storage slots are ignored.

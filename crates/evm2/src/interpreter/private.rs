@@ -20,6 +20,13 @@ bitflags! {
         /// dispatch stores the latest pc, stack length and gas into it first. Implies
         /// [`Self::DYNAMIC_GAS`].
         const HOOKED = 1 << 1;
+        /// The instruction sets the program counter itself, so the dispatch does not advance it.
+        const SETS_PC = 1 << 2;
+        /// The instruction runs the sequence of instructions that starts at the program counter.
+        /// The dispatch runs the first instruction of the sequence in its place when the
+        /// sequence's stack bounds or static gas do not fit, so that it halts as the instructions
+        /// do.
+        const SUPERINSTRUCTION = 1 << 3;
     }
 }
 

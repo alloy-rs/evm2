@@ -1,6 +1,6 @@
-use evm2::{BaseEvmTypes, Evm};
+use evm2::{BaseEvmTypes, Evm, ExecutionConfig, SpecId, Version, tier::TierConfig};
 #[cfg(feature = "jit")]
-use evm2_jit_runtime::{evm2_evm::JitInterpreterRunner, runtime::JitBackend};
+use evm2_jit_runtime::runtime::JitBackend;
 use std::{error::Error, fmt};
 
 /// EEST execution backend.
@@ -9,6 +9,9 @@ pub enum ExecutionMode {
     /// Run through the evm2 interpreter.
     #[default]
     Interpreter,
+    /// Run through the interpreter on the copy with superinstructions of every bytecode from its
+    /// first entry.
+    Superinstructions,
     /// Run through the evm2 JIT runtime, falling back to the interpreter for unsupported code.
     #[cfg(feature = "jit")]
     Jit,
@@ -56,6 +59,7 @@ impl Error for ExecutionResourceError {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutionResources {
+    mode: ExecutionMode,
     #[cfg(feature = "jit")]
     backend: Option<JitBackend>,
 }
@@ -64,26 +68,25 @@ impl ExecutionResources {
     #[cfg(feature = "jit")]
     pub(crate) fn new(mode: ExecutionMode) -> Result<Self, ExecutionResourceError> {
         let backend = match mode {
-            ExecutionMode::Interpreter => None,
+            ExecutionMode::Interpreter | ExecutionMode::Superinstructions => None,
             ExecutionMode::Jit | ExecutionMode::Aot => {
                 let aot = mode == ExecutionMode::Aot;
                 Some(crate::jit::make_backend(aot).map_err(ExecutionResourceError)?)
             }
         };
-        Ok(Self { backend })
+        Ok(Self { mode, backend })
     }
 
     #[cfg(not(feature = "jit"))]
     pub(crate) const fn new(mode: ExecutionMode) -> Result<Self, ExecutionResourceError> {
-        let _ = mode;
-        Ok(Self {})
+        Ok(Self { mode })
     }
 
     #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {
+    pub(crate) fn configure_evm(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
         if let Some(backend) = &self.backend {
-            _evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+            evm.set_interpreter_runner(backend.runner());
         }
     }
 
@@ -115,15 +118,33 @@ impl ExecutionResources {
         if let Some(backend) = &self.backend {
             let stats = backend.stats();
             println!(
-                "Runtime backend: {} hits, {} misses, {} resident",
-                stats.lookup_hits, stats.lookup_misses, stats.resident_entries,
+                "Runtime backend: {} compiled runs, {} interpreter fallbacks, {} resident",
+                stats.compiled_runs, stats.interpreter_fallbacks, stats.resident_entries,
             );
         }
     }
 
     #[cfg(not(feature = "jit"))]
     #[inline]
-    pub(crate) const fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {
-        let _ = self;
+    pub(crate) const fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {}
+
+    /// Returns the execution config of `spec` with the tier config of this mode.
+    pub(crate) fn execution_config(&self, spec: SpecId) -> ExecutionConfig<BaseEvmTypes> {
+        ExecutionConfig::for_spec_and_version(spec, Version::new(spec)).with_tier(self.tier())
+    }
+
+    const fn tier(&self) -> TierConfig {
+        match self.mode {
+            ExecutionMode::Interpreter => {
+                TierConfig { superinstructions: false, compile: false, ..TierConfig::reth() }
+            }
+            ExecutionMode::Superinstructions => TierConfig {
+                superinstructions_threshold: 0,
+                superinstructions_per_byte: 0,
+                ..TierConfig::reth()
+            },
+            #[cfg(feature = "jit")]
+            ExecutionMode::Jit | ExecutionMode::Aot => crate::jit::tier_config(),
+        }
     }
 }

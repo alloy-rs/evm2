@@ -82,7 +82,7 @@ impl TransitionAccount {
     }
 
     /// Original bundle account
-    fn original_bundle_account(&self) -> BundleAccount {
+    pub(crate) fn original_bundle_account(&self) -> BundleAccount {
         BundleAccount {
             info: self.previous_info.clone(),
             original_info: self.previous_info.clone(),

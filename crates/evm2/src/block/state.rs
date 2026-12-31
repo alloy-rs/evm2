@@ -155,6 +155,57 @@ impl BlockState {
         }
     }
 
+    /// Merges a chronologically subsequent [`BlockState`] (`other`) into `self` in exact order
+    /// (`self` followed by `other`), producing a state bit-exact with committing all transactions
+    /// sequentially into a single [`BlockState`].
+    pub fn merge(&mut self, other: Self) {
+        for (hash, code) in other.contracts {
+            self.contracts.entry(hash).or_insert(code);
+        }
+        for (address, rhs) in other.transitions {
+            match self.transitions.entry(address) {
+                Entry::Vacant(entry) => {
+                    entry.insert(rhs);
+                }
+                Entry::Occupied(mut entry) => {
+                    let lhs = entry.get_mut();
+                    let new_status = merge_account_status(lhs.status, rhs.status, rhs.previous_info.as_ref());
+                    lhs.info = rhs.info;
+                    lhs.status = new_status;
+                    if rhs.storage_was_destroyed
+                        || matches!(
+                            rhs.status,
+                            AccountStatus::Destroyed | AccountStatus::DestroyedAgain
+                        )
+                    {
+                        lhs.storage = rhs.storage;
+                        lhs.storage_was_destroyed = true;
+                    } else {
+                        let wiped_lifetime =
+                            lhs.storage_was_destroyed || new_status.was_destroyed();
+                        lhs.storage.reserve(rhs.storage.len());
+                        for (key, slot) in rhs.storage {
+                            match lhs.storage.entry(key) {
+                                Entry::Vacant(e) => {
+                                    e.insert(slot);
+                                }
+                                Entry::Occupied(mut e) => {
+                                    if !wiped_lifetime
+                                        && e.get().original_value() == slot.present_value()
+                                    {
+                                        e.remove();
+                                    } else {
+                                        e.get_mut().present_value = slot.present_value();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Finalizes one block's transitions and reverts.
     pub fn into_bundle(self) -> BundleState {
         self.into_bundle_with_retention(BundleRetention::Reverts)
@@ -169,6 +220,31 @@ impl BlockState {
         );
         bundle.contracts.extend(self.contracts);
         bundle
+    }
+}
+
+#[inline]
+fn merge_account_status(
+    lhs: AccountStatus,
+    rhs: AccountStatus,
+    rhs_original: Option<&AccountInfo>,
+) -> AccountStatus {
+    match rhs {
+        AccountStatus::Destroyed | AccountStatus::DestroyedAgain => lhs.on_selfdestructed(),
+        AccountStatus::DestroyedChanged => AccountStatus::DestroyedChanged,
+        AccountStatus::InMemoryChange => {
+            if lhs.was_destroyed() {
+                AccountStatus::DestroyedChanged
+            } else {
+                lhs.on_created()
+            }
+        }
+        AccountStatus::Changed => lhs.on_changed(
+            rhs_original.is_none_or(|i| i.nonce == 0 && i.is_empty_code_hash()),
+        ),
+        AccountStatus::Loaded
+        | AccountStatus::LoadedNotExisting
+        | AccountStatus::LoadedEmptyEIP161 => lhs,
     }
 }
 
