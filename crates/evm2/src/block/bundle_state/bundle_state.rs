@@ -727,6 +727,7 @@ impl BundleState {
                     // We are fine to wipe/drain this storage and put it inside revert.
                     // A `Destroyed` slot in `other` means the value before the wipe, which is
                     // this bundle's present value, not the database value.
+                    self.state_size -= this_account.storage.len();
                     for (key, value) in this_account.storage.drain() {
                         let previous = RevertToSlot::Some(value.present_value());
                         revert
@@ -1213,6 +1214,24 @@ mod tests {
         assert!(revert.wipe_storage);
         assert_eq!(revert.storage.get(&slot1()), Some(&RevertToSlot::Some(U256::from(10))));
         assert_eq!(revert.storage.get(&slot2()), Some(&RevertToSlot::Some(U256::from(15))));
+    }
+
+    #[test]
+    fn extend_over_wiped_storage_keeps_state_size() {
+        // bundle1 holds slot1 and slot2 of account1; bundle2 selfdestructs the account, so the
+        // slots move into its revert.
+        let mut b1 = test_bundle1();
+        let mut b2 = test_bundle2();
+        let account = b2.state.get_mut(&account1()).unwrap();
+        b2.state_size -= account.storage.len();
+        account.storage.clear();
+        account.info = None;
+        account.status = AccountStatus::Destroyed;
+        b2.reverts[0][0].1.wipe_storage = true;
+
+        b1.extend(b2);
+        assert!(b1.state[&account1()].storage.is_empty());
+        assert_eq!(b1.state_size, b1.state.values().map(BundleAccount::size_hint).sum::<usize>());
     }
 
     #[test]
