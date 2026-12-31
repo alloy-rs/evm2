@@ -142,6 +142,24 @@ pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
         let _ = interp;
     }
 
+    /// Called once when a frame stops, whatever [`Self::inspector_config`] returns, before the end
+    /// hook of its message.
+    ///
+    /// The interpreter holds the frame's final state, and [`Interpreter::result`] is the reason it
+    /// stopped, which this hook cannot change. The remaining gas has no meaning if the frame ran
+    /// out of gas.
+    ///
+    /// The program counter is that of the instruction that ended the frame. If [`Self::step`]
+    /// stopped the frame, it is that of the instruction that did not run, and if [`Self::step_end`]
+    /// did after an instruction that succeeded, that of the next one. A frame that
+    /// [`Self::initialize_interp`] stopped ran no instruction and is still at its first one.
+    ///
+    /// Not called for messages that run no frame, such as calls to precompiles.
+    #[inline]
+    fn frame_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        let _ = interp;
+    }
+
     /// Called when a log is emitted.
     #[inline]
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
@@ -294,6 +312,12 @@ impl<T: EvmTypesHost, L: Inspector<T>, R: Inspector<T>> Inspector<T> for (L, R) 
     }
 
     #[inline]
+    fn frame_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        self.0.frame_end(interp);
+        self.1.frame_end(interp);
+    }
+
+    #[inline]
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         self.0.log(log, host);
         self.1.log(log, host);
@@ -388,6 +412,13 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for Option<I> {
     fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         if let Some(inspector) = self {
             inspector.step_end(interp);
+        }
+    }
+
+    #[inline]
+    fn frame_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if let Some(inspector) = self {
+            inspector.frame_end(interp);
         }
     }
 
@@ -2740,6 +2771,213 @@ mod tests {
                 "{steps:?}"
             );
         }
+    }
+
+    #[derive(Default)]
+    struct FrameEndInspector {
+        steps: OpcodeSet,
+        /// The hook that stops each frame, if any.
+        stop_in: Option<FrameEndStop>,
+        /// Whether a frame ended since the last end hook of a message.
+        frame_ended: bool,
+        /// The pc, opcode and stop that each `frame_end` sees.
+        frame_ends: Vec<(usize, u8, InstrStop)>,
+        /// For each ended message, whether its frame ended just before.
+        message_ends: Vec<bool>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FrameEndStop {
+        InitializeInterp,
+        Step,
+        StepEnd,
+        CallEnd,
+    }
+
+    impl FrameEndInspector {
+        fn stop(&self, hook: FrameEndStop, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            if self.stop_in == Some(hook) {
+                interp.set_stop(InstrStop::Revert);
+            }
+        }
+    }
+
+    impl Inspector<BaseEvmTypes> for FrameEndInspector {
+        fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.stop(FrameEndStop::InitializeInterp, interp);
+        }
+
+        fn inspector_config(&self) -> InspectorConfig {
+            InspectorConfig::new().with_steps(self.steps)
+        }
+
+        fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.stop(FrameEndStop::Step, interp);
+        }
+
+        fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.stop(FrameEndStop::StepEnd, interp);
+        }
+
+        fn frame_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            // The host is available, and taking it does not affect the frames that follow.
+            assert_eq!(interp.host().spec_id(), SpecId::OSAKA);
+            self.frame_ended = true;
+            self.frame_ends.push((interp.pc(), interp.opcode(), interp.result().unwrap_err()));
+        }
+
+        fn call_end(
+            &mut self,
+            interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+            _message: &Message<BaseEvmTypes>,
+            _result: &mut MessageResult<BaseEvmTypes>,
+        ) {
+            self.message_ends.push(core::mem::take(&mut self.frame_ended));
+            self.stop(FrameEndStop::CallEnd, interp);
+        }
+
+        fn create_end(
+            &mut self,
+            _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+            _message: &Message<BaseEvmTypes>,
+            _result: &mut MessageResult<BaseEvmTypes>,
+        ) {
+            self.message_ends.push(core::mem::take(&mut self.frame_ended));
+        }
+    }
+
+    #[test]
+    fn frame_end_sees_the_instruction_that_ended_the_frame() {
+        for (code, gas_limit, frame_end) in [
+            (vec![op::PUSH0, op::STOP], 100, (1, op::STOP, InstrStop::Stop)),
+            // Runs off the end of the code.
+            (vec![op::PUSH0], 100, (1, op::STOP, InstrStop::Stop)),
+            (vec![op::PUSH0, op::PUSH0, op::RETURN], 100, (2, op::RETURN, InstrStop::Return)),
+            (
+                vec![op::PUSH1, 3, op::JUMP, op::JUMPDEST, op::PUSH0, op::PUSH0, op::REVERT],
+                100,
+                (6, op::REVERT, InstrStop::Revert),
+            ),
+            (vec![op::PUSH1, 0xff, op::JUMP], 100, (2, op::JUMP, InstrStop::InvalidJump)),
+            (vec![op::PUSH1, 1, op::ADD], 100, (2, op::ADD, InstrStop::StackUnderflow)),
+            (vec![op::JUMPDEST, 0x0c], 100, (1, 0x0c, InstrStop::OpcodeNotFound)),
+            // Static and dynamic gas.
+            (vec![op::PUSH1, 1, op::PUSH1, 2, op::STOP], 5, (2, op::PUSH1, InstrStop::OutOfGas)),
+            (
+                vec![op::PUSH2, 0xff, 0xff, op::MLOAD, op::STOP],
+                100,
+                (3, op::MLOAD, InstrStop::MemoryOOG),
+            ),
+        ] {
+            let opcode = frame_end.1;
+            for steps in [
+                OpcodeSet::EMPTY,
+                OpcodeSet::ALL,
+                opcode_set([opcode]),
+                opcode_set([op::PUSH1, op::JUMPDEST]),
+            ] {
+                let (result, inspector, _) = run_evm_with_inspector(
+                    code.clone(),
+                    &MessageExt::default(),
+                    gas_limit,
+                    FrameEndInspector { steps, ..Default::default() },
+                );
+                assert_eq!(inspector.frame_ends, [frame_end], "{code:?} {steps:?}");
+                assert_eq!(result.stop, frame_end.2, "{code:?} {steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn frame_end_precedes_the_end_hook_of_each_message_that_runs_a_frame() {
+        let (db, mut code) = config_test_code();
+        assert_eq!(code.pop(), Some(op::STOP));
+        // The empty creation in the test code and a call without code run no frame.
+        code.extend(call_code(Address::repeat_byte(0x77)));
+        code.extend([op::CALL, op::STOP]);
+        let end = code.len() - 1;
+        for steps in [OpcodeSet::EMPTY, OpcodeSet::ALL, opcode_set([op::CALL])] {
+            let (result, inspector, _) = run_evm_with_inspector_db(
+                db.clone(),
+                code.clone(),
+                &MessageExt::default(),
+                1_000_000,
+                FrameEndInspector { steps, ..Default::default() },
+            );
+            assert_eq!(result.stop, InstrStop::Stop, "{steps:?}");
+            let ends = inspector.frame_ends.iter().map(|end| (end.0, end.1)).collect::<Vec<_>>();
+            // The child runs out of gas at its `SLOAD`.
+            assert_eq!(ends, [(1, op::SLOAD), (end, op::STOP)], "{steps:?}");
+            assert_eq!(inspector.message_ends, [true, false, false, true], "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn frame_end_sees_the_pc_at_which_a_hook_stopped_the_frame() {
+        let (db, code) = config_test_code();
+        let call = code.iter().position(|&opcode| opcode == op::CALL).unwrap();
+        for (stop_in, steps, frame_end) in [
+            (FrameEndStop::InitializeInterp, OpcodeSet::EMPTY, (0, op::PUSH1)),
+            (FrameEndStop::InitializeInterp, OpcodeSet::ALL, (0, op::PUSH1)),
+            // Stops before the instruction runs.
+            (FrameEndStop::Step, OpcodeSet::ALL, (0, op::PUSH1)),
+            (FrameEndStop::Step, opcode_set([op::SSTORE]), (3, op::SSTORE)),
+            // Stops after it.
+            (FrameEndStop::StepEnd, OpcodeSet::ALL, (2, op::PUSH0)),
+            (FrameEndStop::StepEnd, opcode_set([op::SSTORE]), (4, op::PUSH0)),
+            // The end hook of a child message stops its parent at the call.
+            (FrameEndStop::CallEnd, OpcodeSet::EMPTY, (call, op::CALL)),
+            (FrameEndStop::CallEnd, OpcodeSet::ALL, (call, op::CALL)),
+        ] {
+            let (result, inspector, _) = run_evm_with_inspector_db(
+                db.clone(),
+                code.clone(),
+                &MessageExt::default(),
+                1_000_000,
+                FrameEndInspector { steps, stop_in: Some(stop_in), ..Default::default() },
+            );
+            assert_eq!(result.stop, InstrStop::Revert, "{steps:?}");
+            let &(pc, opcode, stop) = inspector.frame_ends.last().unwrap();
+            assert_eq!(((pc, opcode), stop), (frame_end, InstrStop::Revert), "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn frame_end_sees_the_stop_of_a_frame_that_failed_before_the_run() {
+        struct StopInspector(Option<InstrStop>);
+        impl Inspector<TestTypes> for StopInspector {
+            fn frame_end(&mut self, interp: &mut Interpreter<'_, '_, TestTypes>) {
+                self.0 = interp.result().err();
+            }
+        }
+
+        let message = Message::<TestTypes> {
+            gas_limit: 100,
+            code: legacy_bytecode(vec![op::STOP]),
+            ..Default::default()
+        };
+        let mut interp = Interpreter::<TestTypes>::new(&message);
+        let _ = interp.fail(crate::ExecutionError::Fatal("failed".into()));
+        let mut inspector = StopInspector(None);
+        let result = interp.run_inspect(&mut TestHost::default(), &mut inspector);
+
+        assert_matches!(result, Err(crate::ExecutionError::Fatal(_)));
+        assert_eq!(inspector.0, Some(InstrStop::FatalExternalError));
+    }
+
+    #[test]
+    fn pairs_and_options_forward_frame_end() {
+        let inspector = FrameEndInspector::default;
+        let (_, inspectors, _) = run_evm_with_inspector(
+            vec![op::STOP],
+            &MessageExt::default(),
+            100,
+            (inspector(), (Some(inspector()), None::<FrameEndInspector>)),
+        );
+        let (first, (second, _)) = *inspectors;
+        let expected = [(0, op::STOP, InstrStop::Stop)];
+        assert_eq!(first.frame_ends, expected);
+        assert_eq!(second.unwrap().frame_ends, expected);
     }
 
     #[test]
