@@ -3297,6 +3297,86 @@ fn test_geth_prestate_diff_omits_empty_accounts() {
     );
 }
 
+/// With `includeEmpty`, geth keeps the accounts that were empty before the transaction in the
+/// prestate: a created contract with the slots it touched, an empty account read by `BALANCE` and a
+/// fresh coinbase. Without it, they are omitted.
+#[test]
+fn test_geth_prestate_include_empty() {
+    let sender = address!("a94f5374fce5edbc8e2a8697c15331677e6ebf0b");
+    let coinbase = address!("2adc25665018aa1fe0e6bc666dac8fc2697ff9ba");
+    let empty = Address::repeat_byte(0x33);
+
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(
+        &sender,
+        AccountInfo { balance: U256::from(100_000_000_000_000_000u64), ..Default::default() },
+    );
+    // SLOAD slots 0 and 1, SSTORE 1 to slot 4, then BALANCE of `empty`.
+    let init_code =
+        [&hex!("6000545060015450600160045573")[..], empty.as_slice(), &hex!("315000")[..]].concat();
+
+    for include_empty in [false, true] {
+        let evm = Context::mainnet()
+            .with_db(db.clone())
+            .modify_cfg_chained(|cfg| cfg.spec = SpecId::CANCUN)
+            .modify_block_chained(|block| {
+                block.beneficiary = coinbase;
+                block.basefee = U256::from(8);
+            })
+            .build_mainnet();
+
+        let prestate_config =
+            PreStateConfig { include_empty: Some(include_empty), ..Default::default() };
+        let mut insp = TracingInspector::new(TracingInspectorConfig::from_geth_prestate_config(
+            &prestate_config,
+        ));
+        let mut db = evm.ctx.db.clone();
+        let res = evm
+            .with_inspector(&mut insp)
+            .inspect_tx(TxEnv {
+                caller: sender,
+                gas_limit: 100_000,
+                gas_price: 0x600,
+                kind: TransactTo::Create,
+                data: init_code.clone().into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(res.result.is_success(), "{res:#?}");
+
+        let frame = insp
+            .with_transaction_gas_used(res.result.tx_gas_used())
+            .geth_builder()
+            .geth_prestate_traces(&res.tx_result, &prestate_config, &mut db)
+            .unwrap();
+
+        // Output of geth's `evm t8n --trace.tracer prestateTracer --trace.jsonconfig
+        // '{"includeEmpty":true}'` and `'{}'`.
+        let sender_state = json!({ "balance": "0x16345785d8a0000" });
+        let expected = if include_empty {
+            json!({
+                "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba": { "balance": "0x0" },
+                "0x3333333333333333333333333333333333333333": { "balance": "0x0" },
+                "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f": {
+                    "balance": "0x0",
+                    "storage": {
+                        "0x0000000000000000000000000000000000000000000000000000000000000000":
+                            "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "0x0000000000000000000000000000000000000000000000000000000000000001":
+                            "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "0x0000000000000000000000000000000000000000000000000000000000000004":
+                            "0x0000000000000000000000000000000000000000000000000000000000000000"
+                    }
+                },
+                "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": sender_state
+            })
+        } else {
+            json!({ "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": sender_state })
+        };
+        assert_eq!(serde_json::to_value(frame).unwrap(), expected, "includeEmpty: {include_empty}");
+    }
+}
+
 /// Geth reports `"code":"0x"` in the post state when the transaction clears an account's code, as
 /// an EIP-7702 authorization to the zero address does with a delegation.
 #[test]
