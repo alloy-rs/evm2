@@ -147,10 +147,9 @@ evm_features! {
     /// Checks [EIP-4844](https://eips.ethereum.org/EIPS/eip-4844) blob fee caps against the block
     /// blob base fee, independently of [`Self::BASE_FEE_CHECK`].
     ///
-    /// With the check off, the caller balance check still uses the transaction's
-    /// `max_fee_per_blob_gas`, but the blob fee is charged at the actual block blob base fee, as in
-    /// geth's simulate path. The upfront charge saturates, so a cap below the block blob base fee
-    /// can be exceeded by the charge. Blob-list validation is unchanged.
+    /// With the check off, the caller pays the lower of the transaction's `max_fee_per_blob_gas`
+    /// and the block blob base fee, so a zero cap pays no blob fee and the charge never exceeds
+    /// what the caller balance check covers. Blob-list validation is unchanged.
     ///
     /// Disabling the flag skips the comparison for every cap, while geth skips it only for a zero
     /// cap; embedders choose that policy by disabling the flag only for the calls they relax.

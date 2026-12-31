@@ -94,7 +94,9 @@ pub fn prepare_with_hooks<T: EvmTypes, H: TxHandlerHooks<T>>(
     warm_access_list(req.host, &tx.access_list);
 
     let effective_gas_cost = U256::from(tx.gas_limit) * gas_price;
-    let blob_basefee_cost = blob_gas_cost * req.host.block.blob_basefee;
+    // The cap bounds the charge, as it does for the execution gas price. With the blob fee check
+    // on, the cap already covers the blob base fee.
+    let blob_basefee_cost = blob_gas_cost * max_fee_per_blob_gas.min(req.host.block.blob_basefee);
     H::before_execution(req.host, req.envelope, caller, effective_gas_cost + blob_basefee_cost)?;
 
     Ok(PreparedTx { caller, gas_price, intrinsic, initial_state_gas, floor_gas, sender_nonce })
@@ -239,10 +241,11 @@ mod tests {
         if let Ok(result) = result {
             assert!(result.is_success());
             assert_eq!(result.tx_gas_used(), 21_000);
-            // Disabling validation does not disable charging the actual blob base fee.
+            // The caller never pays more than its cap, with or without the check.
+            let blob_fee = 131_072 * max_fee_per_blob_gas.min(7);
             let account = evm.state_mut().account(&caller).unwrap();
             assert_eq!(account.nonce(), 1);
-            assert_eq!(account.balance(), U256::from(10_000_000 - 21_000 * 2 - 131_072 * 7));
+            assert_eq!(account.balance(), U256::from(10_000_000 - 21_000 * 2 - blob_fee));
         }
     }
 
