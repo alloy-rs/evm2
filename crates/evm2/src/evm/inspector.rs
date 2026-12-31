@@ -33,6 +33,12 @@ impl OpcodeSet {
         self.0.set_bit(opcode as usize, true);
     }
 
+    /// Returns whether `other` contains every opcode in the set.
+    #[inline]
+    pub(crate) fn is_subset(self, other: Self) -> bool {
+        self.0 & other.0 == self.0
+    }
+
     /// Returns the opcodes in `self` or `other`.
     #[inline]
     pub fn union(self, other: Self) -> Self {
@@ -1008,6 +1014,78 @@ mod tests {
             assert_eq!(sparse.steps, filter(&full.steps));
             assert_eq!(sparse.step_ends, filter(&full.step_ends));
             assert_eq!((sparse.calls, sparse.creates), (full.calls, full.creates));
+        }
+    }
+
+    #[test]
+    fn single_step_matches_full_inspector_at_every_opcode() {
+        let child = Address::repeat_byte(0x66);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &child,
+            AccountInfo::default().with_code(legacy_bytecode(vec![op::CALLER, op::POP, op::STOP])),
+        );
+        let mut code = Vec::new();
+        for opcode in [op::ORIGIN, op::GASPRICE, op::CHAINID, op::SELFBALANCE, op::BASEFEE] {
+            code.extend([opcode, op::POP]);
+        }
+        for opcode in [
+            op::BALANCE,
+            op::EXTCODESIZE,
+            op::EXTCODEHASH,
+            op::BLOCKHASH,
+            op::BLOBHASH,
+            op::SLOAD,
+            op::TLOAD,
+        ] {
+            code.extend([op::PUSH0, opcode, op::POP]);
+        }
+        for opcode in [op::SSTORE, op::TSTORE] {
+            code.extend([op::PUSH1, 7, op::PUSH0, opcode]);
+        }
+        code.extend([op::PUSH1, 32, op::PUSH0, op::KECCAK256, op::POP]);
+        code.extend([op::PUSH0, op::PUSH0, op::PUSH0, op::RETURNDATACOPY]);
+        code.extend([op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::EXTCODECOPY]);
+        for topics in 0..=4 {
+            code.extend(vec![op::PUSH0; topics + 2]);
+            code.push(op::LOG0 + topics as u8);
+        }
+        for opcode in [op::CALL, op::CALLCODE, op::DELEGATECALL, op::STATICCALL] {
+            // The calls without a value leave one word on the stack.
+            code.extend(call_code(child));
+            code.extend([opcode, op::POP]);
+        }
+        for opcode in [op::CREATE, op::CREATE2] {
+            code.push(op::PUSH0);
+            code.extend(create_code());
+            code.extend([opcode, op::POP]);
+        }
+
+        // An unassigned opcode runs like `INVALID`, but is not stepped as one.
+        for end in [op::STOP, op::REVERT, op::INVALID, op::SELFDESTRUCT, 0x0c] {
+            let mut code = code.clone();
+            code.extend([op::PUSH0, op::PUSH0, end]);
+            let run = |steps| {
+                run_evm_with_inspector_db(
+                    db.clone(),
+                    code.clone(),
+                    &MessageExt::default(),
+                    10_000_000,
+                    ConfigInspector::new(steps),
+                )
+            };
+            let (expected, full, _) = run(OpcodeSet::ALL);
+            assert_eq!(full.steps.last().unwrap().0, end);
+            for opcode in 0..=u8::MAX {
+                let filter = |records: &[(u8, u64, Vec<Word>)]| {
+                    records.iter().filter(|record| record.0 == opcode).cloned().collect::<Vec<_>>()
+                };
+                let (result, single, _) = run(opcode_set([opcode]));
+                assert_eq!(result, expected, "{opcode:#04x}");
+                assert_eq!(single.logs, full.logs);
+                assert_eq!(single.steps, filter(&full.steps), "{opcode:#04x}");
+                assert_eq!(single.step_ends, filter(&full.step_ends), "{opcode:#04x}");
+            }
         }
     }
 

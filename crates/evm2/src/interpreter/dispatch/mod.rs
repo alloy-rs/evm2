@@ -1,7 +1,7 @@
 //! Instruction dispatch tables.
 
 use crate::{
-    BaseEvmConfigSelector, EvmConfig, EvmConfigSelector, EvmTypesHost, OpcodeConfig,
+    BaseEvmConfigSelector, EvmConfig, EvmConfigSelector, EvmTypesHost, OpcodeConfig, OpcodeSet,
     evm::config::SelectorOpcodeConfig,
     interpreter::{Interpreter, InterpreterState, Pc, RawStack, op},
     trustme,
@@ -63,6 +63,12 @@ core::cfg_select! {
 #[cfg(dispatch_match)]
 pub(crate) use imp::MatchLoop;
 pub(in crate::interpreter) use imp::run;
+
+/// The opcodes that the plain loop can step.
+pub(in crate::interpreter) const PLAIN_LOOP_STEPS: OpcodeSet = core::cfg_select! {
+    dispatch_match => imp::MATCH_LOOP_STEPS,
+    _ => OpcodeSet::EMPTY,
+};
 
 #[inline(always)]
 fn run_state<'a, 'frame, 'host, T: EvmTypesHost>(
@@ -233,7 +239,8 @@ pub(crate) mod base_match_loops {
     macro_rules! base_match_loops {
         ([$($extra:tt)*] $($spec:ident $name:ident,)*) => {
             $(
-                /// Runs a frame without opcode step hooks to its stop or config reload.
+                /// Runs a frame that steps at most [`PLAIN_LOOP_STEPS`] to its stop or config
+                /// reload.
                 ///
                 /// # Safety
                 ///
