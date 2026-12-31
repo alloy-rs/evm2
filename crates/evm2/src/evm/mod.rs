@@ -230,7 +230,7 @@ pub struct Evm<'a, T: EvmTypesHost> {
     #[derive_where(skip)]
     ext: T::EvmExt,
     #[derive_where(skip)]
-    precompiles: Box<dyn PrecompileProvider<T> + 'a>,
+    precompiles: Arc<Box<dyn PrecompileProvider<T> + 'a>>,
     #[derive_where(skip)]
     interpreter_pool: InterpreterPool<T>,
     #[derive_where(skip)]
@@ -263,7 +263,7 @@ pub struct Evm<'a, T: EvmTypesHost> {
     #[derive_where(skip)]
     running: bool,
     /// Whether an inspector hook is running. The hook holds the inspector mutably, so
-    /// [`Self::active_inspector`] returns none and the messages and logs it sends run uninspected.
+    /// [`Self::active_inspector_ptr`] returns none and the messages and logs it sends run uninspected.
     /// The hooks that `Evm` calls are only reached while it is clear, so they set it and clear it
     /// again, and the execution guard restores it when one unwinds.
     #[derive_where(skip)]
@@ -390,7 +390,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             registry,
             state: State::new_mono(database),
             ext,
-            precompiles,
+            precompiles: Arc::new(precompiles),
             interpreter_pool: InterpreterPool::new(),
             inspector: None,
             inspect_system_calls: false,
@@ -424,16 +424,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         gas: &mut GasTracker,
     ) -> Result<PrecompileOutput, PrecompileError> {
         let guard = self.enter_execution();
-        let precompiles = guard.evm.precompiles.as_mut() as *mut dyn PrecompileProvider<T>;
-        let evm_ptr = guard.evm as *mut Self;
-        // SAFETY: Precompile execution may need access to both the provider and the host EVM.
-        // The provider is not moved or replaced during this call, and `execute` is expected to
-        // preserve `Evm` invariants while using the host reference.
-        unsafe {
-            (&mut *precompiles)
-                .execute(&mut *evm_ptr, message, gas)
-                .expect("precompile was checked before execution")
-        }
+        let precompiles = Arc::clone(&guard.evm.precompiles);
+        precompiles
+            .execute(guard.evm, message, gas)
+            .expect("precompile was checked before execution")
     }
 
     /// Returns the spare buffers that new frames of this EVM run on before allocating their own.
@@ -715,7 +709,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // cannot leave a stale verdict.
         self.refresh_runner_support();
         self.registry = registry;
-        self.precompiles = precompiles;
+        self.precompiles = Arc::new(precompiles);
     }
 
     /// Returns the accepted-state overlay database.
@@ -944,7 +938,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// Returns the precompile provider.
     #[inline]
     pub fn precompiles(&self) -> &(dyn PrecompileProvider<T> + 'a) {
-        self.precompiles.as_ref()
+        &**self.precompiles
     }
 
     /// Warms every precompile address in the prewarm set.
@@ -961,7 +955,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn precompiles_mut(&mut self) -> &mut (dyn PrecompileProvider<T> + 'a) {
         self.assert_precompiles_mutable();
-        self.precompiles.as_mut()
+        Arc::get_mut(&mut self.precompiles).expect("precompile provider is in use").as_mut()
     }
 
     /// Replaces the precompile provider.
@@ -977,7 +971,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn set_boxed_precompiles(&mut self, precompiles: Box<dyn PrecompileProvider<T> + 'a>) {
         self.assert_precompiles_mutable();
-        self.precompiles = precompiles;
+        self.precompiles = Arc::new(precompiles);
     }
 
     /// Takes the precompile provider, leaving an empty provider in its place.
@@ -988,7 +982,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     pub fn take_precompiles(&mut self) -> Box<dyn PrecompileProvider<T> + 'a> {
         self.assert_precompiles_mutable();
         core::mem::replace(
-            &mut self.precompiles,
+            Arc::get_mut(&mut self.precompiles).expect("precompile provider is in use"),
             boxed_precompile_provider(precompile::NoPrecompiles::default()),
         )
     }
@@ -1009,12 +1003,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         'a: 'static,
     {
         self.assert_precompiles_downcast_mutable();
-        self.precompiles.as_mut().downcast_mut()
+        Arc::get_mut(&mut self.precompiles)
+            .expect("precompile provider is in use")
+            .as_mut()
+            .downcast_mut()
     }
 
     /// Returns the active execution inspector.
     ///
-    /// A borrowed inspector installed by [`Self::transact_with_inspector`] is not returned.
+    /// A borrowed inspector installed by [`Self::transact_with_inspector`] and an owned inspector
+    /// currently executing a hook or frame are not returned.
     #[inline]
     pub fn inspector(&self) -> Option<&(dyn Inspector<T> + 'a)> {
         match &self.inspector {
@@ -1035,24 +1033,25 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         }
     }
 
-    /// Returns the inspector that hooks run on, which is none while a hook holds it.
+    /// Returns a raw pointer to the inspector that hooks run on, which is none while a hook holds
+    /// it.
     #[inline]
-    fn active_inspector(&mut self) -> Option<&mut (dyn Inspector<T> + 'a)> {
+    fn active_inspector_ptr(&mut self) -> Option<NonNull<dyn Inspector<T> + 'a>> {
         if self.inspector_hook_running {
             return None;
         }
-        self.inspector.as_mut().map(InspectorSlot::as_dyn_mut)
+        self.inspector.as_mut().map(InspectorSlot::as_non_null)
     }
 
     #[inline]
     fn inspect_log(&mut self, log: &Log) {
-        let guard = self.enter_execution();
-        if let Some(inspector) = guard.evm.active_inspector() {
-            // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
-            // replacement while the hook is running.
-            let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+        let inspector_scope = OwnedInspectorGuard::enter(self);
+        let guard = inspector_scope.evm.enter_execution();
+        if let Some(mut inspector) = guard.evm.active_inspector_ptr() {
             guard.evm.inspector_hook_running = true;
-            inspector.log(log, guard.evm);
+            // SAFETY: `inspector_scope` (or `ScopedInspector`) keeps the inspector alive for this
+            // hook, and `inspector_hook_running` blocks reentrant access to it.
+            unsafe { inspector.as_mut() }.log(log, guard.evm);
             guard.evm.inspector_hook_running = false;
         }
     }
@@ -1305,11 +1304,78 @@ impl<'a, T: EvmTypesHost> InspectorSlot<'a, T> {
     fn as_dyn_mut(&mut self) -> &mut (dyn Inspector<T> + 'a) {
         match self {
             Self::Owned(inspector) => &mut **inspector,
-            // SAFETY: A borrowed pointer is only installed by `ScopedInspector`, which holds the
-            // inspector's `&mut` borrow and removes the pointer before that borrow ends, or
-            // aborts if the EVM holding it was moved away, so the pointee is live and not
-            // otherwise borrowed for as long as the slot holds it.
+            // SAFETY: A borrowed pointer is only installed by `ScopedInspector` or
+            // `OwnedInspectorGuard`, which keeps the inspector live and removes the pointer before
+            // that borrow ends, or aborts if the EVM holding it was moved away, so the pointee is
+            // live and not otherwise borrowed for as long as the slot holds it.
             Self::Borrowed(inspector) => unsafe { inspector.as_mut() },
+        }
+    }
+
+    #[inline]
+    fn as_non_null(&mut self) -> NonNull<dyn Inspector<T> + 'a> {
+        match self {
+            Self::Owned(inspector) => NonNull::from(&mut **inspector),
+            // SAFETY: Only the object lifetime bound is restored to `'a`; the pointee is kept live
+            // by `ScopedInspector` or `OwnedInspectorGuard` for the duration of the slot.
+            Self::Borrowed(inspector) => unsafe {
+                core::mem::transmute::<NonNull<dyn Inspector<T>>, NonNull<dyn Inspector<T> + 'a>>(
+                    *inspector,
+                )
+            },
+        }
+    }
+}
+
+/// Temporarily moves an owned inspector out of an [`Evm`] onto the stack and installs it as a
+/// [`InspectorSlot::Borrowed`] pointer for the duration of a hook or frame run.
+///
+/// While active, replacing and dropping the EVM via [`core::mem::replace`] cannot free the running
+/// inspector out from under its `&mut self` reference, and [`Evm::inspector`] returns `None` so it
+/// cannot alias that reference. If the EVM was moved away before this guard drops, [`Drop`] aborts
+/// so the moved EVM cannot retain a dangling borrowed pointer.
+struct OwnedInspectorGuard<'guard, 'a, T: EvmTypesHost> {
+    evm: &'guard mut Evm<'a, T>,
+    owned: Option<Box<dyn Inspector<T> + 'a>>,
+    ptr: Option<NonNull<dyn Inspector<T>>>,
+}
+
+impl<'guard, 'a, T: EvmTypesHost> OwnedInspectorGuard<'guard, 'a, T> {
+    #[inline]
+    fn enter(evm: &'guard mut Evm<'a, T>) -> Self {
+        if matches!(evm.inspector, Some(InspectorSlot::Owned(_))) {
+            let Some(InspectorSlot::Owned(mut owned)) = evm.inspector.take() else {
+                unreachable!("matched owned inspector slot");
+            };
+            // SAFETY: Only the object lifetime bound is erased. `owned` stays on the heap at a
+            // stable address until `Drop`, which restores it or aborts if the EVM was moved away.
+            let ptr = unsafe {
+                core::mem::transmute::<NonNull<dyn Inspector<T> + '_>, NonNull<dyn Inspector<T>>>(
+                    NonNull::from(&mut *owned),
+                )
+            };
+            evm.inspector = Some(InspectorSlot::Borrowed(ptr));
+            Self { evm, owned: Some(owned), ptr: Some(ptr) }
+        } else {
+            Self { evm, owned: None, ptr: None }
+        }
+    }
+}
+
+impl<T: EvmTypesHost> Drop for OwnedInspectorGuard<'_, '_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let (Some(owned), Some(ptr)) = (self.owned.take(), self.ptr) {
+            let installed = matches!(
+                self.evm.inspector,
+                Some(InspectorSlot::Borrowed(installed))
+                    if installed.cast::<()>() == ptr.cast::<()>()
+            );
+            if !installed {
+                core::mem::forget(owned);
+                moved_owned_inspector();
+            }
+            self.evm.inspector = Some(InspectorSlot::Owned(owned));
         }
     }
 }
@@ -1377,6 +1443,18 @@ impl<T: EvmTypesHost> Drop for ScopedInspector<'_, '_, T> {
 fn moved_borrowed_inspector() -> ! {
     const MESSAGE: &str =
         "an EVM holding a borrowed inspector was moved out of `Evm::transact_with_inspector`";
+    // A panic while another one unwinds aborts, also without `std`.
+    let _abort = core::mem::DropGuard::new((), |()| panic!("{MESSAGE}"));
+    panic!("{MESSAGE}");
+}
+
+/// Aborts the process: an EVM holding an active owned inspector was moved out of an inspector hook
+/// or frame, and the moved EVM still points at that inspector, which is about to be released. A
+/// panic would not do, since the moved EVM can outlive a caught unwind.
+#[cold]
+#[inline(never)]
+fn moved_owned_inspector() -> ! {
+    const MESSAGE: &str = "an EVM holding an active inspector was moved out of an inspector hook";
     // A panic while another one unwinds aborts, also without `std`.
     let _abort = core::mem::DropGuard::new((), |()| panic!("{MESSAGE}"));
     panic!("{MESSAGE}");
@@ -1745,16 +1823,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         message: &'frame mut Message<T>,
         halted: Option<MessageResult<T>>,
     ) -> Result<MessageResult<T>, ExecutionError> {
-        let guard = self.enter_execution();
-        let Some(inspector) = guard.evm.active_inspector() else {
+        let inspector_scope = OwnedInspectorGuard::enter(self);
+        let guard = inspector_scope.evm.enter_execution();
+        let Some(mut inspector) = guard.evm.active_inspector_ptr() else {
             return match halted {
                 Some(result) => Ok(result),
                 None => guard.evm.execute_message_impl(message),
             };
         };
-        // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
-        // replacement while the hooks are running.
-        let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
         // Set before the frame is prepared with the host, and cleared only while the message
         // executes, so that no write to the host comes between a hook and the frame it gets.
         guard.evm.inspector_hook_running = true;
@@ -1793,10 +1869,15 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // SAFETY: The frame outlives the hook invocations below.
         let frame = unsafe { trustme::decouple_lt_mut(frame) };
 
-        let inspected = if is_create {
-            inspector.create(frame, message)
-        } else {
-            inspector.call(frame, message)
+        let inspected = {
+            // SAFETY: `inspector_scope` (or `ScopedInspector`) keeps the inspector alive for this
+            // hook, and `inspector_hook_running` blocks reentrant access to it.
+            let inspector = unsafe { inspector.as_mut() };
+            if is_create {
+                inspector.create(frame, message)
+            } else {
+                inspector.call(frame, message)
+            }
         };
 
         let mut result = if let Some(error) = frame.take_error() {
@@ -1813,6 +1894,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         };
 
         if let Ok(result) = &mut result {
+            // SAFETY: `inspector_scope` (or `ScopedInspector`) keeps the inspector alive for this
+            // hook, and `inspector_hook_running` blocks reentrant access to it.
+            let inspector = unsafe { inspector.as_mut() };
             if is_create {
                 inspector.create_end(frame, message, result);
             } else {
@@ -2242,7 +2326,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         if self.runner_supported.is_none() {
             self.refresh_runner_support();
         }
-        let mut guard = self.enter_execution();
+        let inspector_scope = OwnedInspectorGuard::enter(self);
+        let mut guard = inspector_scope.evm.enter_execution();
         let mut interp: Box<Interpreter<'frame, 'a, T>> = guard.evm.interpreter_pool.pop(message);
         let interp_ref = interp.as_mut();
         if let Some((range, frame)) = message.input.borrowed_range() {
@@ -2263,7 +2348,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         // A hook can catch a panic of a message it sent, which must not leave this frame current.
         guard.frame_on_exit = Some(FrameOnExit { entered, previous: prev_frame });
         // Messages sent from the initialize hook must see the refunds of every frame below them.
-        if guard.evm.active_inspector().is_some() {
+        if guard.evm.active_inspector_ptr().is_some() {
             let enclosing_refund = guard.evm.enclosing_refund;
             guard.refund_on_exit = Some(enclosing_refund);
             if let Some(parent) = prev_frame {
@@ -2273,11 +2358,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             }
         }
         guard.evm.inspect_initialize_interp(interp_ref);
-        let inspector = guard.evm.active_inspector().map(|inspector| {
-            // SAFETY: The inspector is stored in `self` and remains alive for the duration of the
-            // interpreter run.
-            unsafe { trustme::decouple_lt_mut(inspector) }
-        });
+        let inspector = guard.evm.active_inspector_ptr();
         let runner = guard
             .evm
             .interpreter_runner
@@ -2285,7 +2366,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             .filter(|_| guard.evm.runner_supported == Some(true))
             .cloned();
         let stop = if let Some(inspector) = inspector {
-            interp_ref.run_inspect(guard.evm, inspector)
+            // SAFETY: `inspector_scope` (or `ScopedInspector`) keeps the inspector alive for this
+            // frame run, and every hook invocation runs under `inspector_hook_running`.
+            unsafe { interp_ref.run_inspect_ptr(guard.evm, inspector) }
         } else if let Some(runner) = runner
             && let Some(stop) = runner.run(interp_ref, guard.evm)
         {
@@ -2293,24 +2376,26 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         } else {
             interp_ref.run(guard.evm)
         };
-        // The guard makes the caller's frame current again.
+        // The guard makes the caller's frame current again before `inspector_scope` drops.
         drop(guard);
+        drop(inspector_scope);
         self.interpreter_pool.push(interp);
         stop
     }
 
     fn inspect_initialize_interp(&mut self, interp: &mut Interpreter<'_, 'a, T>) {
-        if let Some(inspector) = self.active_inspector() {
-            // SAFETY: The inspector is stored in `self` and remains alive for the duration of the
-            // hook.
-            let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+        let inspector_scope = OwnedInspectorGuard::enter(self);
+        let guard = inspector_scope.evm.enter_execution();
+        if let Some(mut inspector) = guard.evm.active_inspector_ptr() {
             // Set before the frame is prepared with the host, as in `execute_message_inspected`.
-            self.inspector_hook_running = true;
+            guard.evm.inspector_hook_running = true;
             // The host and spec are normally wired up by the interpreter run; set them up early so
             // that the hook can access them.
-            interp.prepare_run(self);
-            inspector.initialize_interp(interp);
-            self.inspector_hook_running = false;
+            interp.prepare_run(guard.evm);
+            // SAFETY: `inspector_scope` (or `ScopedInspector`) keeps the inspector alive for this
+            // hook, and `inspector_hook_running` blocks reentrant access to it.
+            unsafe { inspector.as_mut() }.initialize_interp(interp);
+            guard.evm.inspector_hook_running = false;
         }
     }
 
@@ -4014,7 +4099,7 @@ mod tests {
         }
 
         fn execute(
-            &mut self,
+            &self,
             _evm: &mut Evm<'_, BaseEvmTypes>,
             _message: &Message<BaseEvmTypes>,
             _gas: &mut GasTracker,
@@ -4150,6 +4235,198 @@ mod tests {
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(output.status.signal(), Some(6), "expected an abort: {stderr}");
         }
+    }
+
+    /// Runs an owned heap-backed inspector whose `log` hook replaces and drops the host EVM, then
+    /// continues mutating `self` before returning so `OwnedInspectorGuard` aborts cleanly without
+    /// freeing `self` mid-hook.
+    fn drop_evm_inside_owned_inspector_log() {
+        struct DroppingInspector(Vec<u8>);
+
+        impl Inspector<BaseEvmTypes> for DroppingInspector {
+            fn log(&mut self, _log: &Log, host: &mut Evm<'_, BaseEvmTypes>) {
+                let old = core::mem::replace(host, lifecycle_evm());
+                drop(old);
+                self.0.push(self.0[0].wrapping_add(1));
+                assert_eq!(self.0.last(), Some(&2));
+            }
+        }
+
+        let mut evm = lifecycle_evm();
+        evm.set_inspector(DroppingInspector(vec![1; 64]));
+        evm.log(Log::new_unchecked(LIFECYCLE_ACCOUNT, vec![], Bytes::new()));
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    #[cfg_attr(miri, ignore = "spawns a process")]
+    fn dropping_evm_inside_owned_inspector_log_aborts_without_uaf() {
+        const CHILD: &str = "EVM2_TEST_DROP_EVM_INSIDE_OWNED_INSPECTOR_LOG";
+        if std::env::var_os(CHILD).is_some() {
+            drop_evm_inside_owned_inspector_log();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "evm::tests::dropping_evm_inside_owned_inspector_log_aborts_without_uaf",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = std::string::String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "the moved EVM was not caught: {stderr}");
+        assert!(
+            stderr
+                .contains("an EVM holding an active inspector was moved out of an inspector hook"),
+            "{stderr}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(output.status.signal(), Some(6), "expected an abort: {stderr}");
+        }
+    }
+
+    #[test]
+    fn precompile_dropping_replaced_evm_keeps_provider_alive() {
+        struct DroppingPrecompile(Vec<u8>);
+
+        impl PrecompileProvider<BaseEvmTypes> for DroppingPrecompile {
+            fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
+                Vec::new()
+            }
+
+            fn contains(&self, address: &Address) -> bool {
+                *address == TEST_PRECOMPILE
+            }
+
+            fn move_precompiles(
+                &mut self,
+                moves: &[(Address, Address)],
+            ) -> Result<(), crate::precompiles::MovePrecompileError> {
+                <crate::evm::precompile::NoPrecompiles as PrecompileProvider<BaseEvmTypes>>::move_precompiles(
+                    &mut Default::default(),
+                    moves,
+                )
+            }
+
+            fn execute(
+                &self,
+                evm: &mut Evm<'_, BaseEvmTypes>,
+                message: &Message<BaseEvmTypes>,
+                _gas: &mut GasTracker,
+            ) -> Option<Result<PrecompileOutput, PrecompileError>> {
+                if message.call_target != TEST_PRECOMPILE {
+                    return None;
+                }
+                let old = core::mem::replace(evm, lifecycle_evm());
+                drop(old);
+                Some(Ok(PrecompileOutput::new(Bytes::copy_from_slice(&self.0))))
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            DroppingPrecompile(vec![0xab; 64]),
+        );
+        let message = precompile_message(TEST_PRECOMPILE);
+
+        let output = evm
+            .execute_precompile(&message, &mut GasTracker::new(30_000))
+            .expect("precompile succeeds");
+
+        assert_eq!(output.bytes(), &[0xab; 64]);
+    }
+
+    #[test]
+    fn precompile_reentrant_host_execute_call_hits_inner_precompile() {
+        let precompiles = precompiles_with([
+            test_precompile(TEST_PRECOMPILE, |evm, message, gas| {
+                assert!(evm.precompiles().contains(&INNER_TEST_PRECOMPILE));
+                let mut inner = MessageExt {
+                    kind: MessageKind::Call,
+                    depth: message.depth + 1,
+                    gas_limit: gas.remaining(),
+                    destination: INNER_TEST_PRECOMPILE,
+                    call_target: INNER_TEST_PRECOMPILE,
+                    caller: message.destination,
+                    ..MessageExt::default()
+                };
+                let result = Host::execute_call(evm, gas, &mut inner).expect("nested call runs");
+                Ok(PrecompileOutput::new(result.output))
+            }),
+            test_precompile(INNER_TEST_PRECOMPILE, |_, _, _| {
+                Ok(PrecompileOutput::new(Bytes::from_static(b"nested")))
+            }),
+        ]);
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            precompiles,
+        );
+        let mut message = precompile_message(TEST_PRECOMPILE);
+
+        let result = Host::execute_message(&mut evm, &mut message).expect("call succeeds");
+
+        assert!(result.is_success());
+        assert_eq!(result.output.as_ref(), b"nested");
+    }
+
+    #[test]
+    fn owned_inspector_is_hidden_during_hooks_and_restored_after() {
+        #[derive(Default)]
+        struct ProbingInspector {
+            saw_in_call: bool,
+            saw_in_init: bool,
+            saw_in_log: bool,
+        }
+
+        impl Inspector<BaseEvmTypes> for ProbingInspector {
+            fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                self.saw_in_init = interp.host().inspector().is_some();
+            }
+
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                _message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.saw_in_call = interp.host().inspector().is_some();
+                None
+            }
+
+            fn log(&mut self, _log: &Log, host: &mut Evm<'_, BaseEvmTypes>) {
+                self.saw_in_log = host.inspector().is_some();
+            }
+        }
+
+        let mut evm = lifecycle_evm();
+        evm.set_inspector(ProbingInspector::default());
+        let mut message = MessageExt {
+            gas_limit: 100_000,
+            code: legacy_bytecode([op::PUSH0, op::PUSH0, op::LOG0, op::STOP]),
+            ..Default::default()
+        };
+
+        let result = Host::execute_message(&mut evm, &mut message).expect("message succeeds");
+        assert!(result.is_success());
+
+        let inspector = evm
+            .inspector()
+            .expect("owned inspector restored")
+            .downcast_ref::<ProbingInspector>()
+            .expect("probing inspector type");
+        assert!(!inspector.saw_in_call);
+        assert!(!inspector.saw_in_init);
+        assert!(!inspector.saw_in_log);
     }
 
     #[test]

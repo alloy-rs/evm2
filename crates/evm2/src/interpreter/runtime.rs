@@ -558,13 +558,29 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         host: &mut T::Host<'host>,
         inspector: &mut (dyn Inspector<T> + 'host),
     ) -> Result<InstrStop, ExecutionError> {
+        // SAFETY: `inspector` is exclusively borrowed for the duration of this call.
+        unsafe { self.run_inspect_ptr(host, NonNull::from(inspector)) }
+    }
+
+    /// Runs the interpreter until it stops with a raw execution inspector pointer.
+    ///
+    /// # Safety
+    ///
+    /// `inspector` must point to a valid, live inspector for the duration of this run, and no
+    /// other live reference to it may alias any hook invocation made by the interpreter.
+    #[inline]
+    pub(crate) unsafe fn run_inspect_ptr(
+        &mut self,
+        host: &mut T::Host<'host>,
+        inspector: NonNull<dyn Inspector<T> + 'host>,
+    ) -> Result<InstrStop, ExecutionError> {
         let this: *mut Self = self;
         // Clears the host's hook mark of a hook that unwinds out of the run. A hook that returns
         // clears it itself.
         // SAFETY: The run's borrow of the frame ends before the guard runs.
         let _return = DropGuard::new(this, |this| unsafe { (*this).return_lent_host() });
         // SAFETY: `this` comes from `self`, which outlives this call.
-        unsafe { (*this).run_inner(host, Some(NonNull::from(inspector))) }
+        unsafe { (*this).run_inner(host, Some(inspector)) }
     }
 
     /// Prepares this interpreter for external execution.
