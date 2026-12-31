@@ -1,18 +1,51 @@
 //! Runtime statistics.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+/// A counter that threads on several cores increment without moving one cache line between them.
+#[derive(Debug, Default)]
+pub(crate) struct Counter([Stripe; Self::STRIPES]);
+
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct Stripe(AtomicU64);
+
+impl Counter {
+    const STRIPES: usize = 16;
+
+    /// Adds `n`, on the stripe of the calling thread.
+    #[inline]
+    pub(crate) fn fetch_add(&self, n: u64, order: Ordering) {
+        thread_local! {
+            static STRIPE: Cell<usize> = const { Cell::new(usize::MAX) };
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let stripe = STRIPE.with(|stripe| {
+            if stripe.get() == usize::MAX {
+                stripe.set(NEXT.fetch_add(1, Ordering::Relaxed) % Self::STRIPES);
+            }
+            stripe.get()
+        });
+        self.0[stripe].0.fetch_add(n, order);
+    }
+
+    /// Returns the sum of the stripes.
+    pub(crate) fn load(&self, order: Ordering) -> u64 {
+        self.0.iter().map(|stripe| stripe.0.load(order)).sum()
+    }
+}
 
 /// Atomic counters for runtime observability.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeStats {
-    /// Total lookups that returned a compiled function.
-    pub(crate) lookup_hits: AtomicU64,
-    /// Total lookups that returned interpret (not ready).
-    pub(crate) lookup_misses: AtomicU64,
-    /// Total lookup events dropped due to event-queue overflow.
-    pub(crate) events_dropped: AtomicU64,
-    /// Total frames that fell back to the interpreter although the runtime is enabled.
-    pub(crate) interpreter_fallbacks: AtomicU64,
+    /// Total frames that ran compiled code.
+    pub(crate) compiled_runs: Counter,
+    /// Total frames that fell back to the interpreter although compiled code applied to them.
+    pub(crate) interpreter_fallbacks: Counter,
     /// Total control commands dropped because the command channel was full.
     pub(crate) commands_dropped: AtomicU64,
     /// Total number of entries evicted (idle + budget).
@@ -47,32 +80,31 @@ pub(crate) struct RuntimeStats {
     pub(crate) jit_helper_resume_failures: AtomicU64,
     /// Total compilation results discarded because the resident cache was cleared.
     pub(crate) compilations_discarded: AtomicU64,
+    /// Total wall-clock time spent compiling, in nanoseconds.
+    pub(crate) compile_nanos: AtomicU64,
 }
 
 /// Gauge values sampled at snapshot time.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuntimeStatsGauges {
     pub(crate) resident_entries: u64,
-    pub(crate) events_queued: u64,
     pub(crate) command_queue_len: u64,
 }
 
 /// A point-in-time snapshot of runtime stats.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeStatsSnapshot {
-    /// Total lookups that returned a compiled function.
-    pub lookup_hits: u64,
-    /// Total lookups that returned interpret (not ready).
-    pub lookup_misses: u64,
-    /// Total lookup events dropped due to event-queue overflow.
-    pub events_dropped: u64,
-    /// Total frames that fell back to the interpreter although the runtime is enabled.
+    /// Total frames that ran compiled code, counted by the runners.
+    pub compiled_runs: u64,
+    /// Total frames that ran on the interpreter although compiled code applied to them: the
+    /// bytecode was hot enough and fit the length limit, and the runner had no compiled code to
+    /// run.
     ///
-    /// Counted in [`blocking`](super::RuntimeConfig::blocking) mode, where every lookup that does
-    /// not return a compiled function is a fallback: a failed or timed-out compilation, a full
-    /// pending-job cap, a saturated worker pool, a program evicted before use, or empty bytecode.
-    /// A failed compilation is also counted once in `compilations_failed`; this counter counts
-    /// every frame, including later frames of the same failed code.
+    /// A frame of bytecode that awaits its compilation counts, as does one whose compilation
+    /// failed, timed out, was dropped by the pending-job cap or a saturated worker pool, or whose
+    /// program was evicted before use. A failed compilation is also counted once in
+    /// `compilations_failed`; this counter counts every frame, including later frames of the same
+    /// failed code.
     ///
     /// Also counts frames whose gas exceeds `i64::MAX`, and hosts that the runtime rejects
     /// because their type, gas schedule, or opcode table differs from the compiled code's. A
@@ -87,8 +119,6 @@ pub struct RuntimeStatsSnapshot {
     pub commands_dropped: u64,
     /// Number of entries in the resident compiled map.
     pub resident_entries: u64,
-    /// Number of lookup events currently queued for the backend.
-    pub events_queued: u64,
     /// Number of pending control commands queued for the backend.
     pub command_queue_len: u64,
     /// Number of compilation jobs currently in flight (dispatched but not yet completed).
@@ -135,6 +165,10 @@ pub struct RuntimeStatsSnapshot {
     pub jit_helper_resume_failures: u64,
     /// Total compilation results discarded because the resident cache was cleared while they ran.
     pub compilations_discarded: u64,
+    /// Total wall-clock time spent compiling, successful or not, summed over the workers.
+    pub compile_time: Duration,
+    /// Whether a [`PauseGuard`](crate::runtime::PauseGuard) is alive.
+    pub paused: bool,
 }
 
 impl RuntimeStatsSnapshot {
@@ -161,13 +195,10 @@ impl RuntimeStats {
             dispatched.saturating_sub(succeeded.saturating_add(failed).saturating_add(discarded));
 
         RuntimeStatsSnapshot {
-            lookup_hits: self.lookup_hits.load(Ordering::Relaxed),
-            lookup_misses: self.lookup_misses.load(Ordering::Relaxed),
-            events_dropped: self.events_dropped.load(Ordering::Relaxed),
+            compiled_runs: self.compiled_runs.load(Ordering::Relaxed),
             interpreter_fallbacks: self.interpreter_fallbacks.load(Ordering::Relaxed),
             commands_dropped: self.commands_dropped.load(Ordering::Relaxed),
             resident_entries: gauges.resident_entries,
-            events_queued: gauges.events_queued,
             command_queue_len: gauges.command_queue_len,
             pending_jobs,
             jit_code_bytes,
@@ -190,6 +221,8 @@ impl RuntimeStats {
             jit_helper_resume_requests: self.jit_helper_resume_requests.load(Ordering::Relaxed),
             jit_helper_resume_failures: self.jit_helper_resume_failures.load(Ordering::Relaxed),
             compilations_discarded: discarded,
+            compile_time: Duration::from_nanos(self.compile_nanos.load(Ordering::Relaxed)),
+            paused: false,
         }
     }
 }

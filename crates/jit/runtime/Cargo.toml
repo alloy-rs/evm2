@@ -30,7 +30,6 @@ evm2-jit-builtins = { workspace = true, features = ["ir"] }
 alloy-primitives = { workspace = true, features = ["std", "map-fxhash"] }
 
 crossbeam-channel.workspace = true
-crossbeam-queue.workspace = true
 dashmap = "6"
 derive_more = { version = "2", default-features = false, features = ["debug"] }
 eyre.workspace = true

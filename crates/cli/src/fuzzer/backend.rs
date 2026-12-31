@@ -22,11 +22,11 @@ use revm::{
 };
 
 #[cfg(feature = "jit")]
-use evm2::evm::TxResult;
+use evm2::{SpecId, evm::TxResult};
 #[cfg(feature = "jit")]
 use evm2_jit_runtime::{
     evm2_evm::JitInterpreterRunner,
-    runtime::{JitBackend as Runtime, RuntimeConfig, RuntimeTuning},
+    runtime::{JitBackend as Runtime, RuntimeConfig},
 };
 
 #[derive(Default)]
@@ -105,33 +105,54 @@ impl Evm2Backend {
     }
 }
 
+/// Runs cases on compiled code, with one runtime per spec: a runtime compiles for the gas schedule
+/// and opcode table of one spec and leaves frames of any other to the interpreter.
 #[cfg(feature = "jit")]
 struct JitBackend {
-    runtime: Runtime,
+    config: RuntimeConfig,
+    runtimes: Vec<(SpecId, Runtime)>,
+    spec: SpecId,
     executor: Evm2Backend,
 }
 
 #[cfg(feature = "jit")]
 impl JitBackend {
     fn new(config: RuntimeConfig) -> Result<Self, String> {
-        let runtime = Runtime::new(RuntimeConfig { enabled: true, blocking: true, ..config })
-            .map_err(|err| format!("cannot start evm2-jit: {err}"))?;
-        let executor = Evm2Backend {
-            runner: Some(JitInterpreterRunner::new(runtime.clone())),
-            ..Default::default()
-        };
-        Ok(Self { runtime, executor })
+        let spec = SpecId::default();
+        let runtime = Self::start(&config, spec)?;
+        let executor = Evm2Backend { runner: Some(runtime.runner()), ..Default::default() };
+        Ok(Self { config, runtimes: vec![(spec, runtime)], spec, executor })
+    }
+
+    fn start(config: &RuntimeConfig, spec: SpecId) -> Result<Runtime, String> {
+        Runtime::new::<BaseEvmTypes>(config.clone(), &BaseEvmConfigSelector::execution_config(spec))
+            .map_err(|err| format!("cannot start evm2-jit: {err}"))
     }
 
     fn run(&mut self, case: &EvmCase) -> Result<Outcome, Failure> {
-        let before = self.runtime.stats();
+        let index = match self.runtimes.iter().position(|(spec, _)| *spec == case.spec) {
+            Some(index) => index,
+            None => {
+                let runtime =
+                    Self::start(&self.config, case.spec).expect("evm2-jit started before");
+                self.runtimes.push((case.spec, runtime));
+                self.runtimes.len() - 1
+            }
+        };
+        let runtime = &self.runtimes[index].1;
+        if self.spec != case.spec {
+            self.spec = case.spec;
+            self.executor.evm = None;
+            self.executor.runner = Some(runtime.runner());
+        }
+        let before = runtime.stats();
         let outcome = self.executor.run(case);
-        let after = self.runtime.stats();
+        let after = runtime.stats();
         if after.interpreter_fallbacks != before.interpreter_fallbacks {
             return Err(Failure::Fallback);
         }
         // Invalid transactions and direct precompiles may never enter the runner.
-        if after.lookup_hits == before.lookup_hits {
+        if after.compiled_runs == before.compiled_runs {
             return Err(Failure::NoFrame);
         }
         Ok(outcome)
@@ -187,8 +208,8 @@ impl Backends {
                     JitBackend::new(RuntimeConfig {
                         // A collapsed OutOfGas would hide differences between exceptional stops.
                         single_error: false,
-                        tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
-                        ..Default::default()
+                        worker_count: 1,
+                        ..RuntimeConfig::eager()
                     })
                 })
                 .transpose()?,
@@ -380,9 +401,10 @@ mod tests {
                 .unwrap();
         let mut backends = Backends::new(&[Backend::Evm2]).unwrap();
         backends.jit = Some(
+            // The first frame asks for its compilation and runs on the interpreter.
             JitBackend::new(RuntimeConfig {
-                tuning: RuntimeTuning { jit_worker_count: 0, ..Default::default() },
-                ..Default::default()
+                compile_mode: evm2_jit_runtime::runtime::CompileMode::Background,
+                ..RuntimeConfig::eager()
             })
             .unwrap(),
         );
@@ -404,7 +426,8 @@ mod tests {
         // Force a real disagreement without relying on a compiler bug. Both normalized
         // receipts still describe a halt with the same gas charge.
         backends.jit = Some(
-            JitBackend::new(RuntimeConfig { single_error: true, ..Default::default() }).unwrap(),
+            JitBackend::new(RuntimeConfig { single_error: true, ..RuntimeConfig::eager() })
+                .unwrap(),
         );
         assert!(matches!(
             backends.compare(&case),
@@ -424,7 +447,7 @@ mod tests {
         assert_eq!(backends.interpreter.results[0].stop, InstrStop::StackUnderflow);
         let jit = backends.jit.unwrap();
         assert_eq!(jit.executor.results[0].stop, InstrStop::OutOfGas);
-        assert_eq!(jit.runtime.stats().interpreter_fallbacks, 0);
+        assert!(jit.runtimes.iter().all(|(_, runtime)| runtime.stats().interpreter_fallbacks == 0));
     }
 
     #[cfg(feature = "jit")]
