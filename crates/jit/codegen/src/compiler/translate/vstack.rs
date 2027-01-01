@@ -6,6 +6,15 @@
 
 use core::ops::Range;
 
+#[cfg(test)]
+use core::cell::Cell;
+
+#[cfg(test)]
+thread_local! {
+    /// Number of slots that the virtual stacks of this thread have visited in range walks.
+    static SLOT_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// State of a single virtual stack slot.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum VSlot<T> {
@@ -34,11 +43,16 @@ pub(super) struct VStack<T> {
     top_offset: i32,
     /// Slot states, indexed by `(offset - base_offset)`.
     slots: Vec<Option<VSlot<T>>>,
+    /// Lower bound of the virtual slots: no slot below this offset is [`VSlot::Virtual`].
+    ///
+    /// Walks that only look for virtual slots start here, so that a long section does not scan
+    /// its materialized slots again on every instruction.
+    virtual_start: i32,
 }
 
 impl<T> Default for VStack<T> {
     fn default() -> Self {
-        Self { base_offset: 0, top_offset: 0, slots: Vec::new() }
+        Self { base_offset: 0, top_offset: 0, slots: Vec::new(), virtual_start: 0 }
     }
 }
 
@@ -55,6 +69,7 @@ impl<T: Copy> VStack<T> {
         self.base_offset = 0;
         self.top_offset = 0;
         self.slots.clear();
+        self.virtual_start = 0;
         self.extend(-(inputs as i32), max_growth as i32);
     }
 
@@ -125,6 +140,9 @@ impl<T: Copy> VStack<T> {
     /// Sets the slot at the given section-relative offset.
     fn set_slot(&mut self, offset: i32, slot: VSlot<T>) {
         let idx = self.idx(offset);
+        if matches!(slot, VSlot::Virtual(_)) {
+            self.virtual_start = self.virtual_start.min(offset);
+        }
         self.slots[idx] = Some(slot);
     }
 
@@ -173,9 +191,13 @@ impl<T: Copy> VStack<T> {
     /// Offsets outside the tracked range are silently skipped (they are already materialized
     /// by the previous section or not yet live).
     pub(super) fn pending_stores(&self, range: Range<i32>) -> impl Iterator<Item = (i32, T)> + '_ {
-        range.filter_map(|off| match self.slots[self.slot_index(off)?].as_ref()? {
-            VSlot::Virtual(v) => Some((off, *v)),
-            VSlot::Materialized(_) => None,
+        (range.start.max(self.virtual_start)..range.end).filter_map(|off| {
+            #[cfg(test)]
+            SLOT_VISITS.set(SLOT_VISITS.get() + 1);
+            match self.slots[self.slot_index(off)?].as_ref()? {
+                VSlot::Virtual(v) => Some((off, *v)),
+                VSlot::Materialized(_) => None,
+            }
         })
     }
 
@@ -183,7 +205,8 @@ impl<T: Copy> VStack<T> {
     ///
     /// Offsets outside the tracked range are silently skipped.
     pub(super) fn mark_materialized_range(&mut self, range: Range<i32>) {
-        self.map_range(range, |_| VSlot::Materialized(None));
+        self.map_range(range.clone(), |_| VSlot::Materialized(None));
+        self.raise_virtual_start(range);
     }
 
     /// Marks all slots in the given range as materialized after their pending values have been
@@ -191,10 +214,12 @@ impl<T: Copy> VStack<T> {
     ///
     /// Offsets outside the tracked range are silently skipped.
     pub(super) fn mark_stored_range(&mut self, range: Range<i32>) {
-        self.map_range(range, |slot| match slot {
+        // Only virtual slots change.
+        self.map_range(range.start.max(self.virtual_start)..range.end, |slot| match slot {
             VSlot::Virtual(value) => VSlot::Materialized(Some(value)),
             slot => slot,
         });
+        self.raise_virtual_start(range);
     }
 
     /// Forgets the stored values of all slots from the given offset up, for when the physical
@@ -208,6 +233,8 @@ impl<T: Copy> VStack<T> {
 
     fn map_range(&mut self, range: Range<i32>, f: impl Fn(VSlot<T>) -> VSlot<T>) {
         for off in range {
+            #[cfg(test)]
+            SLOT_VISITS.set(SLOT_VISITS.get() + 1);
             if let Some(idx) = self.slot_index(off)
                 && let Some(slot) = &mut self.slots[idx]
             {
@@ -215,11 +242,23 @@ impl<T: Copy> VStack<T> {
             }
         }
     }
+
+    /// Records that no slot in the given range is virtual any more.
+    fn raise_virtual_start(&mut self, range: Range<i32>) {
+        if range.start <= self.virtual_start {
+            self.virtual_start = self.virtual_start.max(range.end);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "llvm")]
+    use crate::{EvmCompiler, tests::DEF_SPEC};
+    #[cfg(feature = "llvm")]
+    use evm2::interpreter::op;
 
     #[test]
     fn push_pop_basic() {
@@ -315,5 +354,23 @@ mod tests {
         vs.mark_materialized_range(0..3);
         let pending: Vec<_> = vs.pending_stores(0..3).collect();
         assert_eq!(pending.len(), 0);
+    }
+
+    // Relief must not walk the slots that it already stored again, or the translation of a
+    // long section takes quadratic time.
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn relief_is_linear_in_section_len() {
+        let visits = |opcode: u8, n: usize| {
+            let mut compiler = EvmCompiler::new_llvm(false).unwrap();
+            compiler.set_inspect_stack(true);
+            SLOT_VISITS.set(0);
+            compiler.translate("relief", &vec![opcode; n], DEF_SPEC).unwrap();
+            SLOT_VISITS.get()
+        };
+        for opcode in [op::PUSH0, op::POP] {
+            let (small, large) = (visits(opcode, 2048), visits(opcode, 4096));
+            assert!(large <= small * 22 / 10, "{opcode:#x}: {small} -> {large} slot visits");
+        }
     }
 }
