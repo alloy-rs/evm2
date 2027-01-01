@@ -224,6 +224,9 @@ pub(super) struct FunctionCx<'a, B: Backend> {
     value_offsets: Vec<(B::Value, B::Value, u64)>,
     /// Stores from [`relieve_vstack_pressure`](Self::relieve_vstack_pressure) that nothing has
     /// read yet, as `(offset, store, joins)`. Popping such a slot makes its store dead.
+    ///
+    /// Sorted by offset, with at most one store per slot, so that a long section does not scan
+    /// all of them on every instruction.
     relief_stores: Vec<(i32, B::Inst, u32)>,
     /// Number of join blocks built so far. A popped relief store's value is used instead of a
     /// reload only before the next join, so its live range stays short.
@@ -1393,14 +1396,10 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
     fn drop_top(&mut self, n: usize) {
         self.vstack.drop_top(n);
         let top = self.vstack.top_offset();
-        let bcx = &mut self.bcx;
-        self.relief_stores.retain(|&(off, store, _)| {
-            let live = off < top;
-            if !live {
-                bcx.remove_inst(store);
-            }
-            live
-        });
+        let live = self.relief_stores.partition_point(|&(off, ..)| off < top);
+        for (_, store, _) in self.relief_stores.drain(live..) {
+            self.bcx.remove_inst(store);
+        }
     }
 
     /// Removes the topmost element from the stack and returns it.
@@ -1737,7 +1736,8 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
                 self.observe_slots(off..off + 1);
                 let sp = self.sp_from_section(off as i64);
                 let store = self.bcx.store(value, sp);
-                self.relief_stores.push((off, store, self.joins));
+                let idx = self.relief_stores.partition_point(|&(o, ..)| o < off);
+                self.relief_stores.insert(idx, (off, store, self.joins));
             }
             self.vstack.mark_stored_range(range);
         }
@@ -1745,12 +1745,16 @@ impl<'a, B: Backend> FunctionCx<'a, B> {
 
     /// Returns whether the slot at `offset` holds a relief store made since the last join.
     fn is_recent_relief_store(&self, offset: i32) -> bool {
-        self.relief_stores.iter().any(|&(off, _, joins)| off == offset && joins == self.joins)
+        self.relief_stores
+            .binary_search_by_key(&offset, |&(off, ..)| off)
+            .is_ok_and(|idx| self.relief_stores[idx].2 == self.joins)
     }
 
     /// Keeps the relief stores to the given slots, which something may read.
     fn observe_slots(&mut self, range: Range<i32>) {
-        self.relief_stores.retain(|(off, ..)| !range.contains(off));
+        let start = self.relief_stores.partition_point(|&(off, ..)| off < range.start);
+        let end = self.relief_stores.partition_point(|&(off, ..)| off < range.end);
+        self.relief_stores.drain(start..end);
     }
 
     /// Materializes all virtual slots in the given section-relative offset range.
