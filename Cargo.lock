@@ -2739,6 +2739,7 @@ dependencies = [
  "evm2-jit-context",
  "evm2-jit-llvm",
  "evm2-jit-runtime",
+ "evm2-jit-synth",
 ]
 
 [[package]]
@@ -2780,6 +2781,7 @@ dependencies = [
  "evm2-jit-builtins",
  "evm2-jit-context",
  "evm2-jit-llvm",
+ "evm2-jit-synth",
  "indexmap 2.14.2",
  "oxc_index",
  "paste",
@@ -2830,6 +2832,7 @@ dependencies = [
  "evm2-jit-codegen",
  "evm2-jit-context",
  "evm2-jit-llvm",
+ "evm2-jit-synth",
  "evm2-macros",
  "eyre",
  "libc",
@@ -2841,6 +2844,15 @@ dependencies = [
  "tracing-subscriber",
  "wait-timeout",
  "wincode",
+]
+
+[[package]]
+name = "evm2-jit-synth"
+version = "1.0.0"
+dependencies = [
+ "evm2-jit-backend",
+ "libc",
+ "ruint",
 ]
 
 [[package]]

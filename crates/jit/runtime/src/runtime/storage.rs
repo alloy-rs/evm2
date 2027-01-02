@@ -44,8 +44,8 @@ pub struct ArtifactKey {
     pub opt_level: OptimizationLevel,
     /// The [`ABI_VERSION`](crate::ABI_VERSION) of the compiler that produced the artifact.
     pub abi_version: u32,
-    /// Digest of the compile-time configuration that changes generated code: the gas parameters
-    /// and compiler flags of the [`RuntimeConfig`].
+    /// Digest of the backend selection, gas parameters and compiler flags of the
+    /// [`RuntimeConfig`].
     pub config_hash: B256,
 }
 
@@ -67,13 +67,13 @@ impl ArtifactKey {
     }
 }
 
-/// Returns the digest of the [`RuntimeConfig`] fields that change generated code but are not part
-/// of the other [`ArtifactKey`] fields: the gas parameters (`None` selects the spec's base
-/// schedule, which the key's spec already identifies) and the compiler flags.
+/// Returns the digest of the requested backend, gas parameters and compiler flags.
+/// The artifact key separately records the backend that produced the artifact.
 ///
 /// The encoding is explicit, so the digest is stable across processes and builds.
 pub(crate) fn compile_config_hash(config: &RuntimeConfig) -> B256 {
     let mut bytes = vec![
+        config.backend as u8,
         config.debug_assertions as u8,
         config.single_error as u8,
         config.no_dedup as u8,
@@ -117,12 +117,15 @@ pub struct ArtifactManifest {
 
 /// Backend selection for compilation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum BackendSelection {
-    /// Automatically select the best available backend.
+    /// Prefer Synth for in-process JIT when available, and LLVM otherwise.
     #[default]
-    Auto,
+    Auto = 0,
     /// Use the LLVM backend.
-    Llvm,
+    Llvm = 1,
+    /// Use the in-process Synth JIT backend.
+    Synth = 2,
 }
 
 /// Trait for loading and storing compiled artifacts.

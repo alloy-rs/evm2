@@ -150,6 +150,36 @@ pub struct JitBackend {
     inner: Arc<BackendInner>,
 }
 
+fn synth_supported() -> bool {
+    #[cfg(feature = "synth")]
+    {
+        evm2_jit_synth::EvmSynthBackend::is_supported()
+    }
+    #[cfg(not(feature = "synth"))]
+    {
+        false
+    }
+}
+
+fn validate_backend(config: &RuntimeConfig, synth_supported: bool) -> eyre::Result<()> {
+    match config.backend {
+        BackendSelection::Synth => {
+            eyre::ensure!(cfg!(feature = "synth"), "Synth backend requires the synth feature");
+            eyre::ensure!(!config.aot, "Synth backend does not support AOT compilation");
+            eyre::ensure!(
+                config.jit_mode != JitMode::OutOfProcess,
+                "Synth backend does not support out-of-process compilation"
+            );
+            eyre::ensure!(synth_supported, "Synth backend is unsupported on this host");
+        }
+        BackendSelection::Llvm => {
+            eyre::ensure!(cfg!(feature = "llvm"), "LLVM backend requires the llvm feature");
+        }
+        BackendSelection::Auto => {}
+    }
+    Ok(())
+}
+
 impl JitBackend {
     /// Creates a disabled backend that performs no compilation and spawns no threads.
     ///
@@ -177,15 +207,17 @@ impl JitBackend {
             config.tuning.jit_hot_threshold = 0;
             config.tuning.jit_max_bytecode_len = 0;
         }
-        #[cfg(not(unix))]
-        if config.jit_mode == JitMode::OutOfProcess {
-            eyre::bail!("out-of-process JIT is only available on Unix");
-        }
+        validate_backend(&config, synth_supported())?;
         eyre::ensure!(!config.aot || config.store.is_some(), "AOT mode requires an artifact store");
         eyre::ensure!(
             !config.aot || config.jit_mode != JitMode::OutOfProcess,
             "AOT mode does not support out-of-process compilation"
         );
+        eyre::ensure!(!config.aot || cfg!(feature = "llvm"), "AOT mode requires the llvm feature");
+        #[cfg(not(all(feature = "llvm", unix)))]
+        if config.jit_mode == JitMode::OutOfProcess {
+            eyre::bail!("out-of-process JIT requires the llvm feature on Unix");
+        }
 
         eyre::ensure!(
             config.host.is_default() || (!config.aot && config.store.is_none()),

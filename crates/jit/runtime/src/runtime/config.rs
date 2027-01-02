@@ -1,6 +1,9 @@
 //! Runtime configuration.
 
-use crate::{CompileTimings, eyre, runtime::storage::ArtifactStore};
+use crate::{
+    CompileTimings, eyre,
+    runtime::storage::{ArtifactStore, BackendSelection},
+};
 use alloy_primitives::B256;
 use evm2::{
     BaseEvmTypes, EvmTypesHost, ExecutionConfig, OpcodeConfig, OpcodeView, SpecId,
@@ -102,11 +105,14 @@ pub struct RuntimeConfig {
 
     /// AOT mode: observed misses are promoted to AOT compilation instead of JIT.
     ///
-    /// Requires [`store`](Self::store) to be set, and is incompatible with
-    /// [`JitMode::OutOfProcess`].
+    /// Requires LLVM and an artifact [`store`](Self::store). Incompatible with
+    /// [`BackendSelection::Synth`] and [`JitMode::OutOfProcess`].
     ///
     /// Defaults to `false`.
     pub aot: bool,
+
+    /// JIT compiler to use. Defaults to [`BackendSelection::Auto`].
+    pub backend: BackendSelection,
 
     /// Where JIT compilation work runs.
     ///
@@ -200,6 +206,12 @@ impl FromStr for JitMode {
 }
 
 impl RuntimeConfig {
+    /// Selects the Synth backend for in-process JIT compilation.
+    pub const fn with_synth_backend(mut self) -> Self {
+        self.backend = BackendSelection::Synth;
+        self
+    }
+
     /// Applies runtime environment overrides.
     ///
     /// Recognized variables are `EVM2_JIT_MODE`, `EVM2_JIT_HELPER_PATH`,
@@ -236,6 +248,7 @@ impl Default for RuntimeConfig {
             gas_params: None,
             host: HostConfig::for_types::<BaseEvmTypes>(),
             aot: false,
+            backend: BackendSelection::Auto,
             jit_mode: JitMode::default(),
             jit_helper_path: None,
             blocking: false,

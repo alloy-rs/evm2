@@ -1,7 +1,7 @@
 //! Background JIT and AOT compilation workers.
 //!
-//! Each worker thread owns a long-lived `EvmCompiler` instance tied to its
-//! thread-local LLVM context.
+//! LLVM workers reuse a compiler tied to their thread-local context.
+//! Synth creates a fresh compiler for each job.
 //!
 //! With ORCv2, JIT code lifetime is managed per-module via `ResourceTracker`s.
 //! Each successful JIT compilation extracts the committed module's tracker and
@@ -14,14 +14,12 @@ use crate::{
     runtime::{
         config::{CompilationKind, RuntimeConfig},
         stats::RuntimeStats,
-        storage::RuntimeCacheKey,
+        storage::{BackendSelection, RuntimeCacheKey},
     },
 };
 use alloy_primitives::Bytes;
 use crossbeam_channel as chan;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-#[cfg(feature = "llvm")]
-use std::{cell::RefCell, time::Instant};
 use std::{
     sync::{
         Arc,
@@ -37,6 +35,8 @@ use crate::{
     llvm::{JitDylibGuard, orc::ResourceTracker},
     runtime::config::JitMode,
 };
+#[cfg(feature = "llvm")]
+use std::{cell::RefCell, time::Instant};
 
 #[cfg(all(feature = "llvm", unix))]
 type OutOfProcessHelper = Option<Arc<super::out_of_process::HelperProcess>>;
@@ -174,13 +174,32 @@ pub(crate) struct JitCodeBacking {
     tracker: Option<ResourceTracker>,
     /// Keeps the owning JITDylib alive. Dropped after `tracker`.
     #[cfg(feature = "llvm")]
-    _jd_guard: Arc<JitDylibGuard>,
+    _jd_guard: Option<Arc<JitDylibGuard>>,
+    /// Owns W^X executable memory for `evm2-jit-synth` compiled functions.
+    #[cfg(feature = "synth")]
+    _synth: Option<evm2_jit_synth::jit_mem::JitAllocation>,
 }
 
 impl JitCodeBacking {
     #[cfg(feature = "llvm")]
     pub(crate) const fn new(tracker: ResourceTracker, jd_guard: Arc<JitDylibGuard>) -> Self {
-        Self { tracker: Some(tracker), _jd_guard: jd_guard }
+        Self {
+            tracker: Some(tracker),
+            _jd_guard: Some(jd_guard),
+            #[cfg(feature = "synth")]
+            _synth: None,
+        }
+    }
+
+    #[cfg(feature = "synth")]
+    pub(crate) const fn new_synth(alloc: evm2_jit_synth::jit_mem::JitAllocation) -> Self {
+        Self {
+            #[cfg(feature = "llvm")]
+            tracker: None,
+            #[cfg(feature = "llvm")]
+            _jd_guard: None,
+            _synth: Some(alloc),
+        }
     }
 }
 
@@ -405,21 +424,65 @@ fn clear_thread_local_compilers() {
 #[cfg(not(feature = "llvm"))]
 fn clear_thread_local_compilers() {}
 
-#[cfg(feature = "llvm")]
+impl CompileJob {
+    fn failed(self, message: &str) -> WorkerResult {
+        WorkerResult {
+            key: self.key,
+            outcome: Err(message.into()),
+            kind: self.kind,
+            sync_notifier: self.sync_notifier,
+            generation: self.generation,
+            compile_duration: Duration::ZERO,
+            timings: CompileTimings::default(),
+            transient: false,
+        }
+    }
+
+    #[cfg(any(feature = "llvm", feature = "synth"))]
+    fn dump_dir(&self, config: &RuntimeConfig) -> Option<std::path::PathBuf> {
+        let base = config.dump_dir.as_ref()?;
+        Some(base.join(format!("{:?}", self.key.spec_id)).join(self.key.code_hash.to_string()))
+    }
+}
+
+const fn jit_backend(selection: BackendSelection, synth_supported: bool) -> BackendSelection {
+    match selection {
+        BackendSelection::Auto if synth_supported => BackendSelection::Synth,
+        BackendSelection::Auto => BackendSelection::Llvm,
+        explicit => explicit,
+    }
+}
+
 fn compile_job(
     job: CompileJob,
     config: &RuntimeConfig,
-    out_of_process_helper: OutOfProcessHelper,
+    helper: OutOfProcessHelper,
 ) -> WorkerResult {
     trace!(?job, "received job");
+    #[cfg(not(feature = "llvm"))]
+    let _ = helper;
+
     match job.kind {
+        #[cfg(feature = "llvm")]
         CompilationKind::Jit if config.jit_mode == JitMode::OutOfProcess => {
-            compile_out_of_process_job(job, config, out_of_process_helper)
+            compile_out_of_process_job(job, config, helper)
         }
-        CompilationKind::Jit => JIT_COMPILER
-            .with_borrow_mut(|state| compile_with_state(job, config, CompilerTarget::Jit, state)),
-        CompilationKind::Aot => AOT_COMPILER
+        CompilationKind::Jit => match jit_backend(config.backend, super::synth_supported()) {
+            #[cfg(feature = "synth")]
+            BackendSelection::Synth => compile_synth_job(job, config),
+            #[cfg(not(feature = "synth"))]
+            BackendSelection::Synth => job.failed("Synth backend requires the synth feature"),
+            #[cfg(feature = "llvm")]
+            _ => JIT_COMPILER.with_borrow_mut(|state| {
+                compile_with_state(job, config, CompilerTarget::Jit, state)
+            }),
+            #[cfg(not(feature = "llvm"))]
+            _ => job.failed("no matching JIT backend enabled (enable llvm or synth)"),
+        },
+        #[cfg(feature = "llvm")]
+        CompilationKind::Aot if config.backend != BackendSelection::Synth => AOT_COMPILER
             .with_borrow_mut(|state| compile_with_state(job, config, CompilerTarget::Aot, state)),
+        CompilationKind::Aot => job.failed("AOT compilation requires the LLVM backend"),
     }
 }
 
@@ -439,16 +502,7 @@ fn compile_out_of_process_job(
     _config: &RuntimeConfig,
     _helper: OutOfProcessHelper,
 ) -> WorkerResult {
-    WorkerResult {
-        key: job.key,
-        outcome: Err("out-of-process JIT is only available on Unix".into()),
-        kind: job.kind,
-        sync_notifier: job.sync_notifier,
-        generation: job.generation,
-        compile_duration: Duration::ZERO,
-        timings: CompileTimings::default(),
-        transient: false,
-    }
+    job.failed("out-of-process JIT is only available on Unix")
 }
 
 #[cfg(feature = "llvm")]
@@ -552,10 +606,8 @@ fn compile_with_state_inner(
     let compiler = &mut state.compiler;
 
     if job.kind == CompilationKind::Jit
-        && let Some(base) = &config.dump_dir
+        && let Some(dir) = job.dump_dir(config)
     {
-        let dir =
-            base.join(format!("{:?}", job.key.spec_id)).join(format!("{}", job.key.code_hash));
         compiler.set_dump_to(Some(dir));
     }
     compiler.set_opt_level(job.opt_level);
@@ -793,31 +845,83 @@ fn compile_aot_artifact(
     }))
 }
 
-#[cfg(not(feature = "llvm"))]
-fn compile_job(
-    job: CompileJob,
-    _config: &RuntimeConfig,
-    _helper: OutOfProcessHelper,
-) -> WorkerResult {
-    let CompileJob {
-        kind,
-        key,
-        bytecode: _,
-        symbol_name: _,
-        opt_level: _,
-        sync_notifier,
-        generation,
-    } = job;
-
-    WorkerResult {
-        key,
-        outcome: Err("LLVM backend not available".into()),
-        kind,
-        sync_notifier,
-        generation,
-        compile_duration: Duration::ZERO,
-        timings: CompileTimings::default(),
-        transient: false,
+#[cfg(feature = "synth")]
+fn compile_synth_job(mut job: CompileJob, config: &RuntimeConfig) -> WorkerResult {
+    let (key, kind, generation) = (job.key, job.kind, job.generation);
+    let sync_notifier = std::mem::replace(&mut job.sync_notifier, SyncNotifier::none());
+    let t0 = std::time::Instant::now();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut backend = evm2_jit_synth::EvmSynthBackend::new(false).map_err(|e| e.to_string())?;
+        backend.set_dse(!config.no_dse);
+        let mut compiler = crate::EvmCompiler::new(backend);
+        if let Some(dir) = job.dump_dir(config) {
+            compiler.set_dump_to(Some(dir));
+        }
+        compiler.set_opt_level(job.opt_level);
+        compiler.set_debug_assertions(config.debug_assertions);
+        compiler.set_single_error(config.single_error);
+        compiler.set_dedup(!config.no_dedup);
+        compiler.set_dse(!config.no_dse);
+        if let Some(gas_params) = &config.gas_params {
+            compiler.set_gas_params(*gas_params);
+        }
+        if let Some(resolver) = config.host.resolver {
+            // SAFETY: HostConfig construction establishes the resolver and layout contract.
+            unsafe { compiler.set_host(config.host.layout, resolver) };
+        } else {
+            // SAFETY: HostConfig construction establishes the layout contract.
+            unsafe { compiler.set_layout(config.host.layout) };
+            if let Some(suffix) = config.host.symbol_suffix {
+                compiler.set_builtin_symbol_suffix(suffix);
+            }
+        }
+        if let Some(opcodes) = &config.host.opcodes {
+            compiler.set_opcode_view((*opcodes.view).clone());
+        }
+        let id = compiler
+            .translate(&job.symbol_name, &job.bytecode, key.spec_id)
+            .map_err(|e| e.to_string())?;
+        // SAFETY: The backing below keeps this function's allocation alive for all callers.
+        let func = unsafe { compiler.jit_function(id) }.map_err(|e| e.to_string())?;
+        let timings = compiler.take_timings();
+        let alloc = compiler
+            .backend_mut()
+            .take_allocation(id)
+            .ok_or_else(|| "missing synth JIT allocation".to_string())?;
+        let backing = Arc::new(JitCodeBacking::new_synth(alloc));
+        Ok::<_, String>((WorkerSuccess::Jit(JitSuccess { func, backing }), timings))
+    }));
+    match res {
+        Ok(Ok((success, timings))) => WorkerResult {
+            key,
+            outcome: Ok(success),
+            kind,
+            sync_notifier,
+            generation,
+            compile_duration: t0.elapsed(),
+            timings,
+            transient: false,
+        },
+        Ok(Err(e)) => WorkerResult {
+            key,
+            outcome: Err(e),
+            kind,
+            sync_notifier,
+            generation,
+            compile_duration: t0.elapsed(),
+            timings: CompileTimings::default(),
+            transient: false,
+        },
+        Err(_) => WorkerResult {
+            key,
+            outcome: Err("synth JIT compilation panicked".into()),
+            kind,
+            sync_notifier,
+            generation,
+            compile_duration: t0.elapsed(),
+            timings: CompileTimings::default(),
+            transient: false,
+        },
     }
 }
 
@@ -922,5 +1026,13 @@ mod lifecycle_tests {
         });
         release.send(()).unwrap();
         owner.join().unwrap();
+    }
+
+    #[test]
+    fn auto_falls_back_when_synth_is_unsupported() {
+        assert_eq!(jit_backend(BackendSelection::Auto, false), BackendSelection::Llvm);
+        assert_eq!(jit_backend(BackendSelection::Auto, true), BackendSelection::Synth);
+        assert_eq!(jit_backend(BackendSelection::Llvm, true), BackendSelection::Llvm);
+        assert_eq!(jit_backend(BackendSelection::Synth, false), BackendSelection::Synth);
     }
 }

@@ -351,6 +351,72 @@ fn startup_store_failure() {
 }
 
 #[test]
+fn backend_selection_requires_compiled_features() {
+    assert_eq!(RuntimeConfig::default().backend, BackendSelection::Auto);
+    assert_eq!(RuntimeConfig::default().with_synth_backend().backend, BackendSelection::Synth);
+    let start = |backend| JitBackend::new_inner(RuntimeConfig { backend, ..Default::default() });
+    start(BackendSelection::Auto).unwrap();
+    let llvm = start(BackendSelection::Llvm);
+    if cfg!(feature = "llvm") {
+        llvm.unwrap();
+    } else {
+        assert_eq!(llvm.unwrap_err().to_string(), "LLVM backend requires the llvm feature");
+    }
+    let synth = start(BackendSelection::Synth);
+    if synth_supported() {
+        synth.unwrap();
+    } else if cfg!(feature = "synth") {
+        assert_eq!(synth.unwrap_err().to_string(), "Synth backend is unsupported on this host");
+    } else {
+        assert_eq!(synth.unwrap_err().to_string(), "Synth backend requires the synth feature");
+    }
+}
+
+#[test]
+#[cfg(feature = "synth")]
+fn explicit_synth_requires_host_support() {
+    let config = RuntimeConfig::default().with_synth_backend();
+    let error = validate_backend(&config, false).unwrap_err();
+    assert_eq!(error.to_string(), "Synth backend is unsupported on this host");
+    validate_backend(&config, true).unwrap();
+    validate_backend(&RuntimeConfig::default(), false).unwrap();
+}
+
+#[test]
+#[cfg(feature = "synth")]
+fn synth_out_of_process_is_rejected() {
+    let config = RuntimeConfig {
+        backend: BackendSelection::Synth,
+        jit_mode: JitMode::OutOfProcess,
+        ..Default::default()
+    };
+    let error = JitBackend::new_inner(config).unwrap_err();
+    assert_eq!(error.to_string(), "Synth backend does not support out-of-process compilation");
+}
+
+#[test]
+#[cfg(feature = "synth")]
+fn synth_aot_is_rejected() {
+    let config = RuntimeConfig {
+        backend: BackendSelection::Synth,
+        aot: true,
+        store: Some(Arc::new(EmptyStore)),
+        ..Default::default()
+    };
+    let error = JitBackend::new_inner(config).unwrap_err();
+    assert_eq!(error.to_string(), "Synth backend does not support AOT compilation");
+}
+
+#[test]
+#[cfg(not(feature = "llvm"))]
+fn aot_without_llvm_is_rejected() {
+    let config =
+        RuntimeConfig { aot: true, store: Some(Arc::new(EmptyStore)), ..Default::default() };
+    let error = JitBackend::new_inner(config).unwrap_err();
+    assert_eq!(error.to_string(), "AOT mode requires the llvm feature");
+}
+
+#[test]
 fn aot_without_store_is_rejected() {
     let config = RuntimeConfig { enabled: true, aot: true, store: None, ..Default::default() };
     let error = JitBackend::new(config).unwrap_err();
@@ -905,6 +971,25 @@ fn pause_resume_depth_tracking_with_backend_thread() {
 
 #[test]
 #[cfg(all(unix, feature = "llvm"))]
+fn out_of_process_backend_selection_uses_helper() {
+    for backend in [BackendSelection::Auto, BackendSelection::Llvm] {
+        let tb = TestBackend::new(RuntimeConfig {
+            backend,
+            blocking: true,
+            jit_mode: JitMode::OutOfProcess,
+            jit_helper_path: Some("/nonexistent/evm2-jit-helper".into()),
+            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
+            ..Default::default()
+        });
+
+        let decision = tb.lookup(TestBackend::req_cancun(BYTECODE_RET42));
+        assert!(matches!(decision, LookupDecision::Unavailable(LookupMissReason::JitFailed)));
+        assert_eq!(tb.stats().jit_helper_spawn_failures, 1, "{backend:?}");
+    }
+}
+
+#[test]
+#[cfg(all(unix, feature = "llvm"))]
 fn blocking_out_of_process_pause_resume_does_not_stop_helper() {
     // The caller waits on compilation in blocking mode, so stopping the helper would hang it.
     let tb = TestBackend::new(RuntimeConfig {
@@ -930,8 +1015,43 @@ fn blocking_out_of_process_pause_resume_does_not_stop_helper() {
 }
 
 // ===========================================================================
-// Tests: JIT compilation (require LLVM).
+// Tests: JIT compilation.
 // ===========================================================================
+
+/// Verify the selected compiler by its actual IR, including in dual-backend builds.
+#[test]
+#[cfg(any(feature = "llvm", feature = "synth"))]
+fn in_process_backend_selection_and_dumps() {
+    for (backend, ir) in [
+        (BackendSelection::Auto, if synth_supported() { "opt.synth" } else { "opt.ll" }),
+        #[cfg(feature = "llvm")]
+        (BackendSelection::Llvm, "opt.ll"),
+        #[cfg(feature = "synth")]
+        (BackendSelection::Synth, "opt.synth"),
+    ] {
+        if !synth_supported() && (backend == BackendSelection::Synth || !cfg!(feature = "llvm")) {
+            continue;
+        }
+        let dump = tempfile::tempdir().unwrap();
+        let tb = TestBackend::new(RuntimeConfig {
+            backend,
+            blocking: true,
+            dump_dir: Some(dump.path().to_owned()),
+            tuning: RuntimeTuning { jit_worker_count: 1, ..Default::default() },
+            ..Default::default()
+        });
+        let req = TestBackend::req_cancun(BYTECODE_RET42);
+        let decision = tb.lookup(req);
+        assert!(
+            matches!(&decision, LookupDecision::Compiled(p) if p.kind == ProgramKind::Jit),
+            "{backend:?}: {decision:?}",
+        );
+        let dir =
+            dump.path().join(format!("{:?}", req.key.spec_id)).join(req.key.code_hash.to_string());
+        assert_eq!(std::fs::read(dir.join("bytecode.bin")).unwrap(), BYTECODE_RET42);
+        assert!(dir.join(ir).metadata().unwrap().len() > 0, "{backend:?}");
+    }
+}
 
 #[test]
 #[cfg(feature = "llvm")]
@@ -1529,6 +1649,24 @@ fn on_compilation_callback() {
 // ===========================================================================
 
 #[test]
+#[cfg(all(feature = "synth", not(feature = "llvm")))]
+fn synth_only_aot_request_fails_without_publishing_or_retrying() {
+    let tb = TestBackend::default_1w();
+    let req = AotRequest {
+        code_hash: alloy_primitives::keccak256(BYTECODE_RET42),
+        code: Bytes::from_static(BYTECODE_RET42),
+        spec_id: SpecId::CANCUN,
+    };
+    tb.prepare_aot_sync(req.clone()).unwrap();
+    tb.prepare_aot_sync(req.clone()).unwrap();
+    assert!(tb.get_compiled(req.code_hash, req.spec_id).is_none());
+    let stats = tb.stats();
+    assert_eq!(stats.compilations_dispatched, 1);
+    assert_eq!(stats.compilations_failed, 1);
+    assert_eq!(stats.compilations_succeeded, 0);
+}
+
+#[test]
 #[cfg(feature = "llvm")]
 fn prepare_aot_persist_and_load() {
     let store = Arc::new(RuntimeArtifactStore::new().unwrap());
@@ -1865,6 +2003,8 @@ fn compile_config_hash_covers_every_compile_input() {
 
     let hashes = [
         hash(base.clone()),
+        hash(RuntimeConfig { backend: BackendSelection::Llvm, ..base.clone() }),
+        hash(RuntimeConfig { backend: BackendSelection::Synth, ..base.clone() }),
         hash(RuntimeConfig { debug_assertions: !base.debug_assertions, ..base.clone() }),
         hash(RuntimeConfig { single_error: !base.single_error, ..base.clone() }),
         hash(RuntimeConfig { no_dedup: !base.no_dedup, ..base.clone() }),
@@ -2085,9 +2225,15 @@ fn cold_entries_are_evicted() {
 #[cfg(feature = "llvm")]
 fn compiler_recycle_every_compilation() {
     let n = 5u8;
-    let tb = TestBackend::with_tuning_1w(RuntimeTuning {
-        jit_hot_threshold: 1,
-        compiler_recycle_threshold: 1,
+    let tb = TestBackend::new(RuntimeConfig {
+        enabled: true,
+        backend: BackendSelection::Llvm,
+        tuning: RuntimeTuning {
+            jit_worker_count: 1,
+            jit_hot_threshold: 1,
+            compiler_recycle_threshold: 1,
+            ..Default::default()
+        },
         ..Default::default()
     });
 

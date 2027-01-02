@@ -25,6 +25,7 @@ evm2-jit-backend.workspace = true
 evm2-jit-codegen.workspace = true
 evm2-jit-context.workspace = true
 evm2-jit-llvm = { workspace = true, optional = true }
+evm2-jit-synth = { workspace = true, optional = true }
 evm2-jit-builtins = { workspace = true, features = ["ir"] }
 
 alloy-primitives = { workspace = true, features = ["std", "map-fxhash"] }
@@ -50,4 +51,5 @@ tracing-subscriber = { workspace = true, features = ["fmt"] }
 [features]
 default = ["llvm"]
 llvm = ["evm2-jit-codegen/llvm", "dep:evm2-jit-llvm"]
+synth = ["evm2-jit-codegen/synth", "dep:evm2-jit-synth"]
 asm-keccak = ["evm2-jit-codegen/asm-keccak", "alloy-primitives/asm-keccak"]
