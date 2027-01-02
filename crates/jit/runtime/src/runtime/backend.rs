@@ -59,16 +59,19 @@ struct ResidentMeta {
     last_hit_at: Instant,
 }
 
-/// Returns the total bytes of JIT-allocated memory via the memory plugin.
+/// Returns the total bytes of JIT-allocated memory across enabled JIT backends.
 fn jit_total_bytes() -> usize {
+    let mut total = 0usize;
     #[cfg(feature = "llvm")]
     {
-        jit_memory_usage().map(|u| u.total_bytes()).unwrap_or(0)
+        total += jit_memory_usage().map(|u| u.total_bytes()).unwrap_or(0);
     }
-    #[cfg(not(feature = "llvm"))]
+    #[cfg(feature = "synth")]
     {
-        0
+        let (code, data) = evm2_jit_synth::jit_mem::jit_memory_usage();
+        total += code + data;
     }
+    total
 }
 
 #[cfg(feature = "llvm")]
@@ -601,7 +604,16 @@ impl BackendState {
         };
 
         let kind = result.kind;
-        let success = result.outcome.is_ok();
+        let outcome = result.outcome.and_then(|output| {
+            let actual = match &output {
+                WorkerSuccess::Jit(_) | WorkerSuccess::JitObject(_) => CompilationKind::Jit,
+                WorkerSuccess::Aot(_) => CompilationKind::Aot,
+            };
+            if actual != kind {
+                return Err(format!("expected {kind:?} compilation, received {actual:?} output"));
+            }
+            Ok(output)
+        });
 
         if let Some(cb) = &self.on_compilation {
             cb(CompilationEvent {
@@ -609,12 +621,12 @@ impl BackendState {
                 spec_id: result.key.spec_id,
                 duration: result.compile_duration,
                 kind,
-                success,
+                success: outcome.is_ok(),
                 timings: result.timings,
             });
         }
 
-        match result.outcome {
+        match outcome {
             Ok(WorkerSuccess::Jit(success)) => {
                 let program =
                     Arc::new(CompiledProgram::new_jit(result.key, success.func, success.backing));
@@ -1143,6 +1155,48 @@ mod notifier_tests {
             assert_eq!(receiver.try_recv(), Ok(()));
             assert_eq!(receiver.try_recv(), Err(chan::TryRecvError::Disconnected));
         }
+    }
+
+    #[test]
+    fn mismatched_worker_output_fails_before_publication() {
+        let mut state = new_state(RuntimeTuning::default());
+        let (tx, rx) = chan::unbounded();
+        state.on_compilation = Some(Arc::new(move |event| tx.send(event).unwrap()));
+        let key = RuntimeCacheKey { code_hash: B256::ZERO, spec_id: SpecId::CANCUN };
+        for (kind, output) in [
+            (
+                CompilationKind::Jit,
+                WorkerSuccess::Aot(AotSuccess {
+                    symbol_name: String::new(),
+                    object_bytes: Vec::new(),
+                    bytecode_len: 1,
+                }),
+            ),
+            (
+                CompilationKind::Aot,
+                WorkerSuccess::JitObject(JitObjectSuccess {
+                    symbol_name: String::new(),
+                    object_bytes: Bytes::new(),
+                    builtin_symbols: Vec::new(),
+                }),
+            ),
+        ] {
+            state.handle_worker_result(WorkerResult {
+                key,
+                outcome: Ok(output),
+                kind,
+                sync_notifier: SyncNotifier::none(),
+                generation: state.generation,
+                compile_duration: Duration::ZERO,
+                timings: crate::CompileTimings::default(),
+                transient: false,
+            });
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.kind, kind);
+            assert!(!event.success);
+            assert!(!state.inner.resident.contains_key(&key));
+        }
+        assert_eq!(state.inner.stats.compilations_failed.load(Ordering::Relaxed), 2);
     }
 
     #[test]

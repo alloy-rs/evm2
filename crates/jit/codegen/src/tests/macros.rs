@@ -29,6 +29,36 @@ macro_rules! matrix_tests {
                 );
             }
         }
+
+        #[cfg(feature = "synth")]
+        mod synth {
+            use super::*;
+            #[allow(unused_imports)]
+            use similar_asserts::assert_eq;
+
+            fn run_synth(compiler: &mut EvmCompiler<evm2_jit_synth::EvmSynthBackend>) {
+                if std::env::var_os("EVM2_JIT_TEST_DUMP").is_some() {
+                    crate::tests::set_test_dump(compiler, module_path!());
+                }
+                $run(compiler);
+            }
+
+            #[test]
+            fn unopt() {
+                crate::tests::with_synth_jit_compiler(
+                    evm2_jit_backend::OptimizationLevel::None,
+                    run_synth,
+                );
+            }
+
+            #[test]
+            fn opt() {
+                crate::tests::with_synth_jit_compiler(
+                    evm2_jit_backend::OptimizationLevel::default(),
+                    run_synth,
+                );
+            }
+        }
     };
 
     ($name:ident = | $compiler:ident | $e:expr) => {

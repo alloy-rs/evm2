@@ -22,6 +22,13 @@ pub use evm2_jit_llvm as llvm;
 #[doc(no_inline)]
 pub use llvm::EvmLlvmBackend;
 
+#[cfg(feature = "synth")]
+#[doc(inline)]
+pub use evm2_jit_synth as synth;
+#[cfg(feature = "synth")]
+#[doc(no_inline)]
+pub use synth::EvmSynthBackend;
+
 #[doc(hidden)]
 pub use evm2_jit_builtins as builtins;
 
